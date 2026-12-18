@@ -165,6 +165,11 @@ class MainActivity : ComponentActivity() {
                                             }, Modifier.weight(1f)) { Text("Буфер →") }
                                         }
                                     }
+                                    // Экран компьютера: только для ПК с Linux (GNOME), пока на связи.
+                                    if (d.connected && d.model == "Linux") Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        OutlinedButton({ DeskActivity.start(c, d.id, 0) }, Modifier.weight(1f)) { Text("Второй экран") }
+                                        OutlinedButton({ DeskActivity.start(c, d.id, 1) }, Modifier.weight(1f)) { Text("Управлять ПК") }
+                                    }
                                     AutoClipRow(d)
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                         TextButton({ more = !more }) { Text(if (more) "Свернуть" else "Папка и доступ") }

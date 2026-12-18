@@ -2,6 +2,7 @@
 //! (уведомления, D-Bus для панели GNOME, открытие ссылок и файлов).
 mod desk;
 mod screen;
+mod share;
 
 use std::{
     collections::HashMap,
@@ -44,6 +45,8 @@ struct App {
     dbus: zbus::Connection,
     notif: desk::NotificationsProxy<'static>,
     d: Mutex<Desk>,
+    /// «Экран компьютера» на устройствах: id устройства → сеанс GNOME.
+    shares: tokio::sync::Mutex<HashMap<String, share::Session>>,
 }
 
 struct Fwd(mpsc::Sender<(String, Event)>);
@@ -235,6 +238,30 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
     let sender = name_of(&source);
     let prefix = format!("{source}/");
     match e {
+        Event::DeskRequest { mode, width, height, fps } => {
+            let a = app.clone();
+            tokio::spawn(async move { share_start(a, source, mode, width, height, fps).await });
+        }
+        Event::DeskStopped => {
+            if let Some(s) = app.shares.lock().await.remove(&source) {
+                s.stop().await;
+            }
+        }
+        Event::DeskTouch { slot, phase, x, y } => {
+            if let Some(s) = app.shares.lock().await.get(&source) {
+                s.touch(slot, phase, x, y).await;
+            }
+        }
+        Event::DeskKey { keysym, down } => {
+            if let Some(s) = app.shares.lock().await.get(&source) {
+                s.key(keysym, down).await;
+            }
+        }
+        Event::DeskScroll { dx, dy } => {
+            if let Some(s) = app.shares.lock().await.get(&source) {
+                s.scroll(dx, dy).await;
+            }
+        }
         Event::State { .. } => {
             let state = app.node.state();
             let (code_now, old_notif) = {
@@ -676,7 +703,10 @@ async fn main() -> Result<()> {
             state: node.state(),
             ..Default::default()
         }),
+        shares: tokio::sync::Mutex::new(HashMap::new()),
     });
+    let a = app.clone();
+    tokio::spawn(async move { share_watch(a).await });
     dbus.object_server()
         .at(PATH, Daemon { app: app.clone() })
         .await?;
@@ -777,6 +807,58 @@ async fn open_mode(app: Arc<App>, id: String, mode: screen::Mode) {
         Err(e) => {
             app.d.lock().unwrap().screens.remove(&slot);
             notify(&app, 0, "dialog-warning-symbolic", &format!("«{}»: не открыто", d.name), &format!("{e:#}"), &[], false).await;
+        }
+    }
+}
+
+/// Планшет попросил экран ПК: новый сеанс GNOME (прежний для этого устройства закрываем).
+async fn share_start(app: Arc<App>, fp: String, mode: u8, width: u32, height: u32, fps: u32) {
+    if let Some(old) = app.shares.lock().await.remove(&fp) {
+        old.stop().await;
+    }
+    let name = app.node.state().devices.into_iter().find(|d| d.id == fp).map(|d| d.name).unwrap_or_default();
+    let res = match share::check_mode(mode) {
+        Ok(()) => share::Session::start(&app.dbus, app.node.clone(), fp.clone(), mode, width, height, fps).await,
+        Err(e) => Err(e),
+    };
+    match res {
+        Ok(s) => {
+            let what = if mode == 0 { "второй экран" } else { "управление ПК" };
+            log::info!("экран для {name}: {what}, {}×{}", s.width, s.height);
+            app.shares.lock().await.insert(fp, s);
+            notify(&app, 0, "video-display-symbolic", &format!("{name}: {what}"),
+                "Закрыть можно на устройстве кнопкой «Назад».", &[], false).await;
+        }
+        Err(e) => {
+            app.node.desk_end(fp, format!("{e:#}"));
+            notify(&app, 0, "dialog-warning-symbolic", &format!("{name}: экран не показан"), &format!("{e:#}"), &[], false).await;
+        }
+    }
+}
+
+/// Раз в секунду: закрыть сеансы устройств, которые ушли из сети, и упавшие кодировщики.
+async fn share_watch(app: Arc<App>) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let online: Vec<String> = app.node.state().devices.into_iter().filter(|d| d.connected).map(|d| d.id).collect();
+        let mut map = app.shares.lock().await;
+        let gone: Vec<(String, Option<String>)> = map
+            .iter_mut()
+            .filter_map(|(fp, s)| {
+                if !online.contains(fp) {
+                    Some((fp.clone(), None))
+                } else {
+                    s.failed().map(|r| (fp.clone(), Some(r)))
+                }
+            })
+            .collect();
+        for (fp, reason) in gone {
+            if let Some(s) = map.remove(&fp) {
+                s.stop().await;
+            }
+            if let Some(r) = reason {
+                app.node.desk_end(fp, r);
+            }
         }
     }
 }

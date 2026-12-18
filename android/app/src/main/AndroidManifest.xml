@@ -26,6 +26,10 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity android:name=".DeskActivity" android:exported="false"
+            android:theme="@style/Mostik.Desk" android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:windowSoftInputMode="adjustNothing" android:excludeFromRecents="true" />
         <activity android:name=".ClipGrabActivity" android:exported="false"
             android:theme="@style/Mostik.Invisible" android:excludeFromRecents="true"
             android:noHistory="true" android:taskAffinity="" android:launchMode="singleInstance" />

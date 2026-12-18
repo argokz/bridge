@@ -139,6 +139,7 @@ pub(crate) struct Peer {
 pub(crate) struct St {
     pub peer: Option<Peer>,
     pub files: FileState,
+    pub desk: crate::desk::DeskState,
     pub revoked: bool,
 }
 pub(crate) struct Inner {
@@ -872,6 +873,43 @@ impl Node {
             Err(_) => 0,
         }
     }
+    /// Планшет: попросить экран ПК. mode 0 — второй экран, 1 — основной экран. Кадры придут в `sink`.
+    pub fn desk_start(&self, fp: String, mode: u8, width: u32, height: u32, fps: u32, sink: Arc<dyn crate::desk::VideoSink>) -> bool {
+        let Some(l) = self.h.link(&fp) else { return false };
+        l.st.lock().unwrap().desk.sink = Some(sink);
+        if l.send(Msg::DeskStart { mode, width, height, fps }) {
+            true
+        } else {
+            l.st.lock().unwrap().desk.sink = None;
+            false
+        }
+    }
+    pub fn desk_stop(&self, fp: String) {
+        if let Some(l) = self.h.link(&fp) {
+            l.st.lock().unwrap().desk.sink = None;
+            l.send(Msg::DeskStop);
+        }
+    }
+    pub fn desk_touch(&self, fp: String, slot: u32, phase: u8, x: f32, y: f32) -> bool {
+        self.send(&fp, Msg::DeskTouch { slot, phase, x, y })
+    }
+    pub fn desk_key(&self, fp: String, keysym: u32, down: bool) -> bool {
+        self.send(&fp, Msg::DeskKey { keysym, down })
+    }
+    pub fn desk_scroll(&self, fp: String, dx: f32, dy: f32) -> bool {
+        self.send(&fp, Msg::DeskScroll { dx, dy })
+    }
+    /// ПК: кадр H.264 (Annex-B, один кадр) для устройства. false — устройство не на связи.
+    pub fn desk_frame(&self, fp: String, data: Vec<u8>, pts_us: u64) -> bool {
+        self.h.link(&fp).is_some_and(|l| crate::desk::push_frame(&l, data, pts_us))
+    }
+    /// ПК: показ окончен (с причиной для устройства).
+    pub fn desk_end(&self, fp: String, reason: String) {
+        if let Some(l) = self.h.link(&fp) {
+            crate::desk::close(&l);
+            l.send(Msg::DeskEnded { reason });
+        }
+    }
     /// Умные папки: отправить файл в альбом получателя («Камера», «Скриншоты»).
     pub fn send_file_fd_album(&self, fp: String, fd: i32, name: String, location: String, album: String) -> u64 {
         use std::os::fd::FromRawFd;
@@ -1174,6 +1212,7 @@ async fn session(
         if let Some(old) = st.peer.take() {
             old.conn.close(0u32.into(), b"replaced");
             st.files.on_disconnect();
+            st.desk.on_disconnect();
         }
         st.peer = Some(Peer {
             shelf: c
@@ -1235,6 +1274,7 @@ async fn session(
         if st.peer.as_ref().is_some_and(|p| p.conn_id == cid) {
             st.peer = None;
             st.files.on_disconnect();
+            st.desk.on_disconnect();
         }
     }
     h.emit();
@@ -1254,6 +1294,32 @@ fn dispatch(h: &Hub, l: &Arc<Inner>, cid: u64, m: Msg) {
             *h.clip_seen.lock().unwrap() = clip_hash(&text);
             l.emit(Event::Clip { text })
         }
+        Msg::DeskStart { mode, width, height, fps } => l.emit(Event::DeskRequest {
+            mode,
+            width: width.clamp(320, 7680),
+            height: height.clamp(240, 4320),
+            fps: fps.clamp(10, 120),
+        }),
+        Msg::DeskStop => {
+            crate::desk::close(l);
+            l.emit(Event::DeskStopped)
+        }
+        Msg::DeskEnded { reason } => {
+            if let Some(s) = l.st.lock().unwrap().desk.sink.take() {
+                s.on_end(reason)
+            }
+        }
+        Msg::DeskTouch { slot, phase, x, y } if x.is_finite() && y.is_finite() => l.emit(Event::DeskTouch {
+            slot: slot.min(9),
+            phase,
+            x: x.clamp(0.0, 1.0),
+            y: y.clamp(0.0, 1.0),
+        }),
+        Msg::DeskKey { keysym, down } => l.emit(Event::DeskKey { keysym, down }),
+        Msg::DeskScroll { dx, dy } if dx.is_finite() && dy.is_finite() => l.emit(Event::DeskScroll {
+            dx: dx.clamp(-50.0, 50.0),
+            dy: dy.clamp(-50.0, 50.0),
+        }),
         Msg::ClipImage { mime, data } => match h.save_clip_image(&mime, &data) {
             Ok(path) => {
                 *h.clip_seen.lock().unwrap() = clip_hash(&data);

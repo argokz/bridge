@@ -3,6 +3,7 @@
 uniffi::setup_scaffolding!();
 
 pub mod api;
+mod desk;
 mod files;
 mod ident;
 mod msg;
@@ -11,5 +12,6 @@ mod shelf;
 mod tls;
 
 pub use api::*;
+pub use desk::VideoSink;
 pub use files::{sanitize, unique_path};
 pub use node::{Node, Role};

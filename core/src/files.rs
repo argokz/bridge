@@ -22,6 +22,7 @@ use tokio::{
 use crate::{api::Event, msg::Msg, node::Inner};
 
 const CHUNK: usize = 1 << 20;
+const STREAM_FILE: u8 = 0;
 const MAX_ATTEMPTS: u32 = 4;
 const PROGRESS_EVERY: Duration = Duration::from_millis(300);
 
@@ -235,6 +236,7 @@ async fn send_one(inner: &Arc<Inner>, id: u64) -> Result<bool> {
 
     let mut s = conn.open_uni().await?;
     s.set_priority(-1)?; // управление и буфер всегда впереди файлов
+    s.write_all(&[STREAM_FILE]).await?;
     let mut hdr = [0u8; 16];
     hdr[..8].copy_from_slice(&id.to_be_bytes());
     hdr[8..].copy_from_slice(&offset.to_be_bytes());
@@ -358,12 +360,25 @@ pub(crate) fn on_offer(inner: &Inner, cid: u64, id: u64, name: String, size: u64
 
 pub(crate) async fn accept_loop(inner: Arc<Inner>, conn: Connection, cid: u64) {
     while let Ok(mut r) = conn.accept_uni().await {
-        let Ok(slot) = inner.receive_sem.clone().acquire_owned().await else {
-            break;
-        };
         let i = inner.clone();
         inner.handle.spawn(async move {
-            let _slot = slot;
+            // Первый байт — вид потока: файл или видео «Экрана компьютера».
+            let mut kind = [0u8; 1];
+            if !matches!(timeout(Duration::from_secs(15), r.read_exact(&mut kind)).await, Ok(Ok(_))) {
+                return;
+            }
+            if kind[0] == crate::desk::STREAM_VIDEO {
+                if let Err(e) = crate::desk::recv_video(i, r).await {
+                    info!("видео: {e:#}");
+                }
+                return;
+            }
+            if kind[0] != STREAM_FILE {
+                return;
+            }
+            let Ok(_slot) = i.receive_sem.clone().acquire_owned().await else {
+                return;
+            };
             let mut hdr = [0; 16];
             if !matches!(
                 timeout(Duration::from_secs(15), r.read_exact(&mut hdr)).await,

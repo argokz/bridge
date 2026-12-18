@@ -3,7 +3,8 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
 /// 4: картинки в буфере (ClipImage). 5: альбом в FileOffer (умные папки).
-pub const PROTO: u16 = 5;
+/// 6: «Экран компьютера» (Desk*), байт вида в начале однонаправленных потоков.
+pub const PROTO: u16 = 6;
 /// Наибольшая картинка буфера (сообщение целиком должно влезть в MAX_MSG).
 pub const MAX_IMAGE: usize = 12 << 20;
 const MAX_MSG: usize = 16 << 20;
@@ -108,6 +109,33 @@ pub enum Msg {
     ClipImage {
         mime: String,
         data: Vec<u8>,
+    },
+    /// Планшет просит экран ПК: mode 0 — второй экран (новый монитор), 1 — основной экран.
+    DeskStart {
+        mode: u8,
+        width: u32,
+        height: u32,
+        fps: u32,
+    },
+    DeskStop,
+    /// ПК закончил показ (ошибка или остановка).
+    DeskEnded {
+        reason: String,
+    },
+    /// Касание: phase 0 — нажатие, 1 — движение, 2 — отпускание; x, y — доли кадра 0..1.
+    DeskTouch {
+        slot: u32,
+        phase: u8,
+        x: f32,
+        y: f32,
+    },
+    DeskKey {
+        keysym: u32,
+        down: bool,
+    },
+    DeskScroll {
+        dx: f32,
+        dy: f32,
     },
 }
 
