@@ -151,7 +151,7 @@ chrome.runtime.onMessage.addListener((m, _sender, reply) => {
       badge(r.ok);
       return reply(r);
     }
-    if (m.cmd === 'screen') return reply(await request('screen', {device: m.device}));
+    if (m.cmd === 'screen' || m.cmd === 'input' || m.cmd === 'camera') return reply(await request(m.cmd, {device: m.device}));
     reply({ok: false});
   })();
   return true;

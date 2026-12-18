@@ -107,7 +107,17 @@ impl Daemon {
     /// Открыть экран устройства в окне (scrcpy). Ошибки показываются уведомлением.
     async fn show_screen(&self, id: String) {
         let app = self.app.clone();
-        tokio::spawn(async move { show_screen(app, id).await });
+        tokio::spawn(async move { open_mode(app, id, screen::Mode::Screen).await });
+    }
+    /// Клавиатура и мышь ПК как физические у устройства.
+    async fn show_input(&self, id: String) {
+        let app = self.app.clone();
+        tokio::spawn(async move { open_mode(app, id, screen::Mode::Input).await });
+    }
+    /// Камера устройства как веб-камера ПК; повторный вызов выключает.
+    async fn toggle_camera(&self, id: String, front: bool) {
+        let app = self.app.clone();
+        tokio::spawn(async move { open_mode(app, id, screen::Mode::Camera { front }).await });
     }
     async fn set_autoclip(&self, id: String, value: bool) -> bool {
         self.app.node.set_autoclip(id, value)
@@ -167,6 +177,8 @@ fn state_json(app: &App) -> Value {
     json!({
         "devices":s.devices,"searching":s.searching,"folder":s.download_dir,
         "pending":s.pairing_code.as_ref().map(|c|json!({"name":s.pairing_name,"code":c,"token":s.request_id})),
+        "cameras": d.screens.iter().filter(|(k, p)| k.starts_with("camera:") && alive(**p)).map(|(k, _)| &k[7..]).collect::<Vec<_>>(),
+        "camera_ready": screen::camera_sink().is_some(),
         "transfers": d.transfers.values().map(|t| json!({
             "source":t.source,"name": t.name, "done": t.done, "total": t.total, "incoming": t.incoming,
         })).collect::<Vec<_>>(),
@@ -694,24 +706,38 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn show_screen(app: Arc<App>, id: String) {
+fn alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// Открыть режим scrcpy для устройства. Повторный вызов для камеры — выключает её.
+async fn open_mode(app: Arc<App>, id: String, mode: screen::Mode) {
     let Some(d) = app.node.state().devices.into_iter().find(|d| d.id == id && d.paired) else {
         return;
     };
-    // Окно уже открыто — второе не нужно.
-    let running = app.d.lock().unwrap().screens.get(&id).copied();
-    if running.is_some_and(|pid| Path::new(&format!("/proc/{pid}")).exists()) {
+    let slot = format!("{}:{id}", mode.key());
+    let running = app.d.lock().unwrap().screens.get(&slot).copied();
+    if let Some(pid) = running.filter(|p| alive(*p)) {
+        if matches!(mode, screen::Mode::Camera { .. }) {
+            let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
+            app.d.lock().unwrap().screens.remove(&slot);
+            emit_state(&app).await;
+            notify(&app, 0, "camera-web-symbolic", "Камера выключена", &d.name, &[], false).await;
+        }
         return;
     }
-    let title = format!("{} · Мостик", d.name);
+    let title = match mode {
+        screen::Mode::Input => format!("Клавиатура и мышь → {}", d.name),
+        _ => format!("{} · Мостик", d.name),
+    };
     let res = async {
         let serial = screen::find(&d.addr, &d.model).await?;
-        let mut child = screen::launch(&serial, &title)?;
+        let mut child = screen::launch(&serial, &title, mode)?;
         if let Some(pid) = child.id() {
-            app.d.lock().unwrap().screens.insert(id.clone(), pid);
+            app.d.lock().unwrap().screens.insert(slot.clone(), pid);
         }
         // Если scrcpy упал сразу — покажем причину из его вывода.
-        match tokio::time::timeout(std::time::Duration::from_secs(4), child.wait()).await {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
             Ok(Ok(status)) if !status.success() => {
                 let mut err = String::new();
                 if let Some(mut e) = child.stderr.take() {
@@ -722,16 +748,35 @@ async fn show_screen(app: Arc<App>, id: String) {
                 anyhow::bail!(line)
             }
             _ => {
+                let (app2, slot2) = (app.clone(), slot.clone());
                 tokio::spawn(async move {
                     let _ = child.wait().await;
+                    app2.d.lock().unwrap().screens.remove(&slot2);
+                    emit_state(&app2).await;
                 });
                 Ok(())
             }
         }
     }
     .await;
-    if let Err(e) = res {
-        app.d.lock().unwrap().screens.remove(&id);
-        notify(&app, 0, "dialog-warning-symbolic", &format!("Экран «{}» не открыт", d.name), &format!("{e:#}"), &[], false).await;
+    match res {
+        Ok(()) => {
+            emit_state(&app).await;
+            match mode {
+                screen::Mode::Camera { .. } => {
+                    notify(&app, 0, "camera-web-symbolic", &format!("Камера «{}» включена", d.name),
+                        "В Zoom, Telegram, браузере выберите камеру «Мостик камера». Выключить — тем же пунктом меню.", &[], false).await;
+                }
+                screen::Mode::Input => {
+                    notify(&app, 0, "input-keyboard-symbolic", &format!("Клавиатура и мышь → {}", d.name),
+                        "Пока окно активно, ввод идёт на устройство. Alt — вернуть мышь компьютеру. Раскладка: на устройстве «Физическая клавиатура».", &[], false).await;
+                }
+                screen::Mode::Screen => {}
+            }
+        }
+        Err(e) => {
+            app.d.lock().unwrap().screens.remove(&slot);
+            notify(&app, 0, "dialog-warning-symbolic", &format!("«{}»: не открыто", d.name), &format!("{e:#}"), &[], false).await;
+        }
     }
 }

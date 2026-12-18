@@ -92,22 +92,63 @@ pub async fn find(addr: &str, model: &str) -> Result<String> {
     Ok(usb)
 }
 
-/// Запустить окно. Звук остаётся на устройстве; экран не гаснет, пока окно открыто.
-pub fn launch(serial: &str, title: &str) -> Result<tokio::process::Child> {
+/// Что открыть на устройстве.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Mode {
+    /// Экран в окне с управлением мышью и клавиатурой.
+    Screen,
+    /// Клавиатура и мышь ПК как физические у устройства (без видео; маленькое окно ловит ввод).
+    Input,
+    /// Камера устройства → виртуальная веб-камера ПК (без окна).
+    Camera { front: bool },
+}
+
+impl Mode {
+    pub fn key(self) -> &'static str {
+        match self {
+            Mode::Screen => "screen",
+            Mode::Input => "input",
+            Mode::Camera { .. } => "camera",
+        }
+    }
+}
+
+/// Виртуальная камера «Мостик камера» (v4l2loopback), если загружена.
+pub fn camera_sink() -> Option<String> {
+    std::fs::read_dir("/sys/class/video4linux").ok()?.flatten().find_map(|e| {
+        let name = std::fs::read_to_string(e.path().join("name")).ok()?;
+        name.contains("Мостик").then(|| format!("/dev/{}", e.file_name().to_string_lossy()))
+    })
+}
+
+pub fn launch(serial: &str, title: &str, mode: Mode) -> Result<tokio::process::Child> {
+    let mut args: Vec<String> = vec!["-s".into(), serial.into(), "--no-audio".into(), "--shortcut-mod=lalt,ralt".into()];
+    match mode {
+        // Звук остаётся на устройстве; экран не гаснет, пока окно открыто.
+        Mode::Screen => args.extend(
+            ["--window-title", title, "--stay-awake", "--max-size=2400", "--video-bit-rate=12M", "--max-fps=60"].map(String::from),
+        ),
+        // UHID: устройство видит настоящие клавиатуру и мышь (свой курсор, раскладка — в настройках устройства).
+        Mode::Input => args.extend(
+            ["--window-title", title, "--no-video", "--keyboard=uhid", "--mouse=uhid", "--window-width=420", "--window-height=120"]
+                .map(String::from),
+        ),
+        Mode::Camera { front } => {
+            let sink = camera_sink().context("Нет виртуальной камеры: выполните один раз sudo bash camera-root.sh")?;
+            args.extend([
+                "--video-source=camera".into(),
+                format!("--camera-facing={}", if front { "front" } else { "back" }),
+                "--camera-size=1920x1080".into(),
+                "--camera-fps=30".into(),
+                "--no-control".into(),
+                "--no-window".into(),
+                format!("--v4l2-sink={sink}"),
+            ]);
+        }
+    }
     Command::new("scrcpy")
         .env("ADB", adb())
-        .args([
-            "-s",
-            serial,
-            "--window-title",
-            title,
-            "--stay-awake",
-            "--no-audio",
-            "--max-size=2400",
-            "--video-bit-rate=12M",
-            "--max-fps=60",
-            "--shortcut-mod=lalt,ralt",
-        ])
+        .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
