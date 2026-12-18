@@ -94,6 +94,7 @@ pub enum Event {
         width: u32,
         height: u32,
         fps: u32,
+        kbps: u32,
     },
     DeskStopped,
     DeskTouch {
@@ -109,6 +110,14 @@ pub enum Event {
     DeskScroll {
         dx: f32,
         dy: f32,
+    },
+    DeskPointer {
+        dx: f32,
+        dy: f32,
+    },
+    DeskButton {
+        button: u8,
+        down: bool,
     },
     Ring,
     Url {

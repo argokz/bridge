@@ -874,10 +874,11 @@ impl Node {
         }
     }
     /// Планшет: попросить экран ПК. mode 0 — второй экран, 1 — основной экран. Кадры придут в `sink`.
-    pub fn desk_start(&self, fp: String, mode: u8, width: u32, height: u32, fps: u32, sink: Arc<dyn crate::desk::VideoSink>) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    pub fn desk_start(&self, fp: String, mode: u8, width: u32, height: u32, fps: u32, kbps: u32, sink: Arc<dyn crate::desk::VideoSink>) -> bool {
         let Some(l) = self.h.link(&fp) else { return false };
         l.st.lock().unwrap().desk.sink = Some(sink);
-        if l.send(Msg::DeskStart { mode, width, height, fps }) {
+        if l.send(Msg::DeskStart { mode, width, height, fps, kbps }) {
             true
         } else {
             l.st.lock().unwrap().desk.sink = None;
@@ -898,6 +899,14 @@ impl Node {
     }
     pub fn desk_scroll(&self, fp: String, dx: f32, dy: f32) -> bool {
         self.send(&fp, Msg::DeskScroll { dx, dy })
+    }
+    /// Трекпад: сдвиг курсора в пикселях экрана ПК.
+    pub fn desk_pointer(&self, fp: String, dx: f32, dy: f32) -> bool {
+        self.send(&fp, Msg::DeskPointer { dx, dy })
+    }
+    /// Кнопка мыши: 0 — левая, 1 — правая, 2 — средняя.
+    pub fn desk_button(&self, fp: String, button: u8, down: bool) -> bool {
+        self.send(&fp, Msg::DeskButton { button, down })
     }
     /// ПК: кадр H.264 (Annex-B, один кадр) для устройства. false — устройство не на связи.
     pub fn desk_frame(&self, fp: String, data: Vec<u8>, pts_us: u64) -> bool {
@@ -1294,12 +1303,18 @@ fn dispatch(h: &Hub, l: &Arc<Inner>, cid: u64, m: Msg) {
             *h.clip_seen.lock().unwrap() = clip_hash(&text);
             l.emit(Event::Clip { text })
         }
-        Msg::DeskStart { mode, width, height, fps } => l.emit(Event::DeskRequest {
+        Msg::DeskStart { mode, width, height, fps, kbps } => l.emit(Event::DeskRequest {
             mode,
             width: width.clamp(320, 7680),
             height: height.clamp(240, 4320),
             fps: fps.clamp(10, 120),
+            kbps: kbps.clamp(1000, 80000),
         }),
+        Msg::DeskPointer { dx, dy } if dx.is_finite() && dy.is_finite() => l.emit(Event::DeskPointer {
+            dx: dx.clamp(-2000.0, 2000.0),
+            dy: dy.clamp(-2000.0, 2000.0),
+        }),
+        Msg::DeskButton { button, down } if button <= 2 => l.emit(Event::DeskButton { button, down }),
         Msg::DeskStop => {
             crate::desk::close(l);
             l.emit(Event::DeskStopped)

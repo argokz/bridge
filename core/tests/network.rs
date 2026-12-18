@@ -559,9 +559,9 @@ async fn desk_video_starts_at_keyframe_touch_goes_back_and_end_is_reported() {
     let (pc, tab) = (TestNode::new("ПК"), TestNode::new("Планшет"));
     pair(&pc, &tab).await;
     let sink = Arc::new(Frames::default());
-    assert!(tab.node.desk_start(pc.id(), 0, 1400, 920, 60, sink.clone()));
+    assert!(tab.node.desk_start(pc.id(), 0, 1400, 920, 60, 15000, sink.clone()));
     let req = || {
-        pc.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::DeskRequest { mode: 0, width: 1400, height: 920, fps: 60 }))
+        pc.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::DeskRequest { mode: 0, width: 1400, height: 920, fps: 60, kbps: 15000 }))
     };
     wait(req).await;
     let p_frame = vec![0, 0, 0, 1, 9, 0xf0, 0, 0, 0, 1, 0x41, 7, 7];
@@ -579,10 +579,14 @@ async fn desk_video_starts_at_keyframe_touch_goes_back_and_end_is_reported() {
     // Касание и клавиша идут обратно на ПК.
     assert!(tab.node.desk_touch(pc.id(), 0, 0, 0.25, 0.75));
     assert!(tab.node.desk_key(pc.id(), 0xff0d, true));
+    assert!(tab.node.desk_pointer(pc.id(), 12.5, -3.0));
+    assert!(tab.node.desk_button(pc.id(), 1, true));
     wait(|| {
         let l = pc.log.0.lock().unwrap();
         l.iter().any(|(_, e)| matches!(e, Event::DeskTouch { slot: 0, phase: 0, x, y } if *x == 0.25 && *y == 0.75))
             && l.iter().any(|(_, e)| matches!(e, Event::DeskKey { keysym: 0xff0d, down: true }))
+            && l.iter().any(|(_, e)| matches!(e, Event::DeskPointer { dx, dy } if *dx == 12.5 && *dy == -3.0))
+            && l.iter().any(|(_, e)| matches!(e, Event::DeskButton { button: 1, down: true }))
     })
     .await;
     // Окончание показа доходит до планшета с причиной.

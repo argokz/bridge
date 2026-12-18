@@ -238,9 +238,19 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
     let sender = name_of(&source);
     let prefix = format!("{source}/");
     match e {
-        Event::DeskRequest { mode, width, height, fps } => {
+        Event::DeskRequest { mode, width, height, fps, kbps } => {
             let a = app.clone();
-            tokio::spawn(async move { share_start(a, source, mode, width, height, fps).await });
+            tokio::spawn(async move { share_start(a, source, mode, width, height, fps, kbps).await });
+        }
+        Event::DeskPointer { dx, dy } => {
+            if let Some(s) = app.shares.lock().await.get(&source) {
+                s.pointer(dx, dy).await;
+            }
+        }
+        Event::DeskButton { button, down } => {
+            if let Some(s) = app.shares.lock().await.get(&source) {
+                s.button(button, down).await;
+            }
         }
         Event::DeskStopped => {
             if let Some(s) = app.shares.lock().await.remove(&source) {
@@ -812,13 +822,13 @@ async fn open_mode(app: Arc<App>, id: String, mode: screen::Mode) {
 }
 
 /// Планшет попросил экран ПК: новый сеанс GNOME (прежний для этого устройства закрываем).
-async fn share_start(app: Arc<App>, fp: String, mode: u8, width: u32, height: u32, fps: u32) {
+async fn share_start(app: Arc<App>, fp: String, mode: u8, width: u32, height: u32, fps: u32, kbps: u32) {
     if let Some(old) = app.shares.lock().await.remove(&fp) {
         old.stop().await;
     }
     let name = app.node.state().devices.into_iter().find(|d| d.id == fp).map(|d| d.name).unwrap_or_default();
     let res = match share::check_mode(mode) {
-        Ok(()) => share::Session::start(&app.dbus, app.node.clone(), fp.clone(), mode, width, height, fps).await,
+        Ok(()) => share::Session::start(&app.dbus, app.node.clone(), fp.clone(), mode, width, height, fps, kbps).await,
         Err(e) => Err(e),
     };
     match res {
@@ -827,7 +837,7 @@ async fn share_start(app: Arc<App>, fp: String, mode: u8, width: u32, height: u3
             log::info!("экран для {name}: {what}, {}×{}", s.width, s.height);
             app.shares.lock().await.insert(fp, s);
             notify(&app, 0, "video-display-symbolic", &format!("{name}: {what}"),
-                "Закрыть можно на устройстве кнопкой «Назад».", &[], false).await;
+                "Закрыть — кнопка ✕ на панели устройства.", &[], false).await;
         }
         Err(e) => {
             app.node.desk_end(fp, format!("{e:#}"));

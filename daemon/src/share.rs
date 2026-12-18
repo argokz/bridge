@@ -25,22 +25,26 @@ pub struct Session {
     child: Child,
 }
 
-/// Лучший доступный аппаратный кодировщик H.264 с минимальной задержкой (без B-кадров, AUD в каждом кадре).
-async fn encoder() -> String {
+/// Лучший доступный кодировщик H.264 с минимальной задержкой: без B-кадров и упреждения,
+/// буфер VBV на один кадр, AUD в каждом кадре. NVENC берёт BGRx от GNOME сам — без перевода цвета на CPU.
+async fn encoder(kbps: u32, fps: u32) -> String {
     let has = |name: &'static str| async move {
         Command::new("gst-inspect-1.0").arg(name).stdout(Stdio::null()).stderr(Stdio::null()).status().await.is_ok_and(|s| s.success())
     };
+    let gop = fps * 2;
+    let vbv = (kbps / fps.max(1)).max(100);
     if has("nvh264enc").await {
-        "nvh264enc preset=low-latency-hq rc-mode=cbr bitrate=15000 gop-size=120 zerolatency=true bframes=0 aud=true".into()
+        format!("nvh264enc preset=p1 tune=ultra-low-latency rc-mode=cbr bitrate={kbps} vbv-buffer-size={vbv} gop-size={gop} zerolatency=true bframes=0 rc-lookahead=0 aud=true")
     } else if has("vah264enc").await {
-        "vah264enc rate-control=cbr bitrate=15000 key-int-max=120 b-frames=0 aud=true".into()
+        format!("videoconvert ! video/x-raw,format=NV12 ! vah264enc rate-control=cbr bitrate={kbps} cpb-size={vbv} key-int-max={gop} b-frames=0 aud=true")
     } else {
-        "x264enc tune=zerolatency speed-preset=ultrafast bitrate=15000 key-int-max=120 aud=true".into()
+        format!("videoconvert ! video/x-raw,format=NV12 ! x264enc tune=zerolatency speed-preset=ultrafast bitrate={kbps} vbv-buf-capacity={} key-int-max={gop} aud=true", 1000 / fps.max(1))
     }
 }
 
 impl Session {
-    pub async fn start(dbus: &zbus::Connection, node: Arc<Node>, fp: String, mode: u8, width: u32, height: u32, fps: u32) -> Result<Session> {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start(dbus: &zbus::Connection, node: Arc<Node>, fp: String, mode: u8, width: u32, height: u32, fps: u32, kbps: u32) -> Result<Session> {
         let rd_mgr = zbus::Proxy::new(dbus, RD, "/org/gnome/Mutter/RemoteDesktop", RD).await?;
         let rd_path: OwnedObjectPath = rd_mgr.call("CreateSession", &()).await.context("GNOME не дал создать сеанс удалённого рабочего стола")?;
         let rd = zbus::Proxy::new(dbus, RD, rd_path.clone(), "org.gnome.Mutter.RemoteDesktop.Session").await?;
@@ -71,9 +75,11 @@ impl Session {
             format!("video/x-raw,max-framerate={fps}/1")
         };
         let pipe = format!(
-            "pipewiresrc path={node_id} do-timestamp=true keepalive-time=1000 ! {caps} ! videoconvert ! video/x-raw,format=NV12 ! {} \
+            // keepalive: GNOME шлёт кадр только при изменении, а аппаратный декодер планшета держит последние кадры,
+            // пока не придёт следующий. Повтор кадра каждые 50 мс выталкивает их сразу (повтор весит байты).
+            "pipewiresrc path={node_id} do-timestamp=true keepalive-time=50 ! {caps} ! {} \
              ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! fdsink fd=1 sync=false",
-            encoder().await
+            encoder(kbps, fps).await
         );
         let mut child = Command::new("gst-launch-1.0")
             .arg("-q")
@@ -99,6 +105,21 @@ impl Session {
             1 => self.rd.call_method("NotifyTouchMotion", &(s, slot, px, py)).await,
             _ => self.rd.call_method("NotifyTouchUp", &(slot,)).await,
         };
+    }
+
+    /// Трекпад: относительное движение курсора.
+    pub async fn pointer(&self, dx: f32, dy: f32) {
+        let _ = self.rd.call_method("NotifyPointerMotionRelative", &(dx as f64, dy as f64)).await;
+    }
+
+    /// Кнопка мыши (коды Linux: BTN_LEFT, BTN_RIGHT, BTN_MIDDLE).
+    pub async fn button(&self, button: u8, down: bool) {
+        let code: i32 = match button {
+            1 => 0x111,
+            2 => 0x112,
+            _ => 0x110,
+        };
+        let _ = self.rd.call_method("NotifyPointerButton", &(code, down)).await;
     }
 
     pub async fn key(&self, keysym: u32, down: bool) {
