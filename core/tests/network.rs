@@ -450,8 +450,11 @@ async fn autoclip_reaches_only_enabled_devices_skips_secrets_and_echo() {
     assert_eq!(a.node.clip_changed("первое".into()), 0);
     assert!(a.node.set_autoclip(b.id(), true));
     assert!(a.node.state().devices.iter().any(|d| d.id == b.id() && d.autoclip));
+    // Тот же текст после включения автобуфера всё-таки уходит.
+    assert_eq!(a.node.clip_changed("первое".into()), 1);
+    wait(|| clips(&b) == ["первое"]).await;
     assert_eq!(a.node.clip_changed("ссылка https://example.org".into()), 1);
-    wait(|| clips(&b) == ["ссылка https://example.org"]).await;
+    wait(|| clips(&b) == ["первое", "ссылка https://example.org"]).await;
     assert!(clips(&c).is_empty(), "C не включал автобуфер");
     // Повтор того же текста и похожее на секреты не отправляются.
     assert_eq!(a.node.clip_changed("ссылка https://example.org".into()), 0);
@@ -465,4 +468,52 @@ async fn autoclip_reaches_only_enabled_devices_skips_secrets_and_echo() {
     // Флаг переживает перезапуск записи о паре.
     assert!(a.node.set_autoclip(b.id(), false));
     assert_eq!(a.node.clip_changed("после выключения".into()), 0);
+}
+
+fn images(n: &TestNode) -> Vec<(String, String)> {
+    n.log
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::ClipImage { mime, path } => Some((mime.clone(), path.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clipboard_images_autoclip_history_and_cleanup() {
+    let (a, b) = (TestNode::new("A"), TestNode::new("B"));
+    pair(&a, &b).await;
+    for n in [&a, &b] {
+        assert!(n.node.edit_shelf("history-on".into(), String::new()));
+    }
+    let png: Vec<u8> = [b"\x89PNG\r\n\x1a\n".as_slice(), &[7u8; 5000]].concat();
+    // Выключено: не уходит. Подмена типа: не уходит.
+    assert_eq!(a.node.clip_image_changed("image/png".into(), png.clone()), 0);
+    assert!(a.node.set_autoclip(b.id(), true));
+    assert_eq!(a.node.clip_image_changed("application/x-sh".into(), png.clone()), 0);
+    assert_eq!(a.node.clip_image_changed("image/png".into(), png.clone()), 1);
+    wait(|| images(&b).len() == 1).await;
+    let (mime, path) = images(&b)[0].clone();
+    assert_eq!(mime, "image/png");
+    assert_eq!(fs::read(&path).unwrap(), png, "картинка дошла побайтно");
+    // Эхо: B вставил картинку, его наблюдатель сообщил о смене — обратно не шлём.
+    assert!(b.node.set_autoclip(a.id(), true));
+    assert_eq!(b.node.clip_image_changed("image/png".into(), png.clone()), 0);
+    // История: у обоих запись «image» с путём к файлу; путь проверяется ядром.
+    let hist = |n: &TestNode| shelf(n).into_iter().filter(|i| i["kind"] == "image").collect::<Vec<_>>();
+    wait(|| hist(&a).len() == 1 && hist(&b).len() == 1).await;
+    let item = hist(&b)[0].clone();
+    assert_eq!(item["path"], path.as_str());
+    assert!(b.node.clip_image_path(path.clone()).is_some());
+    assert!(b.node.clip_image_path("/etc/passwd".into()).is_none());
+    // Подмена содержимого: JPEG-заголовок с типом PNG — отклоняется отправителем.
+    let fake = [&[0xffu8, 0xd8, 0xff][..], &[1u8; 100]].concat();
+    assert_eq!(a.node.clip_image_changed("image/png".into(), fake), 0);
+    // Удаление записи удаляет и файл.
+    assert!(b.node.edit_shelf("remove".into(), item["id"].as_str().unwrap().into()));
+    assert!(!std::path::Path::new(&path).exists(), "файл картинки удалён вместе с записью");
 }

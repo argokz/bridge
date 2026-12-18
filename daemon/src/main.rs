@@ -94,6 +94,13 @@ impl Daemon {
     async fn clip_changed(&self, text: String) -> u32 {
         self.app.node.clip_changed(text)
     }
+    /// Автобуфер для картинок (PNG/JPEG/WebP/GIF до 12 МБ).
+    async fn clip_image_changed(&self, mime: String, data: Vec<u8>) -> u32 {
+        self.app.node.clip_image_changed(mime, data)
+    }
+    async fn send_clip_image(&self, id: String, mime: String, data: Vec<u8>) -> bool {
+        self.app.node.send_clip_image(id, mime, data)
+    }
     async fn set_autoclip(&self, id: String, value: bool) -> bool {
         self.app.node.set_autoclip(id, value)
     }
@@ -139,6 +146,9 @@ impl Daemon {
     async fn state_changed(emitter: &SignalEmitter<'_>, state: &str) -> zbus::Result<()>;
     #[zbus(signal)]
     async fn clipboard_from_phone(emitter: &SignalEmitter<'_>, text: &str) -> zbus::Result<()>;
+    /// Картинка из буфера соседа: файл во внутренней папке истории.
+    #[zbus(signal)]
+    async fn clipboard_image_from_phone(emitter: &SignalEmitter<'_>, mime: &str, path: &str) -> zbus::Result<()>;
     #[zbus(signal)]
     async fn clipboard_requested(emitter: &SignalEmitter<'_>, id: &str) -> zbus::Result<()>;
 }
@@ -269,6 +279,11 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
                 .remember_item(source.clone(), text.clone(), String::new(), true);
             if let Ok(em) = SignalEmitter::new(&app.dbus, PATH) {
                 let _ = Daemon::clipboard_from_phone(&em, &text).await;
+            }
+        }
+        Event::ClipImage { mime, path } => {
+            if let Ok(em) = SignalEmitter::new(&app.dbus, PATH) {
+                let _ = Daemon::clipboard_image_from_phone(&em, &mime, &path).await;
             }
         }
         Event::ClipReq => {

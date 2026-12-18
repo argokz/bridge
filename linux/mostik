@@ -2,6 +2,7 @@
 """Мостик. Клиент локального D-Bus и буфер для X11/XWayland."""
 import argparse
 import json
+import time
 import os
 import subprocess
 import sys
@@ -37,6 +38,17 @@ def ask(msg, confirm=False):
 def clipboard():
     return Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
 
+own_set_at = 0.0
+
+def copy_image(path):
+    global own_set_at
+    try:
+        # GTK пересожмёт картинку: свою же вставку не считаем новым копированием (иначе эхо).
+        own_set_at = time.monotonic()
+        clipboard().set_image(GdkPixbuf.Pixbuf.new_from_file(path))
+    except GLib.Error:
+        ask("Картинка больше недоступна.")
+
 def send_clip(device, url=False):
     text = clipboard().wait_for_text()
     if not text or not call("SendUrl" if url else "PcClipboard", "ss", device, text):
@@ -48,6 +60,9 @@ def bridge():
         if event == "ClipboardFromPhone":
             text, = params.unpack()
             cb.set_text(text, -1)
+        elif event == "ClipboardImageFromPhone":
+            _mime, path = params.unpack()
+            copy_image(path)
         elif event == "ClipboardRequested":
             device, = params.unpack()
             name = next((d["name"] for d in state()["devices"] if d["id"] == device), None)
@@ -56,8 +71,19 @@ def bridge():
     proxy.connect("g-signal", signal)
     # Автобуфер без расширения GNOME (X11/XWayland): ядро само отсечёт эхо и секреты.
     def changed(*_):
-        if any(d.get("autoclip") and d.get("connected") for d in state()["devices"]):
+        if time.monotonic() - own_set_at < 1.5:
+            return
+        if not any(d.get("autoclip") and d.get("connected") for d in state()["devices"]):
+            return
+        if cb.wait_is_text_available():
             cb.request_text(lambda _c, text: text and call("ClipChanged", "s", text))
+        elif cb.wait_is_image_available():
+            def image(_c, pixbuf):
+                if pixbuf:
+                    ok, data = pixbuf.save_to_bufferv("png", [], [])
+                    if ok and len(data) <= 12 << 20:
+                        call("ClipImageChanged", "say", "image/png", data)
+            cb.request_image(image)
     cb.connect("owner-change", changed)
     proxy.connect("notify::g-name-owner", lambda *_: Gtk.main_quit() if not proxy.get_name_owner() else None)
     Gtk.main()
@@ -181,7 +207,7 @@ def shelf_page(win, history):
     scroll.add(cards)
     def open_item(item):
         try:
-            if item["kind"]=="file":
+            if item["kind"] in ("file","image"):
                 p=Path(item["path"])
                 if not p.is_file():
                     raise OSError()
@@ -193,7 +219,7 @@ def shelf_page(win, history):
             ask("Файл перемещён или нет подходящей программы.")
     def forward(item):
         cmd=[sys.argv[0]]
-        if item["kind"]=="file":
+        if item["kind"] in ("file","image"):
             cmd+=["--",item["path"]]
         else:
             # Avoid putting the text of private history into process arguments.
@@ -236,7 +262,7 @@ def shelf_page(win, history):
         for child in cards.get_children():
             child.destroy()
         for i in sorted(s["items"],key=lambda i:not i["pinned"]):
-            if (i["kind"]=="clip")!=history:
+            if (i["kind"] in ("clip","image"))!=history:
                 continue
             key=i["id"]
             who=names.get(i["peer"],i["peer"][:6])
@@ -246,11 +272,11 @@ def shelf_page(win, history):
             cards.pack_start(frame,False,False,0)
             card=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=6,margin=12)
             frame.add(card)
-            title={"link":"Ссылка","text":"Заметка","file":"Файл","clip":"Буфер"}[i["kind"]]
+            title={"link":"Ссылка","text":"Заметка","file":"Файл","clip":"Буфер","image":"Картинка"}.get(i["kind"],"Запись")
             stamp=datetime.fromtimestamp(i["time"]).strftime("%d.%m %H:%M")
             meta=title+"  ·  "+stamp+"  ·  "+("От " if i["incoming"] else "Для ")+who
             label(card,("★ " if i["pinned"] else "")+meta+("  ·  Ожидает доставки" if i["pending"] else "")).get_style_context().add_class("dim-label")
-            if i["kind"]=="file" and Path(i["path"]).suffix.lower() in (".jpg",".jpeg",".webp",".png"):
+            if i["kind"]=="image" or i["kind"]=="file" and Path(i["path"]).suffix.lower() in (".jpg",".jpeg",".webp",".png"):
                 try:
                     preview=GdkPixbuf.Pixbuf.new_from_file_at_scale(i["path"],300,140,True)
                     card.pack_start(Gtk.Image.new_from_pixbuf(preview),False,False,0)
@@ -259,9 +285,11 @@ def shelf_page(win, history):
             content=label(card,i["text"][:360]+("…" if len(i["text"])>360 else ""))
             content.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
             tools=line(card)
-            if i["kind"]!="file":
+            if i["kind"]=="image":
+                action(tools,"Копировать",lambda x=i:copy_image(x["path"]))
+            elif i["kind"]!="file":
                 action(tools,"Копировать",lambda t=i["text"]:clipboard().set_text(t,-1))
-            if i["kind"] in ("link","file"):
+            if i["kind"] in ("link","file","image"):
                 action(tools,"Открыть",lambda x=i:open_item(x))
             if len(i["text"])>360:
                 action(tools,"Весь текст",lambda l=content,t=i["text"]:l.set_text(t))

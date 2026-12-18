@@ -42,7 +42,17 @@ object AutoClip {
         val cm = c.getSystemService(ClipboardManager::class.java)
         val clip = runCatching { cm.primaryClip }.getOrNull() ?: return
         if (clip.description?.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true) return
-        val text = clip.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(c)?.toString()
+        val item = clip.takeIf { it.itemCount > 0 }?.getItemAt(0) ?: return
+        if (item.text == null && item.uri != null) {
+            // Картинку читаем сразу: доступ к uri есть только пока окно в фокусе.
+            val image = c.clipImage() ?: return
+            scope.launch(Dispatchers.IO) {
+                val n = Core.node?.clipImageChanged(image.first, image.second) ?: 0u
+                if (n > 0u) Log.i(TAG, "картинка → устройств: $n")
+            }
+            return
+        }
+        val text = item.coerceToText(c)?.toString()
         if (text.isNullOrBlank()) return
         scope.launch(Dispatchers.IO) {
             val n = Core.node?.clipChanged(text) ?: 0u
