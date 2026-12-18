@@ -145,6 +145,32 @@ impl Session {
     }
 }
 
+/// Виртуальные мониторы «Мостика» (разъёмы Meta-*) в координатах рабочего стола: x, y, ширина, высота.
+pub async fn virtual_rects(dbus: &zbus::Connection) -> Vec<(i32, i32, i32, i32)> {
+    async fn get(dbus: &zbus::Connection) -> Result<Vec<(i32, i32, i32, i32)>> {
+        type Mode = (String, i32, i32, f64, f64, Vec<f64>, HashMap<String, zbus::zvariant::OwnedValue>);
+        type Mon = ((String, String, String, String), Vec<Mode>, HashMap<String, zbus::zvariant::OwnedValue>);
+        type Logical = (i32, i32, f64, u32, bool, Vec<(String, String, String, String)>, HashMap<String, zbus::zvariant::OwnedValue>);
+        let p = zbus::Proxy::new(dbus, "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig", "org.gnome.Mutter.DisplayConfig").await?;
+        let (_s, monitors, logical, _p): (u32, Vec<Mon>, Vec<Logical>, HashMap<String, zbus::zvariant::OwnedValue>) =
+            p.call("GetCurrentState", &()).await?;
+        Ok(logical
+            .iter()
+            .filter_map(|l| {
+                let conn = &l.5.first()?.0;
+                if !conn.starts_with("Meta-") {
+                    return None;
+                }
+                let mon = monitors.iter().find(|m| &m.0 .0 == conn)?;
+                let cur = mon.1.iter().find(|m| m.6.get("is-current").is_some_and(|v| bool::try_from(v).unwrap_or(false)))?;
+                let scale = if l.2 > 0.0 { l.2 } else { 1.0 };
+                Some((l.0, l.1, (cur.1 as f64 / scale) as i32, (cur.2 as f64 / scale) as i32))
+            })
+            .collect())
+    }
+    get(dbus).await.unwrap_or_default()
+}
+
 async fn primary_size(dbus: &zbus::Connection) -> Result<(u32, u32)> {
     // Ответ DisplayConfig громоздкий; размер основного монитора берём из логической раскладки.
     type Mode = (String, i32, i32, f64, f64, Vec<f64>, HashMap<String, zbus::zvariant::OwnedValue>);

@@ -38,6 +38,8 @@ struct Desk {
     transfers: HashMap<u64, Transfer>,
     /// Открытые окна экрана: id устройства → pid scrcpy.
     screens: HashMap<String, u32>,
+    /// Виртуальные мониторы «Второго экрана» (для расширения GNOME: перерисовка при движении курсора).
+    desk_rects: Vec<(i32, i32, i32, i32)>,
 }
 
 struct App {
@@ -182,6 +184,7 @@ fn state_json(app: &App) -> Value {
         "pending":s.pairing_code.as_ref().map(|c|json!({"name":s.pairing_name,"code":c,"token":s.request_id})),
         "cameras": d.screens.iter().filter(|(k, p)| k.starts_with("camera:") && alive(**p)).map(|(k, _)| &k[7..]).collect::<Vec<_>>(),
         "camera_ready": screen::camera_sink().is_some(),
+        "desk_rects": d.desk_rects.iter().map(|r| [r.0, r.1, r.2, r.3]).collect::<Vec<_>>(),
         "transfers": d.transfers.values().map(|t| json!({
             "source":t.source,"name": t.name, "done": t.done, "total": t.total, "incoming": t.incoming,
         })).collect::<Vec<_>>(),
@@ -256,6 +259,7 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
             if let Some(s) = app.shares.lock().await.remove(&source) {
                 s.stop().await;
             }
+            refresh_desk_rects(app).await;
         }
         Event::DeskTouch { slot, phase, x, y } => {
             if let Some(s) = app.shares.lock().await.get(&source) {
@@ -836,6 +840,18 @@ async fn share_start(app: Arc<App>, fp: String, mode: u8, width: u32, height: u3
             let what = if mode == 0 { "второй экран" } else { "управление ПК" };
             log::info!("экран для {name}: {what}, {}×{}", s.width, s.height);
             app.shares.lock().await.insert(fp, s);
+            if mode == 0 {
+                // Монитор появляется чуть позже начала потока.
+                for _ in 0..10 {
+                    let r = share::virtual_rects(&app.dbus).await;
+                    if !r.is_empty() {
+                        app.d.lock().unwrap().desk_rects = r;
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                emit_state(&app).await;
+            }
             notify(&app, 0, "video-display-symbolic", &format!("{name}: {what}"),
                 "Закрыть — кнопка ✕ на панели устройства.", &[], false).await;
         }
@@ -862,6 +878,7 @@ async fn share_watch(app: Arc<App>) {
                 }
             })
             .collect();
+        let changed = !gone.is_empty();
         for (fp, reason) in gone {
             if let Some(s) = map.remove(&fp) {
                 s.stop().await;
@@ -870,5 +887,17 @@ async fn share_watch(app: Arc<App>) {
                 app.node.desk_end(fp, r);
             }
         }
+        drop(map);
+        if changed {
+            refresh_desk_rects(&app).await;
+        }
     }
+}
+
+/// После закрытия сеанса виртуальный монитор исчезает — обновить список для расширения.
+async fn refresh_desk_rects(app: &Arc<App>) {
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let r = share::virtual_rects(&app.dbus).await;
+    app.d.lock().unwrap().desk_rects = r;
+    emit_state(app).await;
 }

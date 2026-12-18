@@ -109,8 +109,21 @@ export default class MostikExtension extends Extension {
             if (err || this.indicator !== indicator) return;
             indicator.proxy = this.proxy = p;
             const change = json => {
-                if (this.indicator === indicator) indicator.render(JSON.parse(json));
+                const s = JSON.parse(json);
+                this.deskRects = s.desk_rects ?? [];
+                if (this.indicator === indicator) indicator.render(s);
             };
+            // «Второй экран» на планшете: GNOME не перерисовывает виртуальный монитор, когда по нему
+            // движется только курсор, и курсор на планшете «замирает». Пока курсор над таким монитором —
+            // просим перерисовку на каждое движение: кадр с курсором уходит на планшет сразу.
+            this.deskRects = [];
+            this.cursorTracker = global.backend.get_cursor_tracker();
+            this.cursorId = this.cursorTracker.connect('position-invalidated', () => {
+                if (!this.deskRects.length) return;
+                const [x, y] = global.get_pointer();
+                if (this.deskRects.some(([rx, ry, rw, rh]) => x >= rx && y >= ry && x < rx + rw && y < ry + rh))
+                    global.stage.queue_redraw();
+            });
             this.stateId = p.connectSignal('StateChanged', (_p, _s, [json]) => change(json));
             this.clipId = p.connectSignal('ClipboardFromPhone', (_p, _s, [text]) => {
                 this.received = text;
@@ -159,6 +172,9 @@ export default class MostikExtension extends Extension {
         }, null, Gio.DBusProxyFlags.DO_NOT_AUTO_START);
     }
     disable() {
+        if (this.cursorId) this.cursorTracker.disconnect(this.cursorId);
+        this.cursorId = 0;
+        this.deskRects = [];
         if (this.timer) GLib.source_remove(this.timer);
         if (this.selectionId) this.selection.disconnect(this.selectionId);
         this.timer = this.selectionId = 0;
