@@ -90,6 +90,13 @@ impl Daemon {
             .filter(|p| self.app.node.send_file_path(id.clone(), p.clone()) != 0)
             .count() as u32
     }
+    /// Автобуфер: буфер ПК изменился. Ядро разошлёт устройствам с включённым автобуфером.
+    async fn clip_changed(&self, text: String) -> u32 {
+        self.app.node.clip_changed(text)
+    }
+    async fn set_autoclip(&self, id: String, value: bool) -> bool {
+        self.app.node.set_autoclip(id, value)
+    }
     async fn pc_clipboard(&self, id: String, text: String) -> bool {
         self.app.node.send_clip(id, text)
     }

@@ -2,4 +2,8 @@
     <style name="Mostik" parent="android:Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">#F3F6F8</item>
     </style>
+    <style name="Mostik.Invisible" parent="android:Theme.Translucent.NoTitleBar">
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
 </resources>

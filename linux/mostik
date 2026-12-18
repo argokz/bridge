@@ -54,6 +54,11 @@ def bridge():
             if name and ask(f"Отправить текст из буфера на «{name}»?", True):
                 send_clip(device)
     proxy.connect("g-signal", signal)
+    # Автобуфер без расширения GNOME (X11/XWayland): ядро само отсечёт эхо и секреты.
+    def changed(*_):
+        if any(d.get("autoclip") and d.get("connected") for d in state()["devices"]):
+            cb.request_text(lambda _c, text: text and call("ClipChanged", "s", text))
+    cb.connect("owner-change", changed)
     proxy.connect("notify::g-name-owner", lambda *_: Gtk.main_quit() if not proxy.get_name_owner() else None)
     Gtk.main()
 

@@ -102,6 +102,7 @@ class LinkService : Service() {
             return
         }
         Core.node = node
+        AutoClip.watch(this, scope)
         scope.launch {
             for ((id, e) in events) runCatching { handle(id, e) }.onFailure {
                 Log.w(TAG, "Ошибка обработки ${e.javaClass.simpleName}", it)
@@ -154,6 +155,7 @@ class LinkService : Service() {
             is Event.Clip -> if (allowed(id, "clip") && Core.device(id)?.paired == true) {
                 node.rememberItem(id, e.text, "", true)
                 withContext(Dispatchers.Main) {
+                    AutoClip.ownSetAt = android.os.SystemClock.uptimeMillis()
                     getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Мостик · $sender", e.text))
                 }
             }
