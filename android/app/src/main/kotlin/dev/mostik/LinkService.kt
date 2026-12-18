@@ -77,7 +77,12 @@ class LinkService : Service() {
         nm.createNotificationChannel(NotificationChannel(CH_LINK, "Состояние связи", NotificationManager.IMPORTANCE_MIN))
         nm.createNotificationChannel(NotificationChannel(CH_ALERT, "Поиск телефона, ссылки, сопряжение", NotificationManager.IMPORTANCE_HIGH))
         nm.createNotificationChannel(NotificationChannel(CH_FILES, "Файлы", NotificationManager.IMPORTANCE_LOW))
-        nm.createNotificationChannel(NotificationChannel("handoff", "Продолжить с компьютера", NotificationManager.IMPORTANCE_LOW))
+        // Короткий баннер без звука и вибрации: заметно, но не навязчиво.
+        runCatching { nm.deleteNotificationChannel("handoff") }
+        nm.createNotificationChannel(NotificationChannel("handoff_banner", "Продолжить с компьютера", NotificationManager.IMPORTANCE_HIGH).apply {
+            setSound(null, null)
+            enableVibration(false)
+        })
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(1, ongoing("Запуск…"), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         } else {
@@ -298,7 +303,7 @@ class LinkService : Service() {
         if (url.isEmpty()) { nm.cancel(8); return }
         val host = runCatching { Uri.parse(url).host }.getOrNull().orEmpty().removePrefix("www.")
         val view = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        nm.notify(8, Notification.Builder(this, "handoff").setSmallIcon(R.drawable.ic)
+        nm.notify(8, Notification.Builder(this, "handoff_banner").setSmallIcon(R.drawable.ic)
             .setContentTitle("Продолжить с «$sender»")
             .setContentText(title.ifBlank { host })
             .setSubText(host)

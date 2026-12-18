@@ -31,6 +31,8 @@ struct Transfer {
 struct Desk {
     state: StateInfo,
     pair_notif: u32,
+    /// Уведомление «Продолжить с …» (одно, обновляется).
+    handoff_notif: u32,
     /// ключ уведомления телефона → (id на рабочем столе, хеш содержимого)
     notifs: HashMap<String, (u32, u64)>,
     notifs_rev: HashMap<u32, (String, Vec<usize>)>,
@@ -355,16 +357,19 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
             }
         }
         Event::Activity { url, title } => {
-            app.d.lock().unwrap().handoff = (!url.is_empty()).then(|| (source.clone(), url, title, std::time::Instant::now()));
-            emit_state(app).await;
+            if url.is_empty() {
+                app.d.lock().unwrap().handoff = None;
+                emit_state(app).await;
+            } else {
+                offer_handoff(app, &source, url, title).await;
+            }
         }
         Event::Clip { text } => {
             // Скопированная на устройстве ссылка — тоже повод продолжить на ПК.
             let t = text.trim();
             if (t.starts_with("https://") || t.starts_with("http://")) && !t.contains(char::is_whitespace) && t.len() <= 4096 {
                 let title = t.split('/').nth(2).unwrap_or(t).to_string();
-                app.d.lock().unwrap().handoff = Some((source.clone(), t.to_string(), title, std::time::Instant::now()));
-                emit_state(app).await;
+                offer_handoff(app, &source, t.to_string(), title).await;
             }
             app.node
                 .remember_item(source.clone(), text.clone(), String::new(), true);
@@ -593,6 +598,22 @@ async fn desktop_events(app: Arc<App>) -> Result<()> {
 }
 
 async fn on_action(app: &Arc<App>, id: u32, key: String) {
+    let handoff = {
+        let mut d = app.d.lock().unwrap();
+        if id != 0 && d.handoff_notif == id {
+            d.handoff_notif = 0;
+            d.handoff.take()
+        } else {
+            None
+        }
+    };
+    if let Some((_, url, _, _)) = handoff {
+        if key == "open" || key == "default" {
+            spawn_detached("xdg-open", &[&url]);
+        }
+        emit_state(app).await;
+        return;
+    }
     let (is_pair, file, phone) = {
         let d = app.d.lock().unwrap();
         (
@@ -930,4 +951,20 @@ async fn refresh_desk_rects(app: &Arc<App>) {
     let r = share::virtual_rects(&app.dbus).await;
     app.d.lock().unwrap().desk_rects = r;
     emit_state(app).await;
+}
+
+/// Handoff с устройства: пункт в панели и уведомление с кнопкой «Открыть» (одно, обновляется; повтор той же ссылки не всплывает).
+async fn offer_handoff(app: &Arc<App>, source: &str, url: String, title: String) {
+    let (same, replaces) = {
+        let d = app.d.lock().unwrap();
+        (d.handoff.as_ref().is_some_and(|h| h.1 == url), d.handoff_notif)
+    };
+    app.d.lock().unwrap().handoff = Some((source.to_string(), url.clone(), title.clone(), std::time::Instant::now()));
+    emit_state(app).await;
+    if same {
+        return;
+    }
+    let name = app.node.state().devices.into_iter().find(|d| d.id == source).map(|d| d.name).unwrap_or_default();
+    let id = notify(app, replaces, "web-browser-symbolic", &format!("Продолжить с «{name}»"), &title, &["default", "Открыть", "open", "Открыть"], false).await;
+    app.d.lock().unwrap().handoff_notif = id;
 }
