@@ -104,6 +104,7 @@ async fn main() -> Result<()> {
             cache_dir: home.join("Library/Caches/Mostik").to_string_lossy().into(),
             download_dir: home.join("Downloads/Мостик").to_string_lossy().into(),
             fixed_addr: None,
+            album_dir: Some(home.join("Pictures/Мостик").to_string_lossy().into()),
         },
         Arc::new(Output),
         Some(tokio::runtime::Handle::current()),

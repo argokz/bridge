@@ -177,6 +177,7 @@ class MainActivity : ComponentActivity() {
                                         Toggle("Принимать текст в буфер", "clip:${d.id}", true)
                                         Toggle("Передавать уведомления", "notices:${d.id}", false) { NotifService.snapshot() }
                                         Toggle("Разрешить звуковой поиск", "ring:${d.id}", false)
+                                        SmartFolders(d)
                                         if (d.connected) TextButton({ Core.node?.requestClip(d.id) }) { Text("Запросить буфер") }
                                         TextButton({ forget = d }) { Text("Забыть устройство", color = MaterialTheme.colorScheme.error) }
                                     }
@@ -216,6 +217,7 @@ class MainActivity : ComponentActivity() {
                 Storage.choose(c, d.id, null)
                 c.prefs().edit().apply {
                     listOf("notices","clip","ring").forEach { remove("$it:${d.id}") }
+                AutoSync.forget(c, d.id)
                 }.apply()
             }
             forget = null
@@ -327,4 +329,36 @@ class MainActivity : ComponentActivity() {
             if (Core.node?.setAutoclip(d.id, v) != true) Core.error.value = "Не удалось изменить автобуфер"
         } })
     }
+}
+
+/** Умные папки для устройства: какие снимки сами уходят на него. */
+@Composable private fun SmartFolders(d: Device) {
+    val c = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var granted by remember { mutableStateOf(AutoSync.permitted(c)) }
+    val ask = rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions()) {
+        granted = AutoSync.permitted(c)
+        if (granted) AutoSync.kick(c, scope)
+    }
+    val sent by AutoSync.sent.collectAsStateWithLifecycle()
+    Heading("Умные папки")
+    Muted("Новые снимки сами уйдут на «${d.name}», когда оно в этой сети. На ПК — в «Изображения/Мостик». Включение действует с этого момента.")
+    if (!granted) OutlinedButton({ ask.launch(AutoSync.permissions()) }) { Text("Разрешить доступ к фото") }
+    AutoSync.SOURCES.forEach { s ->
+        var on by remember(d.id, s.key) { mutableStateOf(AutoSync.enabled(c, s.key, d.id)) }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(s.title + " → " + s.album, Modifier.weight(1f))
+            Switch(on, { v ->
+                on = v
+                AutoSync.set(c, s.key, d.id, v)
+                if (v && !AutoSync.permitted(c)) ask.launch(AutoSync.permissions()) else if (v) AutoSync.kick(c, scope)
+            })
+        }
+    }
+    var charge by remember(d.id) { mutableStateOf(AutoSync.onlyCharging(c, d.id)) }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text("Только на зарядке", Modifier.weight(1f))
+        Switch(charge, { v -> charge = v; AutoSync.setCharging(c, d.id, v); AutoSync.kick(c, scope) })
+    }
+    if (sent > 0) Muted("Отправлено снимков: $sent")
 }

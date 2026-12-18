@@ -599,18 +599,17 @@ fn spawn_detached(cmd: &str, args: &[&str]) {
     });
 }
 
-fn downloads_dir(home: &Path) -> PathBuf {
+/// Папка XDG пользователя («Загрузки», «Изображения») с учётом локализации.
+fn xdg_dir(home: &Path, key: &str, fallback: &str) -> PathBuf {
     let dirs = std::fs::read_to_string(home.join(".config/user-dirs.dirs")).unwrap_or_default();
     dirs.lines()
-        .find_map(|l| l.strip_prefix("XDG_DOWNLOAD_DIR="))
-        .map(|v| {
-            PathBuf::from(
-                v.trim_matches('"')
-                    .replace("$HOME", &home.to_string_lossy()),
-            )
-        })
-        .unwrap_or_else(|| home.join("Downloads"))
-        .join("Мостик")
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+        .map(|v| PathBuf::from(v.trim_matches('"').replace("$HOME", &home.to_string_lossy())))
+        .unwrap_or_else(|| home.join(fallback))
+}
+
+fn downloads_dir(home: &Path) -> PathBuf {
+    xdg_dir(home, "XDG_DOWNLOAD_DIR", "Downloads").join("Мостик")
 }
 
 struct Log;
@@ -641,6 +640,8 @@ async fn main() -> Result<()> {
         download_dir: downloads_dir(&home).to_string_lossy().into(),
         cache_dir: home.join(".cache/mostik").to_string_lossy().into(),
         fixed_addr: None,
+        // Фото и скриншоты умных папок — в «Изображения/Мостик/<устройство>/<альбом>».
+        album_dir: Some(xdg_dir(&home, "XDG_PICTURES_DIR", "Pictures").join("Мостик").to_string_lossy().into()),
     };
     let (tx, mut rx) = mpsc::channel(512);
     let node = Node::start(

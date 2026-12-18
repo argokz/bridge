@@ -2,8 +2,8 @@
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
-/// 4: картинки в буфере (ClipImage).
-pub const PROTO: u16 = 4;
+/// 4: картинки в буфере (ClipImage). 5: альбом в FileOffer (умные папки).
+pub const PROTO: u16 = 5;
 /// Наибольшая картинка буфера (сообщение целиком должно влезть в MAX_MSG).
 pub const MAX_IMAGE: usize = 12 << 20;
 const MAX_MSG: usize = 16 << 20;
@@ -83,6 +83,8 @@ pub enum Msg {
         name: String,
         size: u64,
         key: String,
+        /// Умные папки: подпапка у получателя («Камера», «Скриншоты»); пусто — обычный приём.
+        album: String,
     },
     FileAccept {
         id: u64,

@@ -27,6 +27,7 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(300);
 
 struct Job {
     location: String,
+    album: String,
     src: Arc<File>,
     name: String,
     size: u64,
@@ -65,6 +66,19 @@ impl FileState {
 }
 
 pub(crate) fn enqueue(inner: &Arc<Inner>, f: File, name: String, location: String) -> u64 {
+    enqueue_album(inner, f, name, location, String::new())
+}
+
+/// Имя альбома умной папки: одна безопасная подпапка (буквы, цифры, пробел, - _), до 40 символов.
+pub fn album(name: &str) -> Option<String> {
+    let a: String = name.trim().chars().take(40).collect();
+    let ok = !a.is_empty()
+        && a.chars().all(|c| c.is_alphanumeric() || " -_".contains(c))
+        && !a.starts_with(['-', ' ']);
+    ok.then_some(a)
+}
+
+pub(crate) fn enqueue_album(inner: &Arc<Inner>, f: File, name: String, location: String, album: String) -> u64 {
     let meta = match f.metadata() {
         Ok(m) if m.is_file() => m,
         _ => return 0,
@@ -86,6 +100,7 @@ pub(crate) fn enqueue(inner: &Arc<Inner>, f: File, name: String, location: Strin
         Job {
             src: Arc::new(f),
             location,
+            album,
             name: name.clone(),
             size,
             key,
@@ -182,7 +197,7 @@ async fn run_job(inner: Arc<Inner>, id: u64) {
 
 /// Ok(true) — доставлен и проверен; Ok(false) — отклонён/хеш не сошёлся; Err — обрыв (повторяем).
 async fn send_one(inner: &Arc<Inner>, id: u64) -> Result<bool> {
-    let (src, name, size, key, conn, cid) = {
+    let (src, name, size, key, album, conn, cid) = {
         let st = inner.st.lock().unwrap();
         let job = st.files.jobs.get(&id).context("нет задачи")?;
         let peer = st.peer.as_ref().context("нет соединения")?;
@@ -191,6 +206,7 @@ async fn send_one(inner: &Arc<Inner>, id: u64) -> Result<bool> {
             job.name.clone(),
             job.size,
             job.key.clone(),
+            job.album.clone(),
             peer.conn.clone(),
             peer.conn_id,
         )
@@ -204,6 +220,7 @@ async fn send_one(inner: &Arc<Inner>, id: u64) -> Result<bool> {
             name: name.clone(),
             size,
             key,
+            album,
         },
     ) {
         bail!("нет соединения");
@@ -291,10 +308,15 @@ pub(crate) fn on_done(inner: &Inner, id: u64, ok: bool) {
 
 // ───── приём ─────
 
-pub(crate) fn on_offer(inner: &Inner, cid: u64, id: u64, name: String, size: u64, key: String) {
-    let dir = inner.dir.read().unwrap().clone();
+pub(crate) fn on_offer(inner: &Inner, cid: u64, id: u64, name: String, size: u64, key: String, album_name: String) {
     let reject = || {
         inner.send_on(cid, Msg::FileReject { id });
+    };
+    let dir = if album_name.is_empty() {
+        inner.dir.read().unwrap().clone()
+    } else {
+        let Some(a) = album(&album_name) else { return reject() };
+        inner.albums.clone().unwrap_or_else(|| inner.dir.read().unwrap().clone()).join(a)
     };
     if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) || size > i64::MAX as u64 {
         return reject();

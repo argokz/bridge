@@ -144,6 +144,8 @@ pub(crate) struct St {
 pub(crate) struct Inner {
     pub fp: String,
     pub dir: RwLock<PathBuf>,
+    /// Корень альбомов умных папок для этого отправителя (если задан в Config).
+    pub albums: Option<PathBuf>,
     pub st: Mutex<St>,
     events: Arc<dyn Events>,
     ids: Arc<AtomicU64>,
@@ -154,8 +156,10 @@ pub(crate) struct Inner {
 }
 impl Inner {
     fn new(h: &Hub, r: &Record, dir: PathBuf) -> Arc<Self> {
+        let albums = h.cfg.album_dir.as_ref().and_then(|a| dir.file_name().map(|n| Path::new(a).join(n)));
         Arc::new(Self {
             fp: r.fp.clone(),
+            albums,
             dir: RwLock::new(dir),
             st: Mutex::default(),
             events: h.events.clone(),
@@ -868,6 +872,19 @@ impl Node {
             Err(_) => 0,
         }
     }
+    /// Умные папки: отправить файл в альбом получателя («Камера», «Скриншоты»).
+    pub fn send_file_fd_album(&self, fp: String, fd: i32, name: String, location: String, album: String) -> u64 {
+        use std::os::fd::FromRawFd;
+        if fd < 0 {
+            return 0;
+        }
+        // SAFETY: Kotlin передаёт владение через detachFd, включая случай отказа.
+        let f = unsafe { fs::File::from_raw_fd(fd) };
+        match (files::album(&album), self.h.link(&fp)) {
+            (Some(a), Some(l)) => files::enqueue_album(&l, f, name, location, a),
+            _ => 0,
+        }
+    }
     pub fn send_file_fd(&self, fp: String, fd: i32, name: String, location: String) -> u64 {
         use std::os::fd::FromRawFd;
         if fd < 0 {
@@ -1334,7 +1351,8 @@ fn dispatch(h: &Hub, l: &Arc<Inner>, cid: u64, m: Msg) {
             name,
             size,
             key,
-        } => files::on_offer(l, cid, id, name, size, key),
+            album,
+        } => files::on_offer(l, cid, id, name, size, key, album),
         Msg::FileAccept { id, offset } => files::on_accept(l, id, Some(offset)),
         Msg::FileReject { id } => files::on_accept(l, id, None),
         Msg::FileDone { id, ok } => files::on_done(l, id, ok),
