@@ -1,0 +1,39 @@
+{
+  "manifest_version": 3,
+  "name": "Мостик",
+  "version": "0.6.0",
+  "description": "Страница, ссылка, текст, картинка или видео с текущей секундой — на телефон или планшет через «Мостик».",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuWBun7E6K+5NVAYhMZBa0w69nJsI8U7J5NQQMBPlMV8K4sJFrLmop6J8EaqS3SfWOYbsiOtO/vAhdd9LH7efq/vTf61CveMVKROdJB4/BYLf+q1s2nEnvNnz6GW5WZDhmB9pkoCLbEl3RBLPRDeBzSOAU1Mhu/fjbLP2o39pxJHCycxV2xtXqBuGhP0HLFaaZ3hpS9u4akD8PpEAfle3DP8pRUwZ4oJMaMNqlHxj7TkweFFAOO4e6oR0uCxUTsTRy8zOHX6KFsavhuY2crrSMd+9MvTFIHo9tTjrvnLQQL4iZ/Nl65Wfn41awUArL5tULRuTt0sYK9cOblFxo/Vf2wIDAQAB",
+  "permissions": [
+    "nativeMessaging",
+    "contextMenus",
+    "activeTab",
+    "scripting"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "scripts": [
+      "background.js"
+    ]
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Мостик",
+    "default_icon": {
+      "16": "icon16.png",
+      "32": "icon32.png"
+    }
+  },
+  "icons": {
+    "16": "icon16.png",
+    "32": "icon32.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "mostik@mostik.dev",
+      "strict_min_version": "128.0"
+    }
+  }
+}

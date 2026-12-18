@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 0; width: 300px; color: #1b1f23; }
+  header { background: #1e88e5; color: #fff; padding: 12px 14px; font-weight: 600; font-size: 15px; }
+  .dev { padding: 10px 14px; border-bottom: 1px solid #eceff1; }
+  .name { font-weight: 600; }
+  .meta { color: #607d8b; font-size: 12px; margin: 2px 0 8px; }
+  button { font: inherit; border: 0; border-radius: 8px; padding: 6px 10px; background: #e3f2fd; color: #0d47a1; cursor: pointer; margin-right: 6px; }
+  button.main { background: #1e88e5; color: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+  .empty, .hint { padding: 12px 14px; color: #607d8b; }
+  .ok { color: #2e7d32; } .err { color: #c62828; }
+</style>
+<header>Мостик</header>
+<div id="list"><div class="empty">Загрузка…</div></div>
+<div class="hint">Правый клик по ссылке, тексту или картинке → «Мостик». Для YouTube отправляется текущая секунда видео.</div>
+<script src="popup.js"></script>
+</html>
