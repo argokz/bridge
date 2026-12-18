@@ -14,6 +14,7 @@ const proxyFactory = Gio.DBusProxy.makeProxyWrapper(`<node><interface name="dev.
   <method name="PairRequest"><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
   <method name="PairRespond"><arg type="s" direction="in"/><arg type="b" direction="in"/><arg type="b" direction="out"/></method>
   <method name="ShowWindow"><arg type="s" direction="in"/><arg type="s" direction="in"/></method>
+  <method name="ShowScreen"><arg type="s" direction="in"/></method>
   <method name="ClipImageChanged"><arg type="s" direction="in"/><arg type="ay" direction="in"/><arg type="u" direction="out"/></method>
   <method name="ClipChanged"><arg type="s" direction="in"/><arg type="u" direction="out"/></method>
   <method name="SetAutoclip"><arg type="s" direction="in"/><arg type="b" direction="in"/><arg type="b" direction="out"/></method>
@@ -69,6 +70,7 @@ const Indicator = GObject.registerClass(class MostikIndicator extends PanelMenu.
             const item = new PopupMenu.PopupSubMenuMenuItem(`${title} · ${status}`);
             this.menu.addMenuItem(item);
             if (d.connected) {
+                item.menu.addAction('Экран устройства', () => proxy.ShowScreenRemote(d.id));
                 item.menu.addAction('Отправить файлы…', () => proxy.ShowWindowRemote(d.id, 'files'));
                 item.menu.addAction('Отправить буфер', () => St.Clipboard.get_default().get_text(
                     St.ClipboardType.CLIPBOARD, (_c, t) => {
