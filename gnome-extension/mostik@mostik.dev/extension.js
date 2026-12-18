@@ -14,6 +14,7 @@ const proxyFactory = Gio.DBusProxy.makeProxyWrapper(`<node><interface name="dev.
   <method name="PairRequest"><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
   <method name="PairRespond"><arg type="s" direction="in"/><arg type="b" direction="in"/><arg type="b" direction="out"/></method>
   <method name="ShowWindow"><arg type="s" direction="in"/><arg type="s" direction="in"/></method>
+  <method name="ClipImageChanged"><arg type="s" direction="in"/><arg type="ay" direction="in"/><arg type="u" direction="out"/></method>
   <method name="ClipChanged"><arg type="s" direction="in"/><arg type="u" direction="out"/></method>
   <method name="SetAutoclip"><arg type="s" direction="in"/><arg type="b" direction="in"/><arg type="b" direction="out"/></method>
   <method name="PcClipboard"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
@@ -21,6 +22,7 @@ const proxyFactory = Gio.DBusProxy.makeProxyWrapper(`<node><interface name="dev.
   <method name="Ring"><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
   <signal name="StateChanged"><arg type="s"/></signal>
   <signal name="ClipboardFromPhone"><arg type="s"/></signal>
+  <signal name="ClipboardImageFromPhone"><arg type="s"/><arg type="s"/></signal>
 </interface></node>`);
 
 const Indicator = GObject.registerClass(class MostikIndicator extends PanelMenu.Button {
@@ -102,6 +104,14 @@ export default class MostikExtension extends Extension {
                 this.received = text;
                 St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, text);
             });
+            this.imageId = p.connectSignal('ClipboardImageFromPhone', (_p, _s, [mime, path]) => {
+                try {
+                    const [, bytes] = GLib.file_get_contents(path);
+                    St.Clipboard.get_default().set_content(St.ClipboardType.CLIPBOARD, mime, new GLib.Bytes(bytes));
+                } catch (e) {
+                    logError(e, 'Мостик: картинка из буфера');
+                }
+            });
             this.selection = global.display.get_selection();
             this.selectionId = this.selection.connect('owner-changed', (_selection, kind) => {
                 // Только если хоть одно устройство на связи с включённым автобуфером: иначе буфер не читаем.
@@ -109,7 +119,18 @@ export default class MostikExtension extends Extension {
                 if (this.timer) GLib.source_remove(this.timer);
                 this.timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
                     this.timer = 0;
-                    St.Clipboard.get_default().get_text(St.ClipboardType.CLIPBOARD, (_cb, text) => {
+                    const cb = St.Clipboard.get_default();
+                    const types = cb.get_mimetypes(St.ClipboardType.CLIPBOARD);
+                    const image = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].find(t => types.includes(t));
+                    // Картинка без текста (скриншот, «Копировать изображение»): отдаём байты ядру.
+                    if (image && !types.includes('text/plain') && !types.includes('text/plain;charset=utf-8')) {
+                        cb.get_content(St.ClipboardType.CLIPBOARD, image, (_c, bytes) => {
+                            const data = bytes?.get_data();
+                            if (data?.length && this.indicator === indicator) p.ClipImageChangedRemote(image, data);
+                        });
+                        return GLib.SOURCE_REMOVE;
+                    }
+                    cb.get_text(St.ClipboardType.CLIPBOARD, (_cb, text) => {
                         if (!text || this.indicator !== indicator) return;
                         if (text !== this.received) p.ClipChangedRemote(text);
                         this.received = null;
@@ -133,6 +154,7 @@ export default class MostikExtension extends Extension {
         if (this.proxy) {
             this.proxy.disconnectSignal(this.stateId);
             this.proxy.disconnectSignal(this.clipId);
+            this.proxy.disconnectSignal(this.imageId);
             this.proxy.disconnect(this.ownerId);
         }
         this.indicator?.destroy();

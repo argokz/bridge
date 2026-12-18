@@ -2,7 +2,13 @@
 //! File locations and clipboard history never leave the host via this module.
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
-use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf, time::SystemTime};
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 const DAY: u64 = 86_400;
 const LIMIT: usize = 40;
@@ -39,6 +45,10 @@ pub(crate) fn sensitive(text: &str) -> bool {
             && !s.contains(char::is_whitespace)
             && digits > 0
             && text.contains(char::is_uppercase))
+}
+/// Записи истории буфера: текст и картинки.
+pub(crate) fn is_clip(kind: &str) -> bool {
+    kind == "clip" || kind == "image"
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Item {
@@ -84,7 +94,23 @@ impl Shelf {
         f.write_all(&serde_json::to_vec(self)?)?;
         f.sync_all()?;
         fs::rename(tmp, &self.file)?;
+        self.gc();
         Ok(())
+    }
+    /// Каталог картинок истории буфера (рядом с shelf.json).
+    pub fn images_dir(&self) -> PathBuf {
+        self.file.with_file_name("clips")
+    }
+    /// Удалить картинки, на которые больше не ссылается ни одна запись.
+    fn gc(&self) {
+        let dir = self.images_dir();
+        let Ok(rd) = fs::read_dir(&dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if !self.items.iter().any(|i| Path::new(&i.path) == p) {
+                let _ = fs::remove_file(p);
+            }
+        }
     }
     pub fn prune(&mut self) -> Result<bool> {
         let time = now();
@@ -115,11 +141,11 @@ impl Shelf {
                 if op == "history-off" {
                     s.history = false;
                 }
-                s.items.retain(|i| i.kind != "clip");
+                s.items.retain(|i| !is_clip(&i.kind));
             }
             "clear" => s
                 .items
-                .retain(|i| i.kind == "clip" || i.pinned || i.pending),
+                .retain(|i| is_clip(&i.kind) || i.pinned || i.pending),
             "forget" => {
                 s.items.retain(|i| i.peer != id);
                 s.seen.retain(|(k, _)| !k.starts_with(id));
@@ -159,7 +185,7 @@ impl Shelf {
             !text.trim().is_empty() && text.len() <= 32768 && !text.contains('\0'),
             "Допустимо от 1 до 32768 байт"
         );
-        if kind == "clip" && (!self.history || sensitive(text)) {
+        if is_clip(kind) && !self.history || kind == "clip" && sensitive(text) {
             return Ok(false);
         }
         self.prune()?;
@@ -180,16 +206,16 @@ impl Shelf {
         };
         let mut s = self.clone();
         let mut pinned = false;
-        if kind == "clip" {
+        if is_clip(kind) {
             if let Some(n) = s
                 .items
                 .iter()
-                .position(|i| i.peer == peer && i.kind == kind && i.text == text)
+                .position(|i| i.peer == peer && i.kind == kind && i.text == text && i.path == path)
             {
                 pinned = s.items.remove(n).pinned;
             }
         }
-        let same = |i: &&Item| (i.kind == "clip") == (kind == "clip");
+        let same = |i: &&Item| is_clip(&i.kind) == is_clip(kind);
         if s.items.iter().filter(same).count() >= LIMIT {
             let n = s
                 .items

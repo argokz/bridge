@@ -159,6 +159,13 @@ class LinkService : Service() {
                     getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Мостик · $sender", e.text))
                 }
             }
+            is Event.ClipImage -> if (allowed(id, "clip") && Core.device(id)?.paired == true) {
+                val uri = clipImageUri(e.path)
+                withContext(Dispatchers.Main) {
+                    AutoClip.ownSetAt = android.os.SystemClock.uptimeMillis()
+                    getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newUri(contentResolver, "Мостик · $sender", uri))
+                }
+            }
             is Event.ClipReq -> if (allowed(id, "clip")) {
                 val action = Intent(this, ShareActivity::class.java).setAction(ShareActivity.CLIP).putExtra("target", id)
                 val open = PendingIntent.getActivity(this, id.hashCode(), action, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)

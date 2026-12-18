@@ -79,6 +79,11 @@ pub enum Event {
     Clip {
         text: String,
     },
+    /// Картинка из буфера соседа сохранена во внутренней папке; хост кладёт её в системный буфер.
+    ClipImage {
+        mime: String,
+        path: String,
+    },
     ClipReq,
     Ring,
     Url {

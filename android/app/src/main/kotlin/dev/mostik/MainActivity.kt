@@ -153,9 +153,13 @@ class MainActivity : ComponentActivity() {
                                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                             Button({ target = d.id; picker.launch(arrayOf("*/*")) }, Modifier.weight(1f)) { Text("Файлы") }
                                             FilledTonalButton({
-                                                val text = c.clipText() ?: return@FilledTonalButton
+                                                val image = c.clipImage()
+                                                val text = if (image == null) c.clipText() ?: return@FilledTonalButton else ""
                                                 scope.launch {
-                                                    val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Core.node?.sendClip(d.id, text) == true }
+                                                    val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                                        if (image != null) Core.node?.sendClipImage(d.id, image.first, image.second) == true
+                                                        else Core.node?.sendClip(d.id, text) == true
+                                                    }
                                                     c.toast(if (ok) "Буфер → ${d.name}" else "Не удалось отправить текст")
                                                 }
                                             }, Modifier.weight(1f)) { Text("Буфер →") }

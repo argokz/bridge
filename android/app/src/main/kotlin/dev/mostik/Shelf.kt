@@ -64,7 +64,7 @@ private fun edit(op: String, id: String = "") {
     val items = remember(raw,history) {
         val a = if (raw.isEmpty()) null else JSONObject(raw).getJSONArray("items")
         List(a?.length() ?: 0) { a!!.getJSONObject(it) }
-            .filter { (it.getString("kind") == "clip") == history }.sortedByDescending { it.getBoolean("pinned") }
+            .filter { (it.getString("kind") in listOf("clip", "image")) == history }.sortedByDescending { it.getBoolean("pinned") }
     }
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         FilterChip(!history, { history = false; search = "" }, { Text("Общая полка") })
@@ -130,18 +130,24 @@ private fun edit(op: String, id: String = "") {
     val id = i.getString("id")
     val text = i.getString("text")
     val kind = i.getString("kind")
-    val file = kind == "file"
-    val uri = remember(id) { Uri.parse(if (file) i.getString("path") else text) }
+    val image = kind == "image"
+    val file = kind == "file" || image
+    val uri = remember(id) { if (image) c.clipImageUri(i.getString("path")) else Uri.parse(if (file) i.getString("path") else text) }
     val pending = i.getBoolean("pending")
     val pin = i.getBoolean("pinned")
     var more by remember { mutableStateOf(false) }
     var remove by remember { mutableStateOf(false) }
     Panel {
-        val type = when (kind) { "file" -> "Файл"; "link" -> "Ссылка"; "clip" -> "Буфер"; else -> "Заметка" }
+        val type = when (kind) { "file" -> "Файл"; "link" -> "Ссылка"; "clip" -> "Буфер"; "image" -> "Картинка"; else -> "Заметка" }
         val direction = if (i.getBoolean("incoming")) "От" else "Для"
         val date = DateFormat.format("dd.MM HH:mm", i.getLong("time")*1000)
         Muted("${if (pin) "★ " else ""}$type · $date · $direction ${peer?.label().orEmpty()}")
-        if (file && mime(text).startsWith("image/") && Build.VERSION.SDK_INT >= 29) {
+        if (image) {
+            val thumb by produceState<android.graphics.Bitmap?>(null, id) {
+                value = withContext(Dispatchers.IO) { runCatching { thumbnail(i.getString("path")) }.getOrNull() }
+            }
+            thumb?.let { Image(it.asImageBitmap(), "Картинка", Modifier.fillMaxWidth().heightIn(max=150.dp), contentScale=ContentScale.Fit) }
+        } else if (file && mime(text).startsWith("image/") && Build.VERSION.SDK_INT >= 29) {
             val thumb by produceState<android.graphics.Bitmap?>(null,uri) {
                 value = withContext(Dispatchers.IO) {
                     runCatching { c.contentResolver.loadThumbnail(uri,Size(480,280),null) }.getOrNull()
@@ -153,6 +159,11 @@ private fun edit(op: String, id: String = "") {
         if (text.length > 60 || text.lines().size > 4) TextButton({ more = !more }) { Text(if (more) "Свернуть" else "Весь текст") }
         if (pending) Muted("Ожидает подтверждения доставки")
         Row(Modifier.horizontalScroll(rememberScrollState())) {
+            if (image) TextButton({
+                AutoClip.ownSetAt = android.os.SystemClock.uptimeMillis()
+                c.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newUri(c.contentResolver, "Мостик", uri))
+                c.toast("Картинка скопирована")
+            }) { Text("Копировать") }
             if (!file) TextButton({
                 c.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Мостик", text))
                 c.toast("Скопировано")
@@ -160,14 +171,14 @@ private fun edit(op: String, id: String = "") {
             if (file || kind == "link") TextButton({
                 runCatching {
                     val view = Intent(Intent.ACTION_VIEW)
-                    if (file) view.setDataAndType(uri,mime(text)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) else view.data = uri
+                    if (file) view.setDataAndType(uri, if (image) mime(i.getString("path")) else mime(text)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) else view.data = uri
                     c.startActivity(view)
                 }.onFailure { c.toast("Нет доступа к файлу или подходящего приложения") }
             }) { Text("Открыть") }
             TextButton({
                 runCatching {
                     val send = Intent(Intent.ACTION_SEND)
-                    if (file) send.setType(mime(text)).putExtra(Intent.EXTRA_STREAM,uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    if (file) send.setType(if (image) mime(i.getString("path")) else mime(text)).putExtra(Intent.EXTRA_STREAM,uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     else send.setType("text/plain").putExtra(Intent.EXTRA_TEXT,text)
                     c.startActivity(Intent.createChooser(send,"Переслать"))
                 }.onFailure { c.toast("Не удалось открыть меню отправки") }
@@ -177,4 +188,13 @@ private fun edit(op: String, id: String = "") {
         }
     }
     if (remove) Confirm(if (pending) "Прекратить повторную отправку? Сообщение могло уже дойти." else "Убрать запись?",{remove=false}) { edit("remove",id) }
+}
+
+/** Уменьшенная копия картинки истории: декодируем с прореживанием, чтобы не тратить память. */
+private fun thumbnail(path: String): android.graphics.Bitmap? {
+    val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    android.graphics.BitmapFactory.decodeFile(path, o)
+    var sample = 1
+    while (o.outWidth / (sample * 2) >= 480 && o.outHeight / (sample * 2) >= 280) sample *= 2
+    return android.graphics.BitmapFactory.decodeFile(path, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
 }

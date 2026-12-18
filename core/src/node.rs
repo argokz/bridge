@@ -228,6 +228,37 @@ struct Hub {
     shutdown: Notify,
 }
 impl Hub {
+    /// Сохранить картинку буфера в каталог истории (имя — хеш содержимого, повтор не дублирует файл).
+    fn save_clip_image(&self, mime: &str, data: &[u8]) -> Result<PathBuf> {
+        let ext = image_ext(mime).context("неподдерживаемый тип картинки")?;
+        ensure!(!data.is_empty() && data.len() <= msg::MAX_IMAGE, "картинка слишком большая");
+        ensure!(image_ext(sniff_image(data)) == Some(ext), "содержимое не совпадает с типом");
+        let dir = self.shelf.lock().unwrap().images_dir();
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{}.{ext}", &blake3::hash(data).to_hex()[..32]));
+        if !path.exists() {
+            let tmp = path.with_extension("tmp");
+            fs::write(&tmp, data)?;
+            fs::rename(&tmp, &path)?;
+        }
+        Ok(path)
+    }
+    fn remember_image(&self, peer: &str, path: &Path, size: usize, incoming: bool) {
+        let text = if size < 1 << 20 {
+            format!("Изображение · {} КБ", size.div_ceil(1024))
+        } else {
+            format!("Изображение · {:.1} МБ", size as f64 / 1_048_576.0)
+        };
+        let saved = self
+            .shelf
+            .lock()
+            .unwrap()
+            .add(peer, "image", &text, &path.to_string_lossy(), incoming, None)
+            .unwrap_or(false);
+        if saved {
+            self.changed()
+        }
+    }
     fn changed(&self) {
         self.events.on_event(String::new(), Event::ShelfChanged)
     }
@@ -474,6 +505,34 @@ impl Node {
             rt: Mutex::new(rt),
         }))
     }
+    /// Устройства на связи с включённым автобуфером.
+    fn autoclip_targets(&self) -> Vec<String> {
+        let g = self.h.registry.lock().unwrap();
+        g.book
+            .records
+            .values()
+            .filter(|r| r.autoclip)
+            .filter(|r| g.links.get(&r.fp).is_some_and(|l| l.st.lock().unwrap().peer.is_some()))
+            .map(|r| r.fp.clone())
+            .collect()
+    }
+    fn send_image_to(&self, targets: Vec<String>, mime: String, data: Vec<u8>) -> u32 {
+        // Проверка типа по содержимому — до отправки: соседу уходит только настоящая картинка.
+        let Ok(path) = self.h.save_clip_image(&mime, &data) else {
+            return 0;
+        };
+        let path = Some(path);
+        let mut n = 0;
+        for fp in targets {
+            if self.send(&fp, Msg::ClipImage { mime: mime.clone(), data: data.clone() }) {
+                n += 1;
+                if let Some(p) = &path {
+                    self.h.remember_image(&fp, p, data.len(), false);
+                }
+            }
+        }
+        n
+    }
     pub fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.h.ep.local_addr()?)
     }
@@ -626,24 +685,51 @@ impl Node {
             return 0;
         }
         let h = clip_hash(&text);
-        {
-            let mut seen = self.h.clip_seen.lock().unwrap();
-            if *seen == h {
-                return 0;
-            }
-            *seen = h;
+        if *self.h.clip_seen.lock().unwrap() == h {
+            return 0;
         }
-        let targets: Vec<String> = {
-            let g = self.h.registry.lock().unwrap();
-            g.book
-                .records
-                .values()
-                .filter(|r| r.autoclip)
-                .filter(|r| g.links.get(&r.fp).is_some_and(|l| l.st.lock().unwrap().peer.is_some()))
-                .map(|r| r.fp.clone())
-                .collect()
-        };
-        targets.into_iter().filter(|fp| self.send(fp, Msg::clip(text.clone()))).count() as u32
+        // «Уже видели» отмечаем, только если есть кому отправить: иначе после включения
+        // автобуфера тот же текст не ушёл бы.
+        let targets = self.autoclip_targets();
+        if targets.is_empty() {
+            return 0;
+        }
+        *self.h.clip_seen.lock().unwrap() = h;
+        let sent: Vec<String> = targets.into_iter().filter(|fp| self.send(fp, Msg::clip(text.clone()))).collect();
+        for fp in &sent {
+            self.remember_item(fp.clone(), text.clone(), String::new(), false);
+        }
+        sent.len() as u32
+    }
+    /// Автобуфер для картинок: как clip_changed, но для PNG/JPEG/WebP/GIF до 12 МБ.
+    pub fn clip_image_changed(&self, mime: String, data: Vec<u8>) -> u32 {
+        if image_ext(&mime).is_none() || data.is_empty() || data.len() > msg::MAX_IMAGE {
+            return 0;
+        }
+        let hash = clip_hash(&data);
+        if *self.h.clip_seen.lock().unwrap() == hash {
+            return 0;
+        }
+        let targets = self.autoclip_targets();
+        if targets.is_empty() {
+            return 0;
+        }
+        *self.h.clip_seen.lock().unwrap() = hash;
+        self.send_image_to(targets, mime, data)
+    }
+    /// Отправить картинку из буфера одному устройству (кнопка «Буфер →»).
+    pub fn send_clip_image(&self, fp: String, mime: String, data: Vec<u8>) -> bool {
+        if image_ext(&mime).is_none() || data.is_empty() || data.len() > msg::MAX_IMAGE {
+            return false;
+        }
+        *self.h.clip_seen.lock().unwrap() = clip_hash(&data);
+        self.send_image_to(vec![fp], mime, data) == 1
+    }
+    /// Путь к картинке истории буфера для копирования обратно (проверяет, что она внутри каталога истории).
+    pub fn clip_image_path(&self, path: String) -> Option<String> {
+        let dir = self.h.shelf.lock().unwrap().images_dir();
+        let p = Path::new(&path);
+        (p.parent() == Some(dir.as_path()) && p.is_file()).then_some(path)
     }
     pub fn shelf_json(&self) -> String {
         let mut s = self.h.shelf.lock().unwrap();
@@ -1151,6 +1237,14 @@ fn dispatch(h: &Hub, l: &Arc<Inner>, cid: u64, m: Msg) {
             *h.clip_seen.lock().unwrap() = clip_hash(&text);
             l.emit(Event::Clip { text })
         }
+        Msg::ClipImage { mime, data } => match h.save_clip_image(&mime, &data) {
+            Ok(path) => {
+                *h.clip_seen.lock().unwrap() = clip_hash(&data);
+                h.remember_image(&l.fp, &path, data.len(), true);
+                l.emit(Event::ClipImage { mime, path: path.to_string_lossy().into_owned() })
+            }
+            Err(e) => warn!("картинка буфера отклонена: {e:#}"),
+        },
         Msg::ClipZ { data } => {
             if let Ok(text) = msg::unclip(&data) {
                 *h.clip_seen.lock().unwrap() = clip_hash(&text);
@@ -1377,7 +1471,32 @@ async fn reconnect(h: Arc<Hub>) {
     }
 }
 
-fn clip_hash(text: &str) -> u64 {
-    let h = blake3::hash(text.as_bytes());
+fn clip_hash(data: impl AsRef<[u8]>) -> u64 {
+    let h = blake3::hash(data.as_ref());
     u64::from_le_bytes(h.as_bytes()[..8].try_into().unwrap())
+}
+
+fn image_ext(mime: &str) -> Option<&'static str> {
+    match mime {
+        "image/png" => Some("png"),
+        "image/jpeg" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        _ => None,
+    }
+}
+
+/// Тип по сигнатуре: не доверяем заявленному mime.
+fn sniff_image(d: &[u8]) -> &'static str {
+    if d.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if d.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else if d.len() > 12 && &d[..4] == b"RIFF" && &d[8..12] == b"WEBP" {
+        "image/webp"
+    } else if d.starts_with(b"GIF8") {
+        "image/gif"
+    } else {
+        ""
+    }
 }

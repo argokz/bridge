@@ -2,7 +2,10 @@
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
-pub const PROTO: u16 = 3;
+/// 4: картинки в буфере (ClipImage).
+pub const PROTO: u16 = 4;
+/// Наибольшая картинка буфера (сообщение целиком должно влезть в MAX_MSG).
+pub const MAX_IMAGE: usize = 12 << 20;
 const MAX_MSG: usize = 16 << 20;
 /// Текст буфера длиннее этого сжимается LZ4.
 const CLIP_COMPRESS_FROM: usize = 2048;
@@ -98,6 +101,11 @@ pub enum Msg {
     },
     NoteAck {
         id: String,
+    },
+    /// Картинка из буфера (PNG/JPEG/WebP/GIF), до MAX_IMAGE.
+    ClipImage {
+        mime: String,
+        data: Vec<u8>,
     },
 }
 
