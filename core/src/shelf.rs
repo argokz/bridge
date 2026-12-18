@@ -12,7 +12,7 @@ pub fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
-fn sensitive(text: &str) -> bool {
+pub(crate) fn sensitive(text: &str) -> bool {
     let s = text.trim().to_lowercase();
     let digits = s.chars().filter(|c| c.is_ascii_digit()).count();
     (digits >= 3 && s.chars().all(|c| c.is_ascii_digit() || " -".contains(c)))

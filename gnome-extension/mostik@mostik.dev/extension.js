@@ -14,6 +14,8 @@ const proxyFactory = Gio.DBusProxy.makeProxyWrapper(`<node><interface name="dev.
   <method name="PairRequest"><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
   <method name="PairRespond"><arg type="s" direction="in"/><arg type="b" direction="in"/><arg type="b" direction="out"/></method>
   <method name="ShowWindow"><arg type="s" direction="in"/><arg type="s" direction="in"/></method>
+  <method name="ClipChanged"><arg type="s" direction="in"/><arg type="u" direction="out"/></method>
+  <method name="SetAutoclip"><arg type="s" direction="in"/><arg type="b" direction="in"/><arg type="b" direction="out"/></method>
   <method name="PcClipboard"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
   <method name="RequestPhoneClipboard"><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
   <method name="Ring"><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
@@ -36,7 +38,7 @@ const Indicator = GObject.registerClass(class MostikIndicator extends PanelMenu.
         this.menu.removeAll();
         const online = s?.devices.filter(d => d.connected) ?? [];
         this.icon.opacity = online.length ? 255 : 120;
-        if (!online.some(d => d.id === this.autoTarget)) this.autoTarget = null;
+        this.autoclip = online.some(d => d.autoclip);
         const battery = online.length === 1 && online[0].battery >= 0 ? ` ${online[0].battery}%${online[0].charging ? '⚡' : ''}` : '';
         this.label.text = online.length > 1 ? ` ${online.length}` : battery;
         const line = text => this.menu.addMenuItem(new PopupMenu.PopupMenuItem(text, {reactive: false}));
@@ -71,12 +73,8 @@ const Indicator = GObject.registerClass(class MostikIndicator extends PanelMenu.
                         if (t) proxy.PcClipboardRemote(d.id, t);
                         else Main.notify('Мостик', 'Нет текста в буфере');
                     }));
-                const sync = new PopupMenu.PopupSwitchMenuItem('Автобуфер с ПК до отключения', this.autoTarget === d.id);
-                sync.connect('toggled', (_row, enabled) => {
-                    this.autoTarget = enabled ? d.id : null;
-                    this.menu.close();
-                    this.render(s);
-                });
+                const sync = new PopupMenu.PopupSwitchMenuItem('Автобуфер', d.autoclip);
+                sync.connect('toggled', (_row, enabled) => proxy.SetAutoclipRemote(d.id, enabled));
                 item.menu.addMenuItem(sync);
                 item.menu.addAction('Запросить буфер', () => proxy.RequestPhoneClipboardRemote(d.id));
                 item.menu.addAction('Найти устройство', () => proxy.RingRemote(d.id));
@@ -106,14 +104,14 @@ export default class MostikExtension extends Extension {
             });
             this.selection = global.display.get_selection();
             this.selectionId = this.selection.connect('owner-changed', (_selection, kind) => {
-                const target = indicator.autoTarget;
-                if (!target || kind !== Meta.SelectionType.SELECTION_CLIPBOARD) return;
+                // Только если хоть одно устройство на связи с включённым автобуфером: иначе буфер не читаем.
+                if (!indicator.autoclip || kind !== Meta.SelectionType.SELECTION_CLIPBOARD) return;
                 if (this.timer) GLib.source_remove(this.timer);
                 this.timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
                     this.timer = 0;
                     St.Clipboard.get_default().get_text(St.ClipboardType.CLIPBOARD, (_cb, text) => {
-                        if (!text || this.indicator !== indicator || indicator.autoTarget !== target) return;
-                        if (text !== this.received) p.PcClipboardRemote(target, text);
+                        if (!text || this.indicator !== indicator) return;
+                        if (text !== this.received) p.ClipChangedRemote(text);
                         this.received = null;
                     });
                     return GLib.SOURCE_REMOVE;

@@ -427,3 +427,42 @@ async fn history_opt_in_dedup_pin_and_clear() {
     assert!(shelf(&a).is_empty());
     assert!(!a.node.edit_shelf("ack".into(), "".into()));
 }
+
+fn clips(n: &TestNode) -> Vec<String> {
+    n.log
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::Clip { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn autoclip_reaches_only_enabled_devices_skips_secrets_and_echo() {
+    let (a, b, c) = (TestNode::new("A"), TestNode::new("B"), TestNode::new("C"));
+    pair(&a, &b).await;
+    pair(&a, &c).await;
+    // Выключено по умолчанию: ничего не уходит.
+    assert_eq!(a.node.clip_changed("первое".into()), 0);
+    assert!(a.node.set_autoclip(b.id(), true));
+    assert!(a.node.state().devices.iter().any(|d| d.id == b.id() && d.autoclip));
+    assert_eq!(a.node.clip_changed("ссылка https://example.org".into()), 1);
+    wait(|| clips(&b) == ["ссылка https://example.org"]).await;
+    assert!(clips(&c).is_empty(), "C не включал автобуфер");
+    // Повтор того же текста и похожее на секреты не отправляются.
+    assert_eq!(a.node.clip_changed("ссылка https://example.org".into()), 0);
+    assert_eq!(a.node.clip_changed("Ваш код подтверждения 4821".into()), 0);
+    assert_eq!(a.node.clip_changed("password: hunter2".into()), 0);
+    // Эхо: B получил текст, вставил в свой буфер, его наблюдатель сообщил о смене — обратно не шлём.
+    assert!(b.node.set_autoclip(a.id(), true));
+    assert_eq!(b.node.clip_changed("ссылка https://example.org".into()), 0);
+    assert_eq!(b.node.clip_changed("ответ с B".into()), 1);
+    wait(|| clips(&a).contains(&"ответ с B".to_string())).await;
+    // Флаг переживает перезапуск записи о паре.
+    assert!(a.node.set_autoclip(b.id(), false));
+    assert_eq!(a.node.clip_changed("после выключения".into()), 0);
+}

@@ -50,6 +50,9 @@ struct Record {
     dial: bool,
     #[serde(default)]
     favorite: bool,
+    /// Автобуфер: всё, что копируется здесь, сразу уходит этому устройству.
+    #[serde(default)]
+    autoclip: bool,
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Book {
@@ -208,6 +211,8 @@ struct Registry {
 }
 struct Hub {
     shelf: Mutex<crate::shelf::Shelf>,
+    /// Хеш последнего текста буфера, пришедшего от соседа или ушедшего соседям (защита от эха).
+    clip_seen: Mutex<u64>,
     cfg: Config,
     id: Identity,
     events: Arc<dyn Events>,
@@ -275,6 +280,7 @@ impl Hub {
                 connected: p.is_some(),
                 paired: true,
                 favorite: r.favorite,
+                autoclip: r.autoclip,
                 shelf: p.is_some_and(|p| p.shelf),
                 battery: p.map_or(-1, |p| p.battery),
                 charging: p.is_some_and(|p| p.charging),
@@ -406,6 +412,7 @@ impl Node {
         };
         let h = Arc::new(Hub {
             shelf: Mutex::new(crate::shelf::Shelf::load(&cfg.data_dir)?),
+            clip_seen: Mutex::new(0),
             cfg,
             id,
             events,
@@ -595,6 +602,48 @@ impl Node {
         drop(g);
         self.h.emit();
         true
+    }
+    pub fn set_autoclip(&self, fp: String, value: bool) -> bool {
+        let mut g = self.h.registry.lock().unwrap();
+        let Some(r) = g.book.records.get_mut(&fp) else {
+            return false;
+        };
+        let old = r.autoclip;
+        r.autoclip = value;
+        if g.book.save(&self.h.cfg).is_err() {
+            g.book.records.get_mut(&fp).unwrap().autoclip = old;
+            return false;
+        }
+        drop(g);
+        self.h.emit();
+        true
+    }
+    /// Автобуфер: локальный буфер изменился. Рассылает текст всем подключённым устройствам
+    /// с включённым автобуфером. Пропускает пустое, огромное, похожее на пароли и коды,
+    /// а также то, что само только что пришло от соседа. Возвращает число адресатов.
+    pub fn clip_changed(&self, text: String) -> u32 {
+        if text.trim().is_empty() || text.len() > 1 << 20 || crate::shelf::sensitive(&text) {
+            return 0;
+        }
+        let h = clip_hash(&text);
+        {
+            let mut seen = self.h.clip_seen.lock().unwrap();
+            if *seen == h {
+                return 0;
+            }
+            *seen = h;
+        }
+        let targets: Vec<String> = {
+            let g = self.h.registry.lock().unwrap();
+            g.book
+                .records
+                .values()
+                .filter(|r| r.autoclip)
+                .filter(|r| g.links.get(&r.fp).is_some_and(|l| l.st.lock().unwrap().peer.is_some()))
+                .map(|r| r.fp.clone())
+                .collect()
+        };
+        targets.into_iter().filter(|fp| self.send(fp, Msg::clip(text.clone()))).count() as u32
     }
     pub fn shelf_json(&self) -> String {
         let mut s = self.h.shelf.lock().unwrap();
@@ -956,6 +1005,7 @@ fn dial(h: &Arc<Hub>, fp: String, name: String, addr: SocketAddr, pair: bool) ->
                 addr: Some(addr.to_string()),
                 dial: true,
                 favorite: false,
+                autoclip: false,
                 folder: String::new(),
             };
             session(h.clone(), c, s, r, record, pair).await
@@ -996,6 +1046,7 @@ async fn session(
         if let Some(old) = g.book.records.get(&fp) {
             rec.folder = old.folder.clone();
             rec.favorite = old.favorite;
+            rec.autoclip = old.autoclip;
             rec.name = old.name.clone();
             if pair && g.links[&fp].st.lock().unwrap().peer.is_some() {
                 bail!("Уже подключено")
@@ -1096,9 +1147,13 @@ fn dispatch(h: &Hub, l: &Arc<Inner>, cid: u64, m: Msg) {
             }
             h.emit();
         }
-        Msg::Clip { text } => l.emit(Event::Clip { text }),
+        Msg::Clip { text } => {
+            *h.clip_seen.lock().unwrap() = clip_hash(&text);
+            l.emit(Event::Clip { text })
+        }
         Msg::ClipZ { data } => {
             if let Ok(text) = msg::unclip(&data) {
+                *h.clip_seen.lock().unwrap() = clip_hash(&text);
                 l.emit(Event::Clip { text })
             }
         }
@@ -1320,4 +1375,9 @@ async fn reconnect(h: Arc<Hub>) {
             _=h.kick.notified()=>delay=1,
         }
     }
+}
+
+fn clip_hash(text: &str) -> u64 {
+    let h = blake3::hash(text.as_bytes());
+    u64::from_le_bytes(h.as_bytes()[..8].try_into().unwrap())
 }

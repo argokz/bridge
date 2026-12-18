@@ -9,6 +9,9 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- Автобуфер: READ_LOGS выдаётся только вручную через adb, окно — через настройки/appops. -->
+    <uses-permission android:name="android.permission.READ_LOGS" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <application android:name=".App" android:label="Мостик" android:icon="@drawable/ic"
         android:allowBackup="false" android:theme="@style/Mostik">
@@ -19,6 +22,9 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity android:name=".ClipGrabActivity" android:exported="false"
+            android:theme="@style/Mostik.Invisible" android:excludeFromRecents="true"
+            android:noHistory="true" android:taskAffinity="" android:launchMode="singleInstance" />
         <activity android:name=".ShareActivity" android:exported="true"
             android:label="Мостик" android:theme="@style/Mostik"
             android:excludeFromRecents="true"

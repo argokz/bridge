@@ -26,6 +26,7 @@ pub struct Device {
     pub connected: bool,
     pub paired: bool,
     pub favorite: bool,
+    pub autoclip: bool,
     pub shelf: bool,
     pub battery: i32,
     pub charging: bool,

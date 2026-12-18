@@ -161,6 +161,7 @@ class MainActivity : ComponentActivity() {
                                             }, Modifier.weight(1f)) { Text("Буфер →") }
                                         }
                                     }
+                                    AutoClipRow(d)
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                         TextButton({ more = !more }) { Text(if (more) "Свернуть" else "Папка и доступ") }
                                         TextButton({ scope.launch(kotlinx.coroutines.Dispatchers.IO) {
@@ -306,4 +307,20 @@ class MainActivity : ComponentActivity() {
         Muted("Huawei · Батарея → Запуск приложений → Мостик. Включите ручное управление и разрешите работу в фоне.")
     }
     Muted("Мостик 0.4.0 · QUIC / TLS 1.3")
+}
+
+/** Автобуфер для устройства: флаг хранит ядро (переживает перезапуск, общий для всех платформ). */
+@Composable private fun AutoClipRow(d: uniffi.mostik_core.Device) {
+    val c = LocalContext.current
+    val scope = rememberCoroutineScope()
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Автобуфер")
+            Muted(if (AutoClip.permitted(c)) "Скопированное здесь сразу появится на «${d.name}». Пароли и коды не уходят."
+                  else "Нужно разовое разрешение через adb (см. README): READ_LOGS и окно поверх других.")
+        }
+        Switch(d.autoclip, { v -> scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            if (Core.node?.setAutoclip(d.id, v) != true) Core.error.value = "Не удалось изменить автобуфер"
+        } })
+    }
 }
