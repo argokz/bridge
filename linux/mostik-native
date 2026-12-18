@@ -75,6 +75,12 @@ def handle(m):
     if cmd == "screen":
         call("ShowScreen", "(s)", dev)
         return {"ok": True}
+    if cmd == "input":
+        call("ShowInput", "(s)", dev)
+        return {"ok": True}
+    if cmd == "camera":
+        call("ToggleCamera", "(sb)", dev, bool(m.get("front", False)))
+        return {"ok": True}
     return {"ok": False, "error": "Неизвестная команда"}
 
 

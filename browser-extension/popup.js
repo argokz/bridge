@@ -21,7 +21,9 @@ async function render() {
     row.append(el('div', 'meta', meta));
     const page = el('button', 'main', 'Эта страница →');
     const screen = el('button', '', 'Экран');
-    page.disabled = screen.disabled = !d.connected;
+    const camera = el('button', '', 'Камера');
+    camera.title = 'Камера устройства как веб-камера ПК (повторно — выключить)';
+    page.disabled = screen.disabled = camera.disabled = !d.connected;
     const status = el('span');
     page.onclick = async () => {
       const r = await chrome.runtime.sendMessage({cmd: 'page', device: d.id});
@@ -29,7 +31,8 @@ async function render() {
       status.textContent = r.ok ? ' Отправлено' : ' ' + (r.error || 'Не отправлено');
     };
     screen.onclick = () => chrome.runtime.sendMessage({cmd: 'screen', device: d.id}).then(() => window.close());
-    row.append(page, screen, status);
+    camera.onclick = () => chrome.runtime.sendMessage({cmd: 'camera', device: d.id}).then(() => window.close());
+    row.append(page, screen, camera, status);
     list.append(row);
   }
 }
