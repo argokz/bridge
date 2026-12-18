@@ -1,0 +1,664 @@
+//! mostikd — демон «Мостика» для Linux: ядро mostik-core в роли сервера + интеграция с рабочим столом
+//! (уведомления, D-Bus для панели GNOME, открытие ссылок и файлов).
+mod desk;
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use anyhow::Result;
+use futures_util::StreamExt;
+use mostik_core::{Config, Event, Events, Node, NotifData, Role, StateInfo};
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+use zbus::{object_server::SignalEmitter, zvariant};
+
+const PATH: &str = "/dev/mostik/Daemon";
+
+struct Transfer {
+    source: String,
+    name: String,
+    done: u64,
+    total: u64,
+    incoming: bool,
+}
+
+#[derive(Default)]
+struct Desk {
+    state: StateInfo,
+    pair_notif: u32,
+    /// ключ уведомления телефона → (id на рабочем столе, хеш содержимого)
+    notifs: HashMap<String, (u32, u64)>,
+    notifs_rev: HashMap<u32, (String, Vec<usize>)>,
+    file_notifs: HashMap<u32, PathBuf>,
+    transfers: HashMap<u64, Transfer>,
+}
+
+struct App {
+    node: Arc<Node>,
+    dbus: zbus::Connection,
+    notif: desk::NotificationsProxy<'static>,
+    d: Mutex<Desk>,
+}
+
+struct Fwd(mpsc::Sender<(String, Event)>);
+
+impl Events for Fwd {
+    fn on_event(&self, source: String, e: Event) {
+        if self.0.try_send((source, e)).is_err() {
+            log::warn!("Очередь событий заполнена");
+        }
+    }
+}
+
+// ───────────────────────────── D-Bus ─────────────────────────────
+
+struct Daemon {
+    app: Arc<App>,
+}
+
+#[zbus::interface(name = "dev.mostik.Daemon1")]
+impl Daemon {
+    async fn get_shelf(&self) -> String {
+        self.app.node.shelf_json()
+    }
+    async fn post_note(&self, id: String, text: String) -> bool {
+        self.app.node.post_note(id, text)
+    }
+    async fn edit_shelf(&self, op: String, id: String) -> bool {
+        self.app.node.edit_shelf(op, id)
+    }
+    async fn set_favorite(&self, id: String, value: bool) -> bool {
+        self.app.node.set_favorite(id, value)
+    }
+    #[zbus(signal)]
+    async fn shelf_changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+    async fn get_state(&self) -> String {
+        state_json(&self.app).to_string()
+    }
+    async fn refresh(&self) {
+        self.app.node.refresh();
+    }
+    async fn pair_request(&self, id: String) -> bool {
+        self.app.node.pair_request(id)
+    }
+    async fn send_files(&self, id: String, paths: Vec<String>) -> u32 {
+        paths
+            .into_iter()
+            .filter(|p| self.app.node.send_file_path(id.clone(), p.clone()) != 0)
+            .count() as u32
+    }
+    async fn pc_clipboard(&self, id: String, text: String) -> bool {
+        self.app.node.send_clip(id, text)
+    }
+    async fn request_phone_clipboard(&self, id: String) -> bool {
+        self.app.node.request_clip(id)
+    }
+    async fn ring(&self, id: String) -> bool {
+        self.app.node.ring(id)
+    }
+    async fn send_url(&self, id: String, url: String) -> bool {
+        self.app.node.send_url(id, url)
+    }
+    async fn pair_respond(&self, token: String, accept: bool) -> bool {
+        self.app.node.pair_respond(token, accept)
+    }
+    async fn unpair(&self, id: String) -> bool {
+        self.app.node.unpair(id)
+    }
+    async fn set_folder(&self, id: String, path: String) -> bool {
+        self.app.node.set_folder(id, path)
+    }
+    async fn show_window(&self, id: String, action: String) {
+        if !matches!(
+            action.as_str(),
+            "files" | "settings" | "folder" | "clipboard" | "url" | "main" | "shelf" | "history"
+        ) {
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let bin = exe.with_file_name("mostik");
+        spawn_detached(
+            &bin.to_string_lossy(),
+            &["--action", &action, "--device", &id],
+        );
+    }
+
+    #[zbus(signal)]
+    async fn state_changed(emitter: &SignalEmitter<'_>, state: &str) -> zbus::Result<()>;
+    #[zbus(signal)]
+    async fn clipboard_from_phone(emitter: &SignalEmitter<'_>, text: &str) -> zbus::Result<()>;
+    #[zbus(signal)]
+    async fn clipboard_requested(emitter: &SignalEmitter<'_>, id: &str) -> zbus::Result<()>;
+}
+
+fn state_json(app: &App) -> Value {
+    let d = app.d.lock().unwrap();
+    let s = &d.state;
+    json!({
+        "devices":s.devices,"searching":s.searching,"folder":s.download_dir,
+        "pending":s.pairing_code.as_ref().map(|c|json!({"name":s.pairing_name,"code":c,"token":s.request_id})),
+        "transfers": d.transfers.values().map(|t| json!({
+            "source":t.source,"name": t.name, "done": t.done, "total": t.total, "incoming": t.incoming,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+async fn emit_state(app: &App) {
+    let s = state_json(app).to_string();
+    if let Ok(em) = SignalEmitter::new(&app.dbus, PATH) {
+        let _ = Daemon::state_changed(&em, &s).await;
+    }
+}
+
+// ───────────────────────────── События ядра ─────────────────────────────
+
+async fn notify(
+    app: &App,
+    replaces: u32,
+    icon: &str,
+    title: &str,
+    body: &str,
+    actions: &[&str],
+    urgent: bool,
+) -> u32 {
+    let mut hints: HashMap<&str, zvariant::Value> = HashMap::new();
+    if urgent {
+        hints.insert("urgency", zvariant::Value::U8(2));
+    }
+    app.notif
+        .notify(
+            "Мостик",
+            replaces,
+            icon,
+            title,
+            &desk::escape(body),
+            actions,
+            hints,
+            -1,
+        )
+        .await
+        .unwrap_or(0)
+}
+
+async fn on_event(app: &Arc<App>, source: String, e: Event) {
+    let name_of = |fp: &str| {
+        app.node
+            .state()
+            .devices
+            .into_iter()
+            .find(|d| d.id == fp)
+            .map(|d| format!("{} · {}", d.name, &d.id[..6]))
+            .unwrap_or_else(|| fp.chars().take(6).collect())
+    };
+    let sender = name_of(&source);
+    let prefix = format!("{source}/");
+    match e {
+        Event::State { .. } => {
+            let state = app.node.state();
+            let (code_now, old_notif) = {
+                let mut d = app.d.lock().unwrap();
+                let had_code = d.state.request_id == state.request_id;
+                let code_now = state
+                    .pairing_code
+                    .clone()
+                    .filter(|_| !had_code)
+                    .map(|c| (c, state.pairing_name.clone()));
+                let old = if !had_code && d.pair_notif != 0 {
+                    std::mem::take(&mut d.pair_notif)
+                } else {
+                    0
+                };
+                d.transfers.retain(|_, t| {
+                    state
+                        .devices
+                        .iter()
+                        .any(|dev| dev.id == t.source && dev.connected)
+                });
+                d.state = state;
+                (code_now, old)
+            };
+            if old_notif != 0 {
+                let _ = app.notif.close_notification(old_notif).await;
+            }
+            if let Some((code, name)) = code_now {
+                let id = notify(
+                    app,
+                    0,
+                    "phone-symbolic",
+                    &format!("Сопряжение: {}", name.unwrap_or_default()),
+                    &format!("Код {code}. Совпадает с кодом на телефоне?"),
+                    &["accept", "Принять", "reject", "Отклонить"],
+                    true,
+                )
+                .await;
+                app.d.lock().unwrap().pair_notif = id;
+            }
+            emit_state(app).await;
+        }
+        Event::Error { message } => {
+            notify(
+                app,
+                0,
+                "dialog-warning-symbolic",
+                "Мостик",
+                &message,
+                &[],
+                false,
+            )
+            .await;
+        }
+        Event::ShelfChanged => {
+            if let Ok(em) = SignalEmitter::new(&app.dbus, PATH) {
+                let _ = Daemon::shelf_changed(&em).await;
+            }
+        }
+        Event::Clip { text } => {
+            app.node
+                .remember_item(source.clone(), text.clone(), String::new(), true);
+            if let Ok(em) = SignalEmitter::new(&app.dbus, PATH) {
+                let _ = Daemon::clipboard_from_phone(&em, &text).await;
+            }
+        }
+        Event::ClipReq => {
+            if let Ok(em) = SignalEmitter::new(&app.dbus, PATH) {
+                let _ = Daemon::clipboard_requested(&em, &source).await;
+            }
+        }
+        Event::Url { url } => {
+            tokio::spawn(async move {
+                if tokio::process::Command::new("zenity")
+                    .args([
+                        "--question",
+                        "--no-markup",
+                        &format!("--text=Открыть ссылку от {sender}?\n{url}"),
+                    ])
+                    .status()
+                    .await
+                    .is_ok_and(|s| s.success())
+                {
+                    spawn_detached("xdg-open", &[&url]);
+                }
+            });
+        }
+        Event::Ring => {}
+        Event::Notif { mut n } => {
+            n.key = format!("{prefix}{}", n.key);
+            n.app = format!("{} · {sender}", n.app);
+            phone_notif(app, n).await;
+        }
+        Event::NotifRm { key } => {
+            let key = format!("{prefix}{key}");
+            let id = {
+                let mut d = app.d.lock().unwrap();
+                let id = d.notifs.remove(&key).map(|v| v.0);
+                if let Some(id) = id {
+                    d.notifs_rev.remove(&id);
+                }
+                id
+            };
+            if let Some(id) = id {
+                let _ = app.notif.close_notification(id).await;
+            }
+        }
+        Event::NotifSync { keys } => {
+            let stale: Vec<u32> = {
+                let mut d = app.d.lock().unwrap();
+                let gone: Vec<String> = d
+                    .notifs
+                    .keys()
+                    .filter(|k| {
+                        k.strip_prefix(&prefix)
+                            .is_some_and(|suffix| !keys.iter().any(|s| s == suffix))
+                    })
+                    .cloned()
+                    .collect();
+                let mut ids = vec![];
+                for k in gone {
+                    if let Some((id, _)) = d.notifs.remove(&k) {
+                        d.notifs_rev.remove(&id);
+                        ids.push(id);
+                    }
+                }
+                ids
+            };
+            for id in stale {
+                let _ = app.notif.close_notification(id).await;
+            }
+        }
+        Event::FileProgress {
+            id,
+            name,
+            done,
+            total,
+            incoming,
+        } => {
+            app.d.lock().unwrap().transfers.insert(
+                id,
+                Transfer {
+                    source,
+                    name,
+                    done,
+                    total,
+                    incoming,
+                },
+            );
+            emit_state(app).await;
+        }
+        Event::FileDone {
+            id,
+            name,
+            path,
+            ok,
+            incoming,
+            error,
+        } => {
+            app.d.lock().unwrap().transfers.remove(&id);
+            emit_state(app).await;
+            if ok {
+                if let Some(p) = &path {
+                    app.node
+                        .remember_item(source.clone(), name.clone(), p.clone(), incoming);
+                }
+            }
+            if incoming && ok {
+                let nid = notify(
+                    app,
+                    0,
+                    "document-save-symbolic",
+                    &format!("Получено · {sender}"),
+                    path.as_deref().unwrap_or(&name),
+                    &["open", "Открыть", "folder", "Показать в папке"],
+                    false,
+                )
+                .await;
+                if let Some(p) = path {
+                    app.d
+                        .lock()
+                        .unwrap()
+                        .file_notifs
+                        .insert(nid, PathBuf::from(p));
+                }
+            } else if ok {
+                notify(
+                    app,
+                    0,
+                    "phone-symbolic",
+                    &format!("Отправлено · {sender}"),
+                    &name,
+                    &[],
+                    false,
+                )
+                .await;
+            } else {
+                notify(
+                    app,
+                    0,
+                    "dialog-warning-symbolic",
+                    "Файл не передан",
+                    &format!("{name}: {}", error.unwrap_or_default()),
+                    &[],
+                    false,
+                )
+                .await;
+            }
+        }
+        // Эти события адресованы телефону.
+        Event::NotifAction { .. }
+        | Event::NotifReply { .. }
+        | Event::NotifDismiss { .. }
+        | Event::NeedIcon { .. } => {}
+    }
+}
+
+async fn phone_notif(app: &Arc<App>, n: NotifData) {
+    let hash = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (&n.title, &n.text, &n.app, n.icon_path.is_some()).hash(&mut h);
+        h.finish()
+    };
+    let replaces = {
+        let d = app.d.lock().unwrap();
+        match d.notifs.get(&n.key) {
+            // Тот же текст (например, повтор после переподключения) — не всплываем заново.
+            Some((_, h)) if *h == hash => return,
+            Some((id, _)) => *id,
+            None => 0,
+        }
+    };
+    let icon = n
+        .icon_path
+        .clone()
+        .unwrap_or_else(|| "phone-symbolic".into());
+    let summary = if n.title.is_empty() {
+        n.app.clone()
+    } else {
+        format!("{} · {}", n.title, n.app)
+    };
+    let mut keys = vec![];
+    let mut reply = vec![];
+    for (i, a) in n.actions.iter().enumerate().take(3) {
+        if a.reply {
+            reply.push(i);
+        }
+        keys.push(format!("{}{i}", if a.reply { 'r' } else { 'a' }));
+        keys.push(a.title.clone());
+    }
+    let actions: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let id = notify(app, replaces, &icon, &summary, &n.text, &actions, false).await;
+    if id != 0 {
+        let mut d = app.d.lock().unwrap();
+        if replaces != 0 && replaces != id {
+            d.notifs_rev.remove(&replaces);
+        }
+        d.notifs.insert(n.key.clone(), (id, hash));
+        d.notifs_rev.insert(id, (n.key, reply));
+    }
+}
+
+async fn desktop_events(app: Arc<App>) -> Result<()> {
+    let mut acts = app.notif.receive_action_invoked().await?;
+    let mut closed = app.notif.receive_notification_closed().await?;
+    loop {
+        tokio::select! {
+            Some(s) = acts.next() => {
+                let a = s.args()?;
+                on_action(&app, a.id, a.action_key.to_string()).await;
+            }
+            Some(s) = closed.next() => {
+                let a = s.args()?;
+                on_closed(&app, a.id, a.reason);
+            }
+            else => anyhow::bail!("поток сигналов уведомлений закончился"),
+        }
+    }
+}
+
+async fn on_action(app: &Arc<App>, id: u32, key: String) {
+    let (is_pair, file, phone) = {
+        let d = app.d.lock().unwrap();
+        (
+            if d.pair_notif == id && id != 0 {
+                d.state.request_id.clone()
+            } else {
+                None
+            },
+            d.file_notifs.get(&id).cloned(),
+            d.notifs_rev.get(&id).cloned(),
+        )
+    };
+    if let Some(token) = is_pair {
+        app.node.pair_respond(token, key == "accept");
+        return;
+    }
+    if let Some(path) = file {
+        let target = if key == "folder" {
+            path.parent().map(Path::to_path_buf).unwrap_or(path)
+        } else {
+            path
+        };
+        spawn_detached("xdg-open", &[target.to_string_lossy().as_ref()]);
+        return;
+    }
+    let Some((phone_key, reply)) = phone else {
+        return;
+    };
+    let Some((source, k)) = phone_key.split_once('/') else {
+        return;
+    };
+    let (source, phone_key) = (source.to_owned(), k.to_owned());
+    let Some(idx) = key.get(1..).and_then(|s| s.parse::<u32>().ok()) else {
+        return;
+    };
+    if key.starts_with('r') && reply.contains(&(idx as usize)) {
+        let node = app.node.clone();
+        tokio::spawn(async move {
+            let out = tokio::process::Command::new("zenity")
+                .args([
+                    "--entry",
+                    "--title=Ответ с компьютера",
+                    "--text=Текст ответа:",
+                    "--width=420",
+                ])
+                .output()
+                .await;
+            if let Ok(o) = out {
+                let text = String::from_utf8_lossy(&o.stdout)
+                    .trim_end_matches('\n')
+                    .to_string();
+                if o.status.success() && !text.is_empty() {
+                    node.notif_reply(source, phone_key, idx, text);
+                }
+            }
+        });
+    } else if key.starts_with('a') {
+        app.node.notif_action(source, phone_key, idx);
+    }
+}
+
+fn on_closed(app: &App, id: u32, reason: u32) {
+    let key = {
+        let mut d = app.d.lock().unwrap();
+        d.file_notifs.remove(&id);
+        match d.notifs_rev.remove(&id) {
+            Some((k, _)) => {
+                d.notifs.remove(&k);
+                k
+            }
+            None => return,
+        }
+    };
+    // 2 = закрыто пользователем: смахиваем и на телефоне.
+    if reason == 2 {
+        if let Some((fp, k)) = key.split_once('/') {
+            app.node.notif_dismiss(fp.to_owned(), k.to_owned());
+        }
+    }
+}
+
+fn spawn_detached(cmd: &str, args: &[&str]) {
+    let mut command = tokio::process::Command::new(cmd);
+    command.args(args);
+    tokio::spawn(async move {
+        let _ = command.status().await;
+    });
+}
+
+fn downloads_dir(home: &Path) -> PathBuf {
+    let dirs = std::fs::read_to_string(home.join(".config/user-dirs.dirs")).unwrap_or_default();
+    dirs.lines()
+        .find_map(|l| l.strip_prefix("XDG_DOWNLOAD_DIR="))
+        .map(|v| {
+            PathBuf::from(
+                v.trim_matches('"')
+                    .replace("$HOME", &home.to_string_lossy()),
+            )
+        })
+        .unwrap_or_else(|| home.join("Downloads"))
+        .join("Мостик")
+}
+
+struct Log;
+impl log::Log for Log {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Info && m.target().starts_with("mostik")
+    }
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) {
+            eprintln!("{}: {}", r.level(), r.args());
+        }
+    }
+    fn flush(&self) {}
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn main() -> Result<()> {
+    let _ = log::set_logger(&Log).map(|_| log::set_max_level(log::LevelFilter::Info));
+    let home = PathBuf::from(std::env::var("HOME")?);
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .unwrap_or_else(|_| "ПК".into())
+        .trim()
+        .to_string();
+    let cfg = Config {
+        name: host,
+        model: "Linux".into(),
+        data_dir: home.join(".config/mostik").to_string_lossy().into(),
+        download_dir: downloads_dir(&home).to_string_lossy().into(),
+        cache_dir: home.join(".cache/mostik").to_string_lossy().into(),
+        fixed_addr: None,
+    };
+    let (tx, mut rx) = mpsc::channel(512);
+    let node = Node::start(
+        Role::Server,
+        cfg,
+        Arc::new(Fwd(tx)),
+        Some(tokio::runtime::Handle::current()),
+    )?;
+
+    let dbus = zbus::connection::Builder::session()?
+        .name("dev.mostik.Daemon")?
+        .build()
+        .await?;
+    let notif = desk::NotificationsProxy::new(&dbus).await?;
+    let app = Arc::new(App {
+        node: node.clone(),
+        dbus: dbus.clone(),
+        notif,
+        d: Mutex::new(Desk {
+            state: node.state(),
+            ..Default::default()
+        }),
+    });
+    dbus.object_server()
+        .at(PATH, Daemon { app: app.clone() })
+        .await?;
+    let a = app.clone();
+    tokio::spawn(async move {
+        if let Err(e) = desktop_events(a).await {
+            eprintln!("уведомления: {e:#}");
+        }
+    });
+    eprintln!("mostikd 0.3: отпечаток {}…", &node.fingerprint()[..12]);
+    if let Ok(exe) = std::env::current_exe() {
+        let helper = exe.with_file_name("mostik");
+        if helper.exists() {
+            spawn_detached(&helper.to_string_lossy(), &["--bridge"]);
+        }
+    }
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    loop {
+        tokio::select! {
+            _ = term.recv() => break,
+            _ = tokio::signal::ctrl_c() => break,
+            Some((source,e)) = rx.recv() => on_event(&app,source,e).await,
+        }
+    }
+    node.shutdown();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    Ok(())
+}

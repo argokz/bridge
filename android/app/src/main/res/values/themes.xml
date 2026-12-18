@@ -1,0 +1,5 @@
+<resources>
+    <style name="Mostik" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F3F6F8</item>
+    </style>
+</resources>

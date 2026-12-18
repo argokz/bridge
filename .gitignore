@@ -1,0 +1,14 @@
+target/
+android/.gradle/
+android/build/
+android/app/build/
+android/app/src/main/jniLibs/
+android/local.properties
+android/.kotlin/
+android/app/src/main/kotlin/uniffi/
+dist/
+**/__pycache__/
+*.p12
+*.jks
+signing.password
+paired.json

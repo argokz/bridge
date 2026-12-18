@@ -1,0 +1,429 @@
+use mostik_core::*;
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tempfile::TempDir;
+use tokio::time::{sleep, timeout};
+#[derive(Default)]
+struct Log(Mutex<Vec<(String, Event)>>);
+impl Events for Log {
+    fn on_event(&self, fp: String, e: Event) {
+        self.0.lock().unwrap().push((fp, e));
+    }
+}
+struct TestNode {
+    dir: TempDir,
+    node: Arc<Node>,
+    log: Arc<Log>,
+}
+impl TestNode {
+    fn new(name: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(Log::default());
+        let node = launch(&dir, name, "127.0.0.1:0", log.clone()).unwrap();
+        Self { dir, node, log }
+    }
+    fn id(&self) -> String {
+        self.node.fingerprint()
+    }
+    fn connected(&self, other: &Self) -> bool {
+        self.node
+            .state()
+            .devices
+            .iter()
+            .any(|d| d.connected && d.id == other.id())
+    }
+    fn incoming(&self) -> Vec<(String, PathBuf)> {
+        self.log
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(fp, e)| match e {
+                Event::FileDone {
+                    incoming: true,
+                    ok: true,
+                    path: Some(p),
+                    ..
+                } => Some((fp.clone(), p.into())),
+                _ => None,
+            })
+            .collect()
+    }
+    fn file(&self, dir: &str, byte: u8) -> String {
+        let d = self.dir.path().join(dir);
+        fs::create_dir_all(&d).unwrap();
+        let p = d.join("тест.bin");
+        fs::write(&p, vec![byte; 512 * 1024]).unwrap();
+        fs::File::open(&p)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+        p.to_str().unwrap().into()
+    }
+}
+impl Drop for TestNode {
+    fn drop(&mut self) {
+        self.node.shutdown()
+    }
+}
+fn launch(dir: &TempDir, name: &str, addr: &str, log: Arc<Log>) -> anyhow::Result<Arc<Node>> {
+    let path = |p: &str| dir.path().join(p).to_str().unwrap().to_string();
+    Node::start(
+        Role::Server,
+        Config {
+            name: name.into(),
+            model: "test".into(),
+            data_dir: path("data"),
+            download_dir: path("down"),
+            cache_dir: path("cache"),
+            fixed_addr: Some(addr.into()),
+        },
+        log,
+        Some(tokio::runtime::Handle::current()),
+    )
+}
+async fn wait(f: impl Fn() -> bool) {
+    timeout(Duration::from_secs(8), async {
+        while !f() {
+            sleep(Duration::from_millis(10)).await
+        }
+    })
+    .await
+    .expect("Событие не пришло");
+}
+async fn begin(a: &TestNode, b: &TestNode) {
+    assert!(a
+        .node
+        .connect_to(b.id(), "test".into(), b.node.local_addr().unwrap()));
+    wait(|| a.node.state().request_id.is_some() && b.node.state().request_id.is_some()).await;
+    assert_eq!(a.node.state().pairing_code, b.node.state().pairing_code);
+}
+async fn pair(a: &TestNode, b: &TestNode) {
+    begin(a, b).await;
+    for n in [a, b] {
+        assert!(n
+            .node
+            .pair_respond(n.node.state().request_id.unwrap(), true));
+    }
+    wait(|| a.connected(b) && b.connected(a)).await;
+}
+#[tokio::test]
+async fn both_must_consent_and_stale_button_fails() {
+    let a = TestNode::new("A");
+    let b = TestNode::new("B");
+    begin(&a, &b).await;
+    let old = a.node.state().request_id.unwrap();
+    assert!(b
+        .node
+        .pair_respond(b.node.state().request_id.unwrap(), true));
+    sleep(Duration::from_millis(80)).await;
+    assert!(!a.connected(&b) && !b.connected(&a));
+    a.node.pair_respond(old.clone(), false);
+    wait(|| a.node.state().request_id.is_none() && b.node.state().request_id.is_none()).await;
+    begin(&a, &b).await;
+    assert!(!a.node.pair_respond(old, true));
+    assert!(!a.connected(&b));
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn four_devices_six_links_twelve_simultaneous_files() {
+    let nodes = ["Linux", "Mac", "Телефон", "Планшет"].map(TestNode::new);
+    for i in 0..4 {
+        for j in 0..i {
+            pair(&nodes[i], &nodes[j]).await;
+        }
+    }
+    let root = nodes[0].dir.path().join("custom");
+    let special = root.join("special");
+    assert!(nodes[0]
+        .node
+        .set_folder(String::new(), root.to_string_lossy().into()));
+    assert!(nodes[0]
+        .node
+        .set_folder(nodes[2].id(), special.to_string_lossy().into()));
+    for (i, a) in nodes.iter().enumerate() {
+        assert_eq!(a.node.state().devices.len(), 3);
+        for (j, b) in nodes.iter().enumerate() {
+            if i != j {
+                assert_ne!(
+                    a.node
+                        .send_file_path(b.id(), a.file(&j.to_string(), i as u8)),
+                    0
+                );
+            }
+        }
+    }
+    wait(|| nodes.iter().all(|n| n.incoming().len() == 3)).await;
+    for (i, a) in nodes.iter().enumerate() {
+        for (id, path) in a.incoming() {
+            let j = nodes.iter().position(|b| b.id() == id).unwrap();
+            assert_ne!(i, j);
+            assert_eq!(fs::read(&path).unwrap(), vec![j as u8; 512 * 1024]);
+            if i == 0 {
+                assert!(path.starts_with(&root));
+                assert_eq!(path.starts_with(&special), j == 2);
+            }
+        }
+    }
+}
+#[tokio::test]
+async fn duplicate_names_preserve_both_and_existing_file() {
+    let a = TestNode::new("A");
+    let b = TestNode::new("B");
+    pair(&a, &b).await;
+    let dir = PathBuf::from(&b.node.state().devices[0].folder);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("тест.bin"), b"keep").unwrap();
+    for i in 1..=2 {
+        a.node.send_file_path(b.id(), a.file(&i.to_string(), i));
+    }
+    wait(|| b.incoming().len() == 2).await;
+    assert_eq!(fs::read(dir.join("тест.bin")).unwrap(), b"keep");
+    let mut data = b
+        .incoming()
+        .iter()
+        .map(|(_, p)| fs::read(p).unwrap())
+        .collect::<Vec<_>>();
+    data.sort();
+    assert_eq!(data, vec![vec![1; 524288], vec![2; 524288]]);
+}
+#[tokio::test]
+async fn queue_dies_with_pair() {
+    let a = TestNode::new("A");
+    let b = TestNode::new("B");
+    let c = TestNode::new("C");
+    pair(&b, &a).await;
+    b.node.shutdown();
+    wait(|| !a.connected(&b)).await;
+    assert_ne!(a.node.send_file_path(b.id(), a.file("private", 7)), 0);
+    assert!(a.node.unpair(b.id()));
+    pair(&a, &c).await;
+    assert_eq!(a.node.send_file_path(b.id(), a.file("private", 7)), 0);
+    sleep(Duration::from_millis(250)).await;
+    assert!(c.incoming().is_empty());
+    assert!(a
+        .log
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(f, e)| f == &b.id() && matches!(e, Event::FileDone { ok: false, .. })));
+}
+#[tokio::test]
+async fn restart_offline_clip_retry_and_notification_order() {
+    let a = TestNode::new("A");
+    let mut b = TestNode::new("B");
+    pair(&b, &a).await;
+    b.node.shutdown();
+    wait(|| !a.connected(&b)).await;
+    let text = "буфер".repeat(900);
+    assert!(!a.node.send_clip(b.id(), text.clone()));
+    b.node = launch(&b.dir, "B", "127.0.0.1:0", b.log.clone()).unwrap();
+    wait(|| a.connected(&b)).await;
+    assert!(a.node.send_clip(b.id(), text.clone()));
+    assert!(a.node.notif_post(
+        b.id(),
+        NotifData {
+            key: "K".into(),
+            icon_id: "cold".into(),
+            pkg: "p".into(),
+            app: "A".into(),
+            title: "T".into(),
+            text: "x".into(),
+            actions: vec![],
+            icon_path: None
+        }
+    ));
+    a.node.notif_remove(b.id(), "K".into());
+    sleep(Duration::from_millis(950)).await;
+    let log = b.log.0.lock().unwrap();
+    let seq = log
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::Clip { text: t } if t == &text => Some("clip"),
+            Event::Notif { .. } => Some("post"),
+            Event::NotifRm { .. } => Some("remove"),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(seq, ["clip", "post", "remove"]);
+}
+#[tokio::test]
+async fn port_in_use_is_an_error() {
+    let a = TestNode::new("A");
+    assert!(launch(
+        &tempfile::tempdir().unwrap(),
+        "B",
+        &a.node.local_addr().unwrap().to_string(),
+        Arc::default()
+    )
+    .is_err());
+}
+#[test]
+fn safe_unicode_paths() {
+    for n in [".", " .. ", "/x/y", "..\\z", "\n", ". .", &"Я".repeat(300)] {
+        let s = sanitize(n);
+        assert!(
+            !s.is_empty() && s.len() <= 190 && s != ".." && s != "." && !s.contains(['/', '\\'])
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_pair_and_folder_survive_restart() {
+    let a = TestNode::new("Linux");
+    let mut b = TestNode::new("Android");
+    pair(&b, &a).await;
+    b.node.shutdown();
+    wait(|| !a.connected(&b)).await;
+    let old = serde_json::json!({"fp":a.id(),"name":"Linux","addr":a.node.local_addr().unwrap().to_string()});
+    fs::write(b.dir.path().join("data/paired.json"), old.to_string()).unwrap();
+    let launch_client = || {
+        Node::start(
+            Role::Client,
+            Config {
+                name: "Android".into(),
+                model: "test".into(),
+                data_dir: b.dir.path().join("data").display().to_string(),
+                download_dir: b.dir.path().join("down").display().to_string(),
+                cache_dir: b.dir.path().join("cache").display().to_string(),
+                fixed_addr: Some("127.0.0.1:0".into()),
+            },
+            b.log.clone(),
+            Some(tokio::runtime::Handle::current()),
+        )
+        .unwrap()
+    };
+    b.node = launch_client();
+    wait(|| b.connected(&a) && a.connected(&b)).await;
+    let custom = b.dir.path().join("другой каталог");
+    assert!(b.node.set_folder(a.id(), custom.display().to_string()));
+    b.node.shutdown();
+    wait(|| !a.connected(&b)).await;
+    b.node = launch_client();
+    wait(|| b.connected(&a)).await;
+    assert!(PathBuf::from(&b.node.state().devices[0].folder).starts_with(custom));
+}
+
+#[tokio::test]
+async fn selected_receiver_only_and_live_unpair() {
+    let a = TestNode::new("PC");
+    let b = TestNode::new("Phone");
+    let c = TestNode::new("Tablet");
+    pair(&a, &b).await;
+    pair(&a, &c).await;
+    assert!(a.node.send_clip(b.id(), "only B".into()));
+    assert!(a.node.send_clip(b.id(), "only B".into()));
+    wait(|| {
+        b.log
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, e)| matches!(e, Event::Clip { .. }))
+            .count()
+            == 2
+    })
+    .await;
+    assert!(!c
+        .log
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, e)| matches!(e, Event::Clip { .. })));
+    assert!(a.node.unpair(b.id()));
+    wait(|| !b.node.state().devices.iter().any(|d| d.paired)).await;
+    assert!(a.connected(&c) && c.connected(&a));
+    assert!(!a.node.send_clip(b.id(), "ignored".into()));
+    assert!(a.node.send_clip(c.id(), "active".into()));
+    wait(|| {
+        c.log
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, e)| matches!(e,Event::Clip{text} if text=="active"))
+    })
+    .await;
+}
+#[tokio::test]
+async fn offline_job_retries_for_same_device_only() {
+    let mut a = TestNode::new("Linux");
+    let b = TestNode::new("Android");
+    pair(&a, &b).await;
+    a.node.shutdown();
+    wait(|| !b.connected(&a)).await;
+    assert_ne!(b.node.send_file_path(a.id(), b.file("queued", 11)), 0);
+    a.node = launch(&a.dir, "Linux", "127.0.0.1:0", a.log.clone()).unwrap();
+    wait(|| a.incoming().len() == 1).await;
+    assert_eq!(fs::read(&a.incoming()[0].1).unwrap(), vec![11; 524288]);
+}
+
+fn shelf(n: &TestNode) -> Vec<serde_json::Value> {
+    let s: serde_json::Value = serde_json::from_str(&n.node.shelf_json()).unwrap();
+    s["items"].as_array().unwrap().clone()
+}
+
+#[tokio::test]
+async fn shelf_is_private_to_each_pair_and_does_not_replace_clipboard() {
+    let [a, b, c] = ["Linux", "Планшет", "Телефон"].map(TestNode::new);
+    pair(&a, &b).await;
+    pair(&a, &c).await;
+    assert!(a.node.set_favorite(c.id(), true));
+    assert_eq!(a.node.state().devices[0].id, c.id());
+    assert!(a.node.state().devices.iter().all(|d| d.shelf));
+    assert!(!a.node.post_note("unknown".into(), "hello".into()));
+    assert!(!a.node.post_note(b.id(), "a".repeat(32769)));
+    assert!(a.node.post_note(b.id(), "https://example.org/test".into()));
+    assert!(a.node.post_note(c.id(), "Только на телефон".into()));
+    wait(|| shelf(&a).iter().all(|x| x["pending"] == false)).await;
+    assert_eq!(shelf(&b).len(), 1);
+    assert_eq!(shelf(&b)[0]["kind"], "link");
+    assert_eq!(shelf(&b)[0]["peer"], a.id());
+    assert_eq!(shelf(&c).len(), 1);
+    assert_eq!(shelf(&c)[0]["text"], "Только на телефон");
+    assert!(!b
+        .log
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, e)| matches!(e, Event::Clip { .. } | Event::Url { .. })));
+    assert!(a.node.unpair(c.id()));
+    assert_eq!(shelf(&a).len(), 1);
+    assert!(!a.node.post_note(c.id(), "no".into()));
+}
+
+#[tokio::test]
+async fn history_opt_in_dedup_pin_and_clear() {
+    let [a, b] = ["Linux", "Планшет"].map(TestNode::new);
+    pair(&a, &b).await;
+    let send = |s: &str| assert!(a.node.send_clip(b.id(), s.into()));
+    send("обычный текст");
+    assert!(shelf(&a).is_empty());
+    assert!(a.node.edit_shelf("history-on".into(), "".into()));
+    for s in [
+        "123456",
+        "Код подтверждения 132445",
+        "password: letmein",
+        "пароль",
+        "123-456",
+    ] {
+        send(s)
+    }
+    assert!(shelf(&a).is_empty());
+    send("обычный текст");
+    send("обычный текст");
+    assert_eq!(shelf(&a).len(), 1);
+    let id = shelf(&a)[0]["id"].as_str().unwrap().to_string();
+    assert!(a.node.edit_shelf("pin".into(), id));
+    send("обычный текст");
+    assert_eq!(shelf(&a)[0]["pinned"], true);
+    assert!(a.node.edit_shelf("history-off".into(), "".into()));
+    assert!(shelf(&a).is_empty());
+    assert!(!a.node.edit_shelf("ack".into(), "".into()));
+}

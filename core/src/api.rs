@@ -1,0 +1,146 @@
+//! Типы, видимые хосту (демон ПК напрямую, Android — через UniFFI).
+
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct Config {
+    /// Имя этого устройства, которое увидит собеседник.
+    pub name: String,
+    pub model: String,
+    /// Ключи и сопряжение (приватный каталог).
+    pub data_dir: String,
+    /// Куда класть принятые файлы.
+    pub download_dir: String,
+    /// Кэш значков уведомлений.
+    pub cache_dir: String,
+    /// Для стенда: локальный адрес прослушивания без широковещательного обнаружения.
+    pub fixed_addr: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    pub addr: String,
+    pub connected: bool,
+    pub paired: bool,
+    pub favorite: bool,
+    pub shelf: bool,
+    pub battery: i32,
+    pub charging: bool,
+    pub rtt_ms: u32,
+    pub folder: String,
+}
+#[derive(Clone, Debug, Default, serde::Serialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct StateInfo {
+    pub devices: Vec<Device>,
+    pub pairing_code: Option<String>,
+    pub pairing_name: Option<String>,
+    pub request_id: Option<String>,
+    pub searching: bool,
+    pub download_dir: String,
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct NotifAction {
+    pub title: String,
+    pub reply: bool,
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct NotifData {
+    pub key: String,
+    pub pkg: String,
+    pub app: String,
+    pub title: String,
+    pub text: String,
+    pub actions: Vec<NotifAction>,
+    /// «пакет@версия»: значок кэшируется по нему и запрашивается один раз.
+    pub icon_id: String,
+    /// Только во входящих: путь к закэшированному значку.
+    pub icon_path: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum Event {
+    ShelfChanged,
+    State {
+        state: StateInfo,
+    },
+    Error {
+        message: String,
+    },
+    Clip {
+        text: String,
+    },
+    ClipReq,
+    Ring,
+    Url {
+        url: String,
+    },
+    Notif {
+        n: NotifData,
+    },
+    NotifRm {
+        key: String,
+    },
+    /// После переподключения: всё, чего нет в списке, уже снято на телефоне.
+    NotifSync {
+        keys: Vec<String>,
+    },
+    NotifAction {
+        key: String,
+        index: u32,
+    },
+    NotifReply {
+        key: String,
+        index: u32,
+        text: String,
+    },
+    NotifDismiss {
+        key: String,
+    },
+    /// Собеседник просит значок приложения (icon_id = «пакет@версия»).
+    NeedIcon {
+        id: String,
+    },
+    FileProgress {
+        id: u64,
+        name: String,
+        done: u64,
+        total: u64,
+        incoming: bool,
+    },
+    FileDone {
+        id: u64,
+        name: String,
+        path: Option<String>,
+        ok: bool,
+        incoming: bool,
+        error: Option<String>,
+    },
+}
+
+#[cfg_attr(feature = "ffi", uniffi::export(with_foreign))]
+pub trait Events: Send + Sync {
+    fn on_event(&self, source: String, e: Event);
+}
+
+#[derive(Debug, thiserror::Error)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Error))]
+#[cfg_attr(feature = "ffi", uniffi(flat_error))]
+pub enum CoreError {
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<anyhow::Error> for CoreError {
+    fn from(e: anyhow::Error) -> Self {
+        CoreError::Failed(format!("{e:#}"))
+    }
+}

@@ -1,0 +1,382 @@
+#!/usr/bin/python3
+"""Мостик. Клиент локального D-Bus и буфер для X11/XWayland."""
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+import gi
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--bridge", action="store_true")
+parser.add_argument("--device", default="")
+parser.add_argument("--action", default="main")
+parser.add_argument("--text")
+parser.add_argument("files", nargs="*")
+args = parser.parse_args()
+if os.environ.get("DISPLAY"):
+    os.environ["GDK_BACKEND"] = "x11"
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, Gio, GLib, GdkPixbuf, Pango
+BUS = "dev.mostik.Daemon"
+proxy = Gio.DBusProxy.new_for_bus_sync(Gio.BusType.SESSION, Gio.DBusProxyFlags.NONE, None,
+                                      BUS, "/dev/mostik/Daemon", BUS + "1", None)
+
+def call(method, sig="", *values):
+    params = GLib.Variant("(" + sig + ")", values) if sig else None
+    result = proxy.call_sync(method, params, Gio.DBusCallFlags.NONE, 6000, None).unpack()
+    return result[0] if result else None
+
+def state():
+    return json.loads(call("GetState"))
+
+def ask(msg, confirm=False):
+    return subprocess.run(["zenity","--question" if confirm else "--info","--no-markup","--title=Мостик","--text="+msg]).returncode == 0
+
+def clipboard():
+    return Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+
+def send_clip(device, url=False):
+    text = clipboard().wait_for_text()
+    if not text or not call("SendUrl" if url else "PcClipboard", "ss", device, text):
+        ask("Не удалось отправить. Проверьте содержимое буфера и соединение.")
+
+def bridge():
+    cb = clipboard()
+    def signal(_proxy, _sender, event, params):
+        if event == "ClipboardFromPhone":
+            text, = params.unpack()
+            cb.set_text(text, -1)
+        elif event == "ClipboardRequested":
+            device, = params.unpack()
+            name = next((d["name"] for d in state()["devices"] if d["id"] == device), None)
+            if name and ask(f"Отправить текст из буфера на «{name}»?", True):
+                send_clip(device)
+    proxy.connect("g-signal", signal)
+    proxy.connect("notify::g-name-owner", lambda *_: Gtk.main_quit() if not proxy.get_name_owner() else None)
+    Gtk.main()
+
+def choose(device, folder=False):
+    dialog = Gtk.FileChooserDialog(title="Папка приёма" if folder else "Отправить файлы",
+        action=Gtk.FileChooserAction.SELECT_FOLDER if folder else Gtk.FileChooserAction.OPEN)
+    dialog.add_buttons("Отмена", Gtk.ResponseType.CANCEL, "Выбрать" if folder else "Отправить", Gtk.ResponseType.OK)
+    dialog.set_select_multiple(not folder)
+    ok = dialog.run() == Gtk.ResponseType.OK
+    selected = dialog.get_filenames()
+    dialog.destroy()
+    if not ok or not selected:
+        return
+    if folder:
+        if not call("SetFolder", "ss", device, selected[0]):
+            ask("Не удалось сохранить папку")
+    else:
+        send(device, selected)
+
+def send(device, files):
+    paths = [str(Path(f).absolute()) for f in files]
+    count = call("SendFiles", "sas", device, paths) if paths else 0
+    if args.text:
+        text = args.text
+        if not call("SendUrl" if text.startswith(("https://","http://")) and not any(c.isspace() for c in text) else "PcClipboard", "ss", device, text):
+            ask("Не удалось отправить текст")
+    if count != len(paths):
+        ask(f"Добавлено в очередь {count} из {len(paths)}. Проверьте доступ к файлам.")
+
+def shelf_page(win, history):
+    from datetime import datetime
+    page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=16)
+    def line(parent=page):
+        r = Gtk.Box(spacing=6)
+        parent.pack_start(r,False,False,0)
+        return r
+    def label(parent, value):
+        l = Gtk.Label(label=value,xalign=0,wrap=True,selectable=True)
+        l.set_max_width_chars(64)
+        parent.pack_start(l,False,False,0)
+        return l
+    def action(parent, title, fn):
+        b = Gtk.Button(label=title)
+        b.connect("clicked", lambda *_:fn())
+        parent.pack_start(b,False,False,0)
+        return b
+    def edit(op,key=""):
+        if not call("EditShelf","ss",op,key):
+            ask("Не удалось обновить запись. Проверьте свободное место.")
+    header=line()
+    target = Gtk.ComboBoxText()
+    draft=Gtk.Entry(placeholder_text="Заметка или ссылка")
+    def send_note():
+        text=draft.get_text()
+        if target.get_active_id() and text.strip() and call("PostNote","ss",target.get_active_id(),text):
+            draft.set_text("")
+            search.set_text("")
+        else:
+            ask("Выберите получателя с Мостиком 0.4. Максимум 32 КБ, до 40 записей на полке.")
+    def send_files(paths=None):
+        fp = target.get_active_id()
+        if not fp or not any(d["connected"] and d["id"]==fp for d in state()["devices"]):
+            ask("Для передачи файлов выберите устройство на связи.")
+            return False
+        if paths is None:
+            choose(fp)
+        elif paths:
+            send(fp,paths)
+        return True
+    if history:
+        enabled = Gtk.CheckButton(label="Сохранять историю буфера на этом компьютере")
+        header.pack_start(enabled,True,True,0)
+        def change(_):
+            if enabled.get_active():
+                edit("history-on")
+            elif ask("Отключить историю и удалить все записи буфера, включая закреплённые?",True):
+                edit("history-off")
+            else:
+                refresh()
+        handler=enabled.connect("toggled",change)
+        label(page,"Только обмен через Мостик. До 40 записей за сутки. Фильтр кодов и паролей может ошибаться.")
+    else:
+        header.pack_start(target,True,True,0)
+        action(header,"Отправить файлы…",send_files)
+        composer=line()
+        composer.pack_start(draft,True,True,0)
+        draft.connect("activate",lambda *_:send_note())
+        action(composer,"На полку",send_note).get_style_context().add_class("suggested-action")
+        label(page,"Перетащите файлы сюда для отправки выбранному устройству. Заметка дождётся подключения и не изменит буфер. До 40 записей за сутки.")
+        page.drag_dest_set(Gtk.DestDefaults.ALL,[],Gdk.DragAction.COPY)
+        page.drag_dest_add_uri_targets()
+        page.drag_dest_add_text_targets()
+        def dropped(widget,context,x,y,data,info,time):
+            uris=data.get_uris()
+            ok=False
+            if uris:
+                paths=[Gio.File.new_for_uri(u).get_path() for u in uris]
+                if all(p and os.path.isfile(p) for p in paths):
+                    ok=send_files(paths)
+                elif len(uris)==1 and uris[0].startswith(("http://","https://")):
+                    draft.set_text(uris[0])
+                    ok=True
+            elif data.get_text():
+                draft.set_text(data.get_text())
+                ok=True
+            Gtk.drag_finish(context,ok,False,time)
+        page.connect("drag-data-received",dropped)
+    filters=line()
+    search=Gtk.SearchEntry(placeholder_text="Поиск по тексту, файлу или устройству")
+    filters.pack_start(search,True,True,0)
+    def clear():
+        msg="Удалить всю историю буфера, включая закреплённые?" if history else "Очистить полку здесь? Закреплённые записи, очередь и файлы останутся."
+        if ask(msg,True):
+            edit("clear-history" if history else "clear")
+    action(filters,"Очистить…",clear)
+    scroll=Gtk.ScrolledWindow()
+    scroll.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC)
+    page.pack_start(scroll,True,True,0)
+    cards=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=10)
+    scroll.add(cards)
+    def open_item(item):
+        try:
+            if item["kind"]=="file":
+                p=Path(item["path"])
+                if not p.is_file():
+                    raise OSError()
+                uri=p.as_uri()
+            else:
+                uri=item["text"]
+            Gio.AppInfo.launch_default_for_uri(uri,None)
+        except (GLib.Error,OSError,ValueError):
+            ask("Файл перемещён или нет подходящей программы.")
+    def forward(item):
+        cmd=[sys.argv[0]]
+        if item["kind"]=="file":
+            cmd+=["--",item["path"]]
+        else:
+            # Avoid putting the text of private history into process arguments.
+            popup=Gtk.Dialog(title="Переслать",transient_for=win,modal=True)
+            popup.add_button("Отмена",Gtk.ResponseType.CANCEL)
+            destinations=[d for d in state()["devices"] if d["connected"]]
+            for idx,d in enumerate(destinations):
+                popup.add_button(d["name"]+" · "+d["id"][:6],idx+1)
+            if not destinations:
+                popup.destroy()
+                return ask("Нет подключённых устройств")
+            result=popup.run()
+            popup.destroy()
+            if result>0:
+                method="PcClipboard" if history else "PostNote"
+                if not call(method,"ss",destinations[result-1]["id"],item["text"]):
+                    ask("Не удалось переслать запись")
+            return
+        subprocess.Popen(cmd)
+    peers=[]
+    def refresh(*_):
+        nonlocal peers
+        s=json.loads(call("GetShelf"))
+        if history:
+            with enabled.handler_block(handler):
+                enabled.set_active(s["history"])
+        devices=[d for d in state()["devices"] if d["paired"]]
+        names={d["id"]:("★ " if d["favorite"] else "")+d["name"]+" · "+d["id"][:6] for d in devices}
+        choices=[(d["id"],names[d["id"]]+(" · нет связи" if not d["connected"] else "" if d["shelf"] else " · нужна 0.4")) for d in devices]
+        if not history and peers!=choices:
+            selected=target.get_active_id()
+            target.remove_all()
+            for fp,name in choices:
+                target.append(fp,name)
+            if selected in names:
+                target.set_active_id(selected)
+            elif not selected and choices:
+                target.set_active_id(next((d["id"] for d in devices if d["connected"]),choices[0][0]))
+            peers=choices
+        for child in cards.get_children():
+            child.destroy()
+        for i in sorted(s["items"],key=lambda i:not i["pinned"]):
+            if (i["kind"]=="clip")!=history:
+                continue
+            key=i["id"]
+            who=names.get(i["peer"],i["peer"][:6])
+            if search.get_text().casefold() not in (i["text"]+" "+who).casefold():
+                continue
+            frame=Gtk.Frame()
+            cards.pack_start(frame,False,False,0)
+            card=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=6,margin=12)
+            frame.add(card)
+            title={"link":"Ссылка","text":"Заметка","file":"Файл","clip":"Буфер"}[i["kind"]]
+            stamp=datetime.fromtimestamp(i["time"]).strftime("%d.%m %H:%M")
+            meta=title+"  ·  "+stamp+"  ·  "+("От " if i["incoming"] else "Для ")+who
+            label(card,("★ " if i["pinned"] else "")+meta+("  ·  Ожидает доставки" if i["pending"] else "")).get_style_context().add_class("dim-label")
+            if i["kind"]=="file" and Path(i["path"]).suffix.lower() in (".jpg",".jpeg",".webp",".png"):
+                try:
+                    preview=GdkPixbuf.Pixbuf.new_from_file_at_scale(i["path"],300,140,True)
+                    card.pack_start(Gtk.Image.new_from_pixbuf(preview),False,False,0)
+                except GLib.Error:
+                    pass
+            content=label(card,i["text"][:360]+("…" if len(i["text"])>360 else ""))
+            content.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            tools=line(card)
+            if i["kind"]!="file":
+                action(tools,"Копировать",lambda t=i["text"]:clipboard().set_text(t,-1))
+            if i["kind"] in ("link","file"):
+                action(tools,"Открыть",lambda x=i:open_item(x))
+            if len(i["text"])>360:
+                action(tools,"Весь текст",lambda l=content,t=i["text"]:l.set_text(t))
+            action(tools,"Переслать",lambda x=i:forward(x))
+            if not i["pending"]:
+                action(tools,"Открепить" if i["pinned"] else "Закрепить",lambda k=key:edit("pin",k))
+            action(tools,"Убрать",lambda k=key:ask("Убрать запись только здесь? Сохранённый файл останется на месте.",True) and edit("remove",k))
+        if not cards.get_children():
+            label(cards,"Совпадений нет" if search.get_text() else "Здесь пока пусто")
+        cards.show_all()
+    search.connect("search-changed",refresh)
+    proxy.connect("g-signal",lambda p,s,e,v:refresh() if e=="ShelfChanged" else None)
+    refresh()
+    return page,refresh
+
+
+def window():
+    win = Gtk.Window(title="Мостик")
+    win.set_default_size(710, 630)
+    win.set_position(Gtk.WindowPosition.CENTER)
+    win.connect("destroy", Gtk.main_quit)
+    scroller = Gtk.ScrolledWindow()
+    sharing = bool(args.files or args.text)
+    pages=[]
+    if sharing:
+        win.add(scroller)
+    else:
+        tabs=Gtk.Notebook()
+        win.add(tabs)
+        tabs.append_page(scroller,Gtk.Label(label="Устройства"))
+        for history,title in [(False,"Общая полка"),(True,"История буфера")]:
+            page,refresh=shelf_page(win,history)
+            pages.append(refresh)
+            tabs.append_page(page,Gtk.Label(label=title))
+        tabs.show_all()
+        tabs.set_current_page({"shelf":1,"history":2}.get(args.action,0))
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin=22)
+    scroller.add(box)
+    def row():
+        r = Gtk.Box(spacing=6)
+        box.pack_start(r,False,False,0)
+        return r
+    def button(r,title,fn):
+        b = Gtk.Button(label=title)
+        b.connect("clicked",lambda *_:fn())
+        r.pack_start(b,False,False,0)
+    def label(text,big=False):
+        l = Gtk.Label(xalign=0,wrap=True,selectable=True)
+        if big:
+            l.set_markup("<big><b>"+GLib.markup_escape_text(text)+"</b></big>")
+        else:
+            l.set_text(text)
+        box.pack_start(l,False,False,0)
+    prev=None
+    def render(s):
+        nonlocal prev
+        signature=[(d["id"],d["name"],d["connected"],d["favorite"],d["shelf"]) for d in s["devices"]]
+        if prev is not None and signature!=prev:
+            for refresh in pages:
+                refresh()
+        prev=signature
+        for child in box.get_children():
+            child.destroy()
+        label("Кому отправить?" if sharing else "Мостик  ·  Устройства", True)
+        if sharing:
+            label(f"Файлов · {len(args.files)}" if args.files else "Текст или ссылка")
+        else:
+            label("Сохранять в " + s["folder"] + " / имя устройства · ID")
+        r = row()
+        button(r,"Обновить",lambda:call("Refresh"))
+        if not sharing:
+            button(r,"Папка по умолчанию",lambda:choose("",True))
+        p = s["pending"]
+        if p:
+            label(f"Сравните код с «{p['name']}» · {p['code']}",True)
+            r = row()
+            button(r,"Совпадает",lambda:call("PairRespond","sb",p["token"],True))
+            button(r,"Отклонить",lambda:call("PairRespond","sb",p["token"],False))
+        if not s["devices"]:
+            label("Откройте Мостик на другом устройстве в той же сети и нажмите «Обновить».")
+        for d in s["devices"]:
+            fp = d["id"]
+            label(("★ " if d["favorite"] else "")+d["name"]+" · "+fp[:6]+("  ·  на связи" if d["connected"] else "  ·  нет связи" if d["paired"] else "  ·  рядом"),True)
+            if not d["paired"]:
+                button(row(),"Сопрячь",lambda f=fp:call("PairRequest","s",f))
+                continue
+            if sharing:
+                if d["connected"]:
+                    button(row(),"Отправить сюда",lambda f=fp:(send(f,args.files),win.destroy()))
+                continue
+            label(d["folder"])
+            if d["connected"]:
+                r = row()
+                button(r,"Файлы",lambda f=fp:choose(f))
+                button(r,"Буфер →",lambda f=fp:send_clip(f))
+                button(r,"← Запросить",lambda f=fp:call("RequestPhoneClipboard","s",f))
+                button(r,"Ссылка",lambda f=fp:send_clip(f,True))
+                button(r,"Найти",lambda f=fp:call("Ring","s",f))
+            r = row()
+            button(r,"★ В избранном" if d["favorite"] else "☆ В избранное",lambda f=fp,v=not d["favorite"]:call("SetFavorite","sb",f,v))
+            button(r,"Папка приёма",lambda f=fp:choose(f,True))
+            button(r,"Сбросить папку",lambda f=fp:call("SetFolder","ss",f,""))
+            button(r,"Забыть",lambda f=fp,n=d["name"]:ask(f"Забыть «{n}» и отменить его очередь?",True) and call("Unpair","s",f))
+        for t in s["transfers"]:
+            label(("↓ " if t["incoming"] else "↑ ") + t["name"] + " · " + str(t["done"]*100//max(1,t["total"])) + "%")
+        win.show_all()
+    proxy.connect("g-signal",lambda _p,_s,e,v:render(json.loads(v.unpack()[0])) if e=="StateChanged" else None)
+    render(state())
+    call("Refresh")
+    Gtk.main()
+
+if not proxy.get_name_owner():
+    sys.exit("Сервис mostikd не запущен")
+if args.bridge:
+    bridge()
+elif args.action in ("folder","files"):
+    choose(args.device,args.action=="folder")
+elif args.action in ("clipboard","url"):
+    send_clip(args.device,args.action=="url")
+elif args.device and (args.files or args.text):
+    send(args.device,args.files)
+else:
+    window()

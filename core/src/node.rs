@@ -1,0 +1,1323 @@
+//! Один QUIC endpoint на устройство. У каждой доверенной пары своё состояние и очередь.
+use anyhow::{bail, ensure, Context, Result};
+use log::{info, warn};
+use quinn::{Connection, Endpoint, RecvStream, SendStream};
+use rustls::pki_types::CertificateDer;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    net::{Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
+    },
+    time::Duration,
+};
+use tokio::{
+    net::UdpSocket,
+    runtime::{Handle, Runtime},
+    sync::{mpsc, oneshot, Notify, Semaphore},
+    time::timeout,
+};
+
+use crate::{
+    api::*,
+    files::{self, FileState},
+    ident::{self, Identity},
+    msg::{self, Msg, WireNotif},
+    tls,
+};
+pub const PORT: u16 = 47820;
+pub const DISCO_PORT: u16 = 47821;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Role {
+    Server,
+    Client,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct Record {
+    fp: String,
+    name: String,
+    addr: Option<String>,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    folder: String,
+    #[serde(default)]
+    dial: bool,
+    #[serde(default)]
+    favorite: bool,
+}
+#[derive(Default, Serialize, Deserialize)]
+struct Book {
+    records: BTreeMap<String, Record>,
+    root: Option<String>,
+}
+impl Book {
+    fn load(cfg: &Config, role: Role) -> Result<Self> {
+        let path = Path::new(&cfg.data_dir).join("paired.json");
+        if !path.try_exists()? {
+            return Ok(Self::default());
+        }
+        let data = fs::read(path)?;
+        if let Ok(book) = serde_json::from_slice::<Book>(&data) {
+            ensure!(
+                book.records.iter().all(|(k, r)| k == &r.fp && valid_id(k)),
+                "Повреждён список устройств"
+            );
+            return Ok(book);
+        }
+        let mut old: Record = serde_json::from_slice(&data)?;
+        ensure!(valid_id(&old.fp), "Повреждён отпечаток");
+        old.dial = role == Role::Client;
+        if let Some(ip) = &old.addr {
+            if ip.parse::<Ipv4Addr>().is_ok() {
+                old.addr = Some(format!("{ip}:{PORT}"));
+            }
+        }
+        Ok(Self {
+            records: BTreeMap::from([(old.fp.clone(), old)]),
+            root: None,
+        })
+    }
+    fn save(&self, cfg: &Config) -> Result<()> {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let dir = Path::new(&cfg.data_dir);
+        let tmp = dir.join("paired.json.new");
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        f.write_all(&serde_json::to_vec(self)?)?;
+        f.sync_all()?;
+        fs::rename(tmp, dir.join("paired.json"))?;
+        Ok(())
+    }
+    fn root(&self, cfg: &Config) -> String {
+        self.root
+            .clone()
+            .unwrap_or_else(|| cfg.download_dir.clone())
+    }
+    fn folder(&self, cfg: &Config, r: &Record) -> PathBuf {
+        let root = if r.folder.is_empty() {
+            self.root(cfg)
+        } else {
+            r.folder.clone()
+        };
+        Path::new(&root).join(format!("{} · {}", files::sanitize(&r.name), &r.fp[..10]))
+    }
+}
+fn valid_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit())
+}
+fn label(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+        .take(64)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+pub(crate) struct Peer {
+    pub conn_id: u64,
+    shelf: bool,
+    pub conn: Connection,
+    pub tx: mpsc::Sender<Msg>,
+    battery: i32,
+    charging: bool,
+}
+#[derive(Default)]
+pub(crate) struct St {
+    pub peer: Option<Peer>,
+    pub files: FileState,
+    pub revoked: bool,
+}
+pub(crate) struct Inner {
+    pub fp: String,
+    pub dir: RwLock<PathBuf>,
+    pub st: Mutex<St>,
+    events: Arc<dyn Events>,
+    ids: Arc<AtomicU64>,
+    pub handle: Handle,
+    pub file_sem: Arc<Semaphore>,
+    pub receive_sem: Arc<Semaphore>,
+    icons: PathBuf,
+}
+impl Inner {
+    fn new(h: &Hub, r: &Record, dir: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            fp: r.fp.clone(),
+            dir: RwLock::new(dir),
+            st: Mutex::default(),
+            events: h.events.clone(),
+            ids: h.ids.clone(),
+            handle: h.handle.clone(),
+            file_sem: h.send_slots.clone(),
+            receive_sem: h.receive_slots.clone(),
+            icons: Path::new(&h.cfg.cache_dir).join("icons").join(&r.fp),
+        })
+    }
+    pub fn next_id(&self) -> u64 {
+        self.ids.fetch_add(1, Ordering::Relaxed)
+    }
+    pub fn emit(&self, e: Event) {
+        self.events.on_event(self.fp.clone(), e)
+    }
+    pub fn send(&self, m: Msg) -> bool {
+        self.st
+            .lock()
+            .unwrap()
+            .peer
+            .as_ref()
+            .is_some_and(|p| p.tx.try_send(m).is_ok())
+    }
+    pub fn send_on(&self, cid: u64, m: Msg) -> bool {
+        self.st
+            .lock()
+            .unwrap()
+            .peer
+            .as_ref()
+            .is_some_and(|p| p.conn_id == cid && p.tx.try_send(m).is_ok())
+    }
+    fn icon_path(&self, id: &str) -> PathBuf {
+        self.icons
+            .join(format!("{}.png", blake3::hash(id.as_bytes()).to_hex()))
+    }
+}
+struct Pending {
+    token: String,
+    code: String,
+    name: String,
+    fp: String,
+    reply: Option<oneshot::Sender<bool>>,
+}
+#[derive(Default)]
+struct Registry {
+    book: Book,
+    links: BTreeMap<String, Arc<Inner>>,
+    found: BTreeMap<String, Device>,
+    pending: Option<Pending>,
+    connecting: HashSet<String>,
+    searching: bool,
+}
+struct Hub {
+    shelf: Mutex<crate::shelf::Shelf>,
+    cfg: Config,
+    id: Identity,
+    events: Arc<dyn Events>,
+    handle: Handle,
+    ep: Endpoint,
+    registry: Mutex<Registry>,
+    ids: Arc<AtomicU64>,
+    send_slots: Arc<Semaphore>,
+    receive_slots: Arc<Semaphore>,
+    kick: Notify,
+    stop: AtomicBool,
+    scan: AtomicBool,
+    shutdown: Notify,
+}
+impl Hub {
+    fn changed(&self) {
+        self.events.on_event(String::new(), Event::ShelfChanged)
+    }
+    fn flush_notes(&self, l: &Inner) {
+        let tx = {
+            let st = l.st.lock().unwrap();
+            let Some(p) = st.peer.as_ref().filter(|p| p.shelf) else {
+                return;
+            };
+            p.tx.clone()
+        };
+        let mut shelf = self.shelf.lock().unwrap();
+        if shelf.prune().is_err() {
+            return;
+        }
+        for i in shelf
+            .items
+            .iter()
+            .rev()
+            .filter(|i| i.peer == l.fp && i.pending)
+        {
+            if tx
+                .try_send(Msg::Note {
+                    id: i.id.clone(),
+                    text: i.text.clone(),
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+    fn state(&self) -> StateInfo {
+        let g = self.registry.lock().unwrap();
+        let mut s = StateInfo {
+            download_dir: g.book.root(&self.cfg),
+            searching: g.searching,
+            ..Default::default()
+        };
+        for (fp, r) in &g.book.records {
+            let st = g.links[fp].st.lock().unwrap();
+            let p = st.peer.as_ref();
+            s.devices.push(Device {
+                id: fp.clone(),
+                name: r.name.clone(),
+                model: r.model.clone(),
+                addr: p
+                    .map(|p| p.conn.remote_address().ip().to_string())
+                    .unwrap_or_default(),
+                connected: p.is_some(),
+                paired: true,
+                favorite: r.favorite,
+                shelf: p.is_some_and(|p| p.shelf),
+                battery: p.map_or(-1, |p| p.battery),
+                charging: p.is_some_and(|p| p.charging),
+                rtt_ms: p.map_or(0, |p| p.conn.rtt().as_millis() as u32),
+                folder: g.book.folder(&self.cfg, r).to_string_lossy().into_owned(),
+            });
+        }
+        s.devices.extend(
+            g.found
+                .values()
+                .filter(|d| !g.links.contains_key(&d.id))
+                .cloned(),
+        );
+        s.devices
+            .sort_by_key(|d| (!d.favorite, !d.connected, !d.paired, d.name.to_lowercase()));
+        if let Some(p) = &g.pending {
+            s.pairing_code = Some(p.code.clone());
+            s.pairing_name = Some(p.name.clone());
+            s.request_id = Some(p.token.clone());
+        }
+        s
+    }
+    fn emit(&self) {
+        self.events.on_event(
+            String::new(),
+            Event::State {
+                state: self.state(),
+            },
+        );
+    }
+    fn error(&self, msg: impl ToString) {
+        self.events.on_event(
+            String::new(),
+            Event::Error {
+                message: msg.to_string(),
+            },
+        )
+    }
+    fn link(&self, fp: &str) -> Option<Arc<Inner>> {
+        self.registry.lock().unwrap().links.get(fp).cloned()
+    }
+    fn forget(&self, fp: &str, remote: Option<u64>) -> Result<()> {
+        let mut g = self.registry.lock().unwrap();
+        let link = g.links.get(fp).context("Устройство не найдено")?.clone();
+        let mut st = link.st.lock().unwrap();
+        if remote.is_some_and(|id| !st.peer.as_ref().is_some_and(|p| p.conn_id == id)) {
+            return Ok(());
+        }
+        let old = g.book.records.remove(fp).unwrap();
+        if let Err(e) = g.book.save(&self.cfg) {
+            g.book.records.insert(fp.into(), old);
+            return Err(e);
+        }
+        g.links.remove(fp);
+        let _ = self.shelf.lock().unwrap().edit("forget", fp);
+        g.found.remove(fp);
+        if g.pending.as_ref().is_some_and(|p| p.fp == fp) {
+            g.pending = None;
+        }
+        st.revoked = true;
+        let jobs = st.files.cancel();
+        let peer = st.peer.take();
+        drop(st);
+        drop(g);
+        if let Some(p) = peer {
+            if remote.is_none() {
+                let _ = p.tx.try_send(Msg::Unpair);
+            }
+            self.handle.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                p.conn.close(0u32.into(), b"unpair");
+            });
+        }
+        self.changed();
+        for (id, name) in jobs {
+            link.emit(Event::FileDone {
+                id,
+                name,
+                path: None,
+                ok: false,
+                incoming: false,
+                error: Some("Устройство отвязано".into()),
+            });
+        }
+        self.emit();
+        Ok(())
+    }
+}
+#[cfg_attr(feature = "ffi", derive(uniffi::Object))]
+pub struct Node {
+    h: Arc<Hub>,
+    rt: Mutex<Option<Runtime>>,
+}
+impl Node {
+    pub fn start(
+        role: Role,
+        cfg: Config,
+        events: Arc<dyn Events>,
+        handle: Option<Handle>,
+    ) -> Result<Arc<Self>> {
+        let (rt, handle) = match handle {
+            Some(h) => (None, h),
+            None => {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_name("mostik")
+                    .enable_all()
+                    .build()?;
+                let h = rt.handle().clone();
+                (Some(rt), h)
+            }
+        };
+        let _guard = handle.enter();
+        let id = Identity::load_or_create(Path::new(&cfg.data_dir), &cfg.name)?;
+        let book = Book::load(&cfg, role)?;
+        let addr = match &cfg.fixed_addr {
+            Some(a) => a.parse()?,
+            None => SocketAddr::from((Ipv4Addr::UNSPECIFIED, PORT)),
+        };
+        let ep = Endpoint::server(tls::server_config(&id)?, addr)
+            .with_context(|| format!("Не удалось занять UDP {addr}"))?;
+        let disco = if cfg.fixed_addr.is_none() {
+            let sock = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, DISCO_PORT))
+                .context("Не удалось занять UDP 47821")?;
+            sock.set_nonblocking(true)?;
+            Some(UdpSocket::from_std(sock)?)
+        } else {
+            None
+        };
+        let h = Arc::new(Hub {
+            shelf: Mutex::new(crate::shelf::Shelf::load(&cfg.data_dir)?),
+            cfg,
+            id,
+            events,
+            handle: handle.clone(),
+            ep,
+            registry: Mutex::default(),
+            ids: Arc::new(AtomicU64::new(1)),
+            send_slots: Arc::new(Semaphore::new(4)),
+            receive_slots: Arc::new(Semaphore::new(4)),
+            kick: Notify::new(),
+            stop: AtomicBool::new(false),
+            scan: AtomicBool::new(true),
+            shutdown: Notify::new(),
+        });
+        {
+            let mut g = h.registry.lock().unwrap();
+            for (fp, r) in &book.records {
+                g.links
+                    .insert(fp.clone(), Inner::new(&h, r, book.folder(&h.cfg, r)));
+            }
+            g.book = book;
+        }
+        handle.spawn(accept(h.clone()));
+        if let Some(sock) = disco {
+            handle.spawn(responder(h.clone(), sock));
+        }
+        handle.spawn(reconnect(h.clone()));
+        let weak = Arc::downgrade(&h);
+        handle.spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let Some(h) = weak.upgrade() else { break };
+                if h.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let (changed, pending) = {
+                    let mut s = h.shelf.lock().unwrap();
+                    (
+                        s.prune().unwrap_or(false),
+                        s.items
+                            .iter()
+                            .filter(|i| i.pending)
+                            .map(|i| i.peer.clone())
+                            .collect::<HashSet<_>>(),
+                    )
+                };
+                if changed {
+                    h.changed()
+                }
+                for fp in pending {
+                    if let Some(l) = h.link(&fp) {
+                        h.flush_notes(&l)
+                    }
+                }
+            }
+        });
+        Ok(Arc::new(Self {
+            h,
+            rt: Mutex::new(rt),
+        }))
+    }
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(self.h.ep.local_addr()?)
+    }
+    pub fn fingerprint(&self) -> String {
+        self.h.id.fp.clone()
+    }
+    pub fn connect_to(&self, fp: String, name: String, addr: SocketAddr) -> bool {
+        dial(&self.h, fp, name, addr, true)
+    }
+    fn send(&self, fp: &str, m: Msg) -> bool {
+        self.h.link(fp).is_some_and(|l| l.send(m))
+    }
+}
+#[cfg_attr(feature = "ffi", uniffi::export)]
+impl Node {
+    #[cfg_attr(feature = "ffi", uniffi::constructor)]
+    pub fn client(cfg: Config, events: Arc<dyn Events>) -> Result<Arc<Node>, CoreError> {
+        #[cfg(target_os = "android")]
+        android_logger::init_once(
+            android_logger::Config::default()
+                .with_max_level(log::LevelFilter::Info)
+                .with_tag("MostikCore"),
+        );
+        Ok(Self::start(Role::Client, cfg, events, None)?)
+    }
+    pub fn state(&self) -> StateInfo {
+        self.h.state()
+    }
+    pub fn refresh(&self) {
+        // Проверяем текущий путь без разрыва здоровых сессий и активных передач.
+        for link in self.h.registry.lock().unwrap().links.values() {
+            let st = link.st.lock().unwrap();
+            let Some(peer) = &st.peer else { continue };
+            let conn = peer.conn.clone();
+            let count = conn.stats().udp_rx.datagrams;
+            if conn
+                .send_datagram(bytes::Bytes::from_static(b"check"))
+                .is_ok()
+            {
+                self.h.handle.spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    if conn.stats().udp_rx.datagrams == count {
+                        conn.close(0u32.into(), b"stale path");
+                    }
+                });
+            }
+        }
+        self.h.scan.store(true, Ordering::Release);
+        self.h.kick.notify_one();
+    }
+    pub fn network_changed(&self) {
+        self.refresh()
+    }
+    pub fn wake(&self) {
+        if self
+            .state()
+            .devices
+            .iter()
+            .any(|d| d.paired && !d.connected)
+        {
+            self.h.kick.notify_one();
+        }
+    }
+    pub fn pair_request(&self, fp: String) -> bool {
+        let d = self.h.registry.lock().unwrap().found.get(&fp).cloned();
+        d.is_some_and(|d| d.addr.parse().is_ok_and(|a| self.connect_to(fp, d.name, a)))
+    }
+    pub fn pair_respond(&self, token: String, accept: bool) -> bool {
+        let mut g = self.h.registry.lock().unwrap();
+        g.pending
+            .as_mut()
+            .filter(|p| p.token == token)
+            .and_then(|p| p.reply.take())
+            .is_some_and(|tx| tx.send(accept).is_ok())
+    }
+    pub fn unpair(&self, fp: String) -> bool {
+        match self.h.forget(&fp, None) {
+            Ok(()) => true,
+            Err(e) => {
+                self.h.error(e);
+                false
+            }
+        }
+    }
+    pub fn set_folder(&self, fp: String, path: String) -> bool {
+        if !path.is_empty()
+            && (!Path::new(&path).is_absolute() || fs::create_dir_all(&path).is_err())
+        {
+            return false;
+        }
+        let mut g = self.h.registry.lock().unwrap();
+        let old = g.book.root.clone();
+        let prev = if fp.is_empty() {
+            g.book.root = (!path.is_empty()).then_some(path);
+            None
+        } else if let Some(r) = g.book.records.get_mut(&fp) {
+            Some(std::mem::replace(&mut r.folder, path))
+        } else {
+            return false;
+        };
+        if g.book.save(&self.h.cfg).is_err() {
+            g.book.root = old;
+            if let Some(p) = prev {
+                g.book.records.get_mut(&fp).unwrap().folder = p;
+            }
+            return false;
+        }
+        for (id, r) in &g.book.records {
+            *g.links[id].dir.write().unwrap() = g.book.folder(&self.h.cfg, r);
+        }
+        drop(g);
+        self.h.emit();
+        true
+    }
+    pub fn set_favorite(&self, fp: String, value: bool) -> bool {
+        let mut g = self.h.registry.lock().unwrap();
+        let Some(r) = g.book.records.get_mut(&fp) else {
+            return false;
+        };
+        let old = r.favorite;
+        r.favorite = value;
+        if g.book.save(&self.h.cfg).is_err() {
+            g.book.records.get_mut(&fp).unwrap().favorite = old;
+            return false;
+        }
+        drop(g);
+        self.h.emit();
+        true
+    }
+    pub fn shelf_json(&self) -> String {
+        let mut s = self.h.shelf.lock().unwrap();
+        let _ = s.prune();
+        serde_json::json!({"history":s.history,"items":s.items}).to_string()
+    }
+    pub fn edit_shelf(&self, op: String, id: String) -> bool {
+        if !matches!(
+            op.as_str(),
+            "pin" | "remove" | "clear" | "history-on" | "history-off" | "clear-history"
+        ) {
+            return false;
+        }
+        let ok = self.h.shelf.lock().unwrap().edit(&op, &id).is_ok();
+        if ok {
+            self.h.changed()
+        }
+        ok
+    }
+    pub fn post_note(&self, fp: String, text: String) -> bool {
+        let g = self.h.registry.lock().unwrap();
+        let Some(l) = g.links.get(&fp).cloned() else {
+            return false;
+        };
+        if l.st.lock().unwrap().peer.as_ref().is_some_and(|p| !p.shelf) {
+            return false;
+        }
+        let kind = if valid_url(&text) { "link" } else { "text" };
+        let ok = self
+            .h
+            .shelf
+            .lock()
+            .unwrap()
+            .add(&fp, kind, &text, "", false, None)
+            .unwrap_or(false);
+        drop(g);
+        if ok {
+            self.h.flush_notes(&l);
+            self.h.changed()
+        }
+        ok
+    }
+    pub fn remember_item(&self, fp: String, text: String, path: String, incoming: bool) -> bool {
+        let g = self.h.registry.lock().unwrap();
+        if !g.links.contains_key(&fp) {
+            return false;
+        }
+        let kind = if path.is_empty() { "clip" } else { "file" };
+        let saved = self
+            .h
+            .shelf
+            .lock()
+            .unwrap()
+            .add(&fp, kind, &text, &path, incoming, None)
+            .unwrap_or(false);
+        drop(g);
+        if saved {
+            self.h.changed()
+        }
+        saved
+    }
+    pub fn send_clip(&self, fp: String, text: String) -> bool {
+        let ok =
+            !text.is_empty() && text.len() <= 8 << 20 && self.send(&fp, Msg::clip(text.clone()));
+        if ok {
+            self.remember_item(fp, text, String::new(), false);
+        }
+        ok
+    }
+    pub fn request_clip(&self, fp: String) -> bool {
+        self.send(&fp, Msg::ClipReq)
+    }
+    pub fn ring(&self, fp: String) -> bool {
+        self.send(&fp, Msg::Ring)
+    }
+    pub fn send_url(&self, fp: String, url: String) -> bool {
+        valid_url(&url) && self.send(&fp, Msg::Url { url })
+    }
+    pub fn battery(&self, fp: String, level: i32, charging: bool) -> bool {
+        self.send(
+            &fp,
+            Msg::Battery {
+                level: level.clamp(-1, 100) as i8,
+                charging,
+            },
+        )
+    }
+    pub fn notif_post(&self, fp: String, n: NotifData) -> bool {
+        self.send(
+            &fp,
+            Msg::Notif(WireNotif {
+                key: n.key,
+                pkg: n.pkg,
+                app: n.app,
+                title: n.title,
+                text: n.text,
+                actions: n.actions.into_iter().map(|a| (a.title, a.reply)).collect(),
+                icon_id: n.icon_id,
+            }),
+        )
+    }
+    pub fn notif_remove(&self, fp: String, key: String) -> bool {
+        self.send(&fp, Msg::NotifRm { key })
+    }
+    pub fn notif_sync(&self, fp: String, keys: Vec<String>) -> bool {
+        self.send(&fp, Msg::NotifSync { keys })
+    }
+    pub fn notif_action(&self, fp: String, key: String, index: u32) -> bool {
+        self.send(&fp, Msg::NotifAction { key, index })
+    }
+    pub fn notif_reply(&self, fp: String, key: String, index: u32, text: String) -> bool {
+        self.send(&fp, Msg::NotifReply { key, index, text })
+    }
+    pub fn notif_dismiss(&self, fp: String, key: String) -> bool {
+        self.send(&fp, Msg::NotifDismiss { key })
+    }
+    pub fn send_icon(&self, fp: String, id: String, png: Vec<u8>) -> bool {
+        self.send(&fp, Msg::Icon { id, png })
+    }
+    pub fn send_file_path(&self, fp: String, path: String) -> u64 {
+        let Some(l) = self.h.link(&fp) else { return 0 };
+        let p = Path::new(&path);
+        if !p.is_file() {
+            return 0;
+        }
+        match fs::File::open(p) {
+            Ok(f) => files::enqueue(
+                &l,
+                f,
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                path,
+            ),
+            Err(_) => 0,
+        }
+    }
+    pub fn send_file_fd(&self, fp: String, fd: i32, name: String, location: String) -> u64 {
+        use std::os::fd::FromRawFd;
+        if fd < 0 {
+            return 0;
+        }
+        // SAFETY: Kotlin передаёт владение через detachFd, включая случай отказа.
+        let f = unsafe { fs::File::from_raw_fd(fd) };
+        self.h
+            .link(&fp)
+            .map_or(0, |l| files::enqueue(&l, f, name, location))
+    }
+    pub fn shutdown(&self) {
+        self.h.stop.store(true, Ordering::Release);
+        self.h.kick.notify_one();
+        self.h.shutdown.notify_one();
+        self.h.ep.close(0u32.into(), b"shutdown");
+        if let Some(rt) = self.rt.lock().unwrap().take() {
+            std::thread::spawn(move || {
+                rt.block_on(async { tokio::time::sleep(Duration::from_millis(200)).await });
+                rt.shutdown_background();
+            });
+        }
+    }
+}
+fn valid_url(url: &str) -> bool {
+    url.len() <= 8192
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+        && url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))
+            .is_some_and(|s| !s.is_empty() && !s.starts_with('/'))
+}
+
+// Подтверждение относится к конкретной TLS-сессии. Данные до завершения обеих проверок не принимаются.
+fn peer_fp(c: &Connection) -> Result<String> {
+    let certs = c
+        .peer_identity()
+        .context("нет сертификата")?
+        .downcast::<Vec<CertificateDer<'static>>>()
+        .map_err(|_| anyhow::anyhow!("тип сертификата"))?;
+    Ok(ident::fp(
+        certs.first().context("пустой сертификат")?.as_ref(),
+    ))
+}
+async fn write(s: &mut SendStream, m: Msg) -> Result<()> {
+    s.write_all(&msg::encode(&m)?).await?;
+    Ok(())
+}
+async fn consent(
+    h: &Hub,
+    c: &Connection,
+    fp: &str,
+    name: &str,
+    s: &mut SendStream,
+    r: &mut RecvStream,
+) -> Result<()> {
+    let mut nonce = [0; 32];
+    c.export_keying_material(&mut nonce, b"EXPORTER-Mostik-pair-v3", b"")
+        .map_err(|_| anyhow::anyhow!("Нет кода TLS"))?;
+    let token = blake3::hash(&nonce).to_hex().to_string();
+    let code = format!(
+        "{:06}",
+        u32::from_be_bytes(nonce[..4].try_into()?) % 1_000_000
+    );
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut g = h.registry.lock().unwrap();
+        ensure!(g.pending.is_none(), "Уже идёт сопряжение");
+        g.pending = Some(Pending {
+            token: token.clone(),
+            code,
+            name: name.into(),
+            fp: fp.into(),
+            reply: Some(tx),
+        });
+    }
+    h.emit();
+    let exchange = async {
+        let local = async {
+            if !rx.await.unwrap_or(false) {
+                let _ = write(s, Msg::PairReject).await;
+                bail!("Сопряжение отменено")
+            }
+            write(s, Msg::PairAccept).await
+        };
+        let remote = async {
+            ensure!(
+                matches!(msg::read(r).await?, Msg::PairAccept),
+                "Сопряжение отклонено"
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(local, remote)?;
+        write(s, Msg::PairOk).await?;
+        ensure!(
+            matches!(msg::read(r).await?, Msg::PairOk),
+            "Не получено подтверждение"
+        );
+        Ok::<_, anyhow::Error>(())
+    };
+    let res = timeout(Duration::from_secs(90), exchange).await;
+    {
+        let mut g = h.registry.lock().unwrap();
+        ensure!(
+            g.pending.as_ref().is_some_and(|p| p.token == token),
+            "Запрос устарел"
+        );
+        g.pending = None;
+    }
+    h.emit();
+    res.context("Время сопряжения истекло")?
+}
+async fn accept(h: Arc<Hub>) {
+    let slots = Arc::new(Semaphore::new(16));
+    while let Some(incoming) = h.ep.accept().await {
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            incoming.refuse();
+            continue;
+        };
+        let h = h.clone();
+        tokio::spawn(async move {
+            let hello = async {
+                let c = incoming.await?;
+                let fp = peer_fp(&c)?;
+                let (mut s, mut r) = c.accept_bi().await?;
+                let Msg::Hello {
+                    name,
+                    model,
+                    proto,
+                    pair,
+                } = msg::read(&mut r).await?
+                else {
+                    bail!("Ожидался Hello")
+                };
+                ensure!(
+                    proto == msg::PROTO && fp != h.id.fp,
+                    "Неверная версия или адрес"
+                );
+                if !pair && h.link(&fp).is_none() {
+                    write(&mut s, Msg::Unpair).await?;
+                    s.finish()?;
+                    let _ = s.stopped().await;
+                    bail!("Пара удалена")
+                }
+                write(
+                    &mut s,
+                    Msg::Welcome {
+                        name: h.cfg.name.clone(),
+                        model: h.cfg.model.clone(),
+                    },
+                )
+                .await?;
+                Ok::<_, anyhow::Error>((c, s, r, fp, name, model, pair))
+            };
+            let Ok(Ok((c, s, r, fp, name, model, pair))) =
+                timeout(Duration::from_secs(10), hello).await
+            else {
+                return;
+            };
+            drop(permit);
+            let record = Record {
+                fp,
+                name: label(&name),
+                model: label(&model),
+                ..Default::default()
+            };
+            if let Err(e) = session(h.clone(), c, s, r, record, pair).await {
+                info!("Входящее соединение: {e:#}");
+            }
+        });
+    }
+}
+fn dial(h: &Arc<Hub>, fp: String, name: String, addr: SocketAddr, pair: bool) -> bool {
+    if !valid_id(&fp) || fp == h.id.fp || addr.port() == 0 {
+        return false;
+    }
+    {
+        let mut g = h.registry.lock().unwrap();
+        if g.links
+            .get(&fp)
+            .is_some_and(|l| l.st.lock().unwrap().peer.is_some())
+            || (!pair && !g.links.contains_key(&fp))
+            || !g.connecting.insert(fp.clone())
+        {
+            return false;
+        }
+    }
+    let h = h.clone();
+    h.handle.clone().spawn(async move {
+        let result = async {
+            let hello = async {
+                let config = tls::client_config(&h.id, fp.clone())?;
+                let c = h.ep.connect_with(config, addr, "mostik")?.await?;
+                ensure!(peer_fp(&c)? == fp, "Отпечаток изменился");
+                let (mut s, mut r) = c.open_bi().await?;
+                write(
+                    &mut s,
+                    Msg::Hello {
+                        name: h.cfg.name.clone(),
+                        model: h.cfg.model.clone(),
+                        proto: msg::PROTO,
+                        pair,
+                    },
+                )
+                .await?;
+                let answer = msg::read(&mut r).await?;
+                if matches!(answer, Msg::Unpair) && !pair {
+                    h.forget(&fp, None)?;
+                    bail!("Пара удалена на другом устройстве")
+                }
+                let Msg::Welcome { name, model } = answer else {
+                    bail!("Сопряжение отклонено")
+                };
+                Ok::<_, anyhow::Error>((c, s, r, name, model))
+            };
+            let (c, s, r, remote, model) = timeout(Duration::from_secs(5), hello).await??;
+            let record = Record {
+                fp: fp.clone(),
+                name: label(&remote),
+                model: label(&model),
+                addr: Some(addr.to_string()),
+                dial: true,
+                favorite: false,
+                folder: String::new(),
+            };
+            session(h.clone(), c, s, r, record, pair).await
+        }
+        .await;
+        h.registry.lock().unwrap().connecting.remove(&fp);
+        if result.is_ok() {
+            h.kick.notify_one();
+        }
+        if let Err(e) = result {
+            if pair {
+                h.error(format!("{name}: {e}"))
+            } else {
+                info!("Повторное подключение: {e:#}");
+            }
+        }
+    });
+    true
+}
+async fn session(
+    h: Arc<Hub>,
+    c: Connection,
+    mut s: SendStream,
+    mut r: RecvStream,
+    mut rec: Record,
+    pair: bool,
+) -> Result<()> {
+    let fp = rec.fp.clone();
+    ensure!(!rec.name.is_empty(), "Пустое имя");
+    if pair {
+        consent(&h, &c, &fp, &rec.name, &mut s, &mut r).await?;
+    }
+    let cid = h.ids.fetch_add(1, Ordering::Relaxed);
+    let (tx, mut rx) = mpsc::channel::<Msg>(128);
+    let l = {
+        let mut g = h.registry.lock().unwrap();
+        ensure!(pair || g.links.contains_key(&fp), "Устройство отвязано");
+        if let Some(old) = g.book.records.get(&fp) {
+            rec.folder = old.folder.clone();
+            rec.favorite = old.favorite;
+            rec.name = old.name.clone();
+            if pair && g.links[&fp].st.lock().unwrap().peer.is_some() {
+                bail!("Уже подключено")
+            }
+        }
+        let old = g.book.records.insert(fp.clone(), rec.clone());
+        if let Err(e) = g.book.save(&h.cfg) {
+            if let Some(old) = old {
+                g.book.records.insert(fp.clone(), old);
+            } else {
+                g.book.records.remove(&fp);
+            }
+            return Err(e);
+        }
+        let dir = g.book.folder(&h.cfg, &rec);
+        let l = g
+            .links
+            .entry(fp.clone())
+            .or_insert_with(|| Inner::new(&h, &rec, dir))
+            .clone();
+        let mut st = l.st.lock().unwrap();
+        if let Some(old) = st.peer.take() {
+            old.conn.close(0u32.into(), b"replaced");
+            st.files.on_disconnect();
+        }
+        st.peer = Some(Peer {
+            shelf: c
+                .handshake_data()
+                .and_then(|v| v.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+                .is_some_and(|d| d.protocol.as_deref() == Some(tls::SHELF)),
+            conn_id: cid,
+            conn: c.clone(),
+            tx,
+            battery: -1,
+            charging: false,
+        });
+        drop(st);
+        g.found.remove(&fp);
+        l
+    };
+    let wc = c.clone();
+    let writer = tokio::spawn(async move {
+        let _ = s.set_priority(10);
+        while let Some(m) = rx.recv().await {
+            if write(&mut s, m).await.is_err() {
+                wc.close(0u32.into(), b"write");
+                break;
+            }
+        }
+        let _ = s.finish();
+    });
+    let uni = tokio::spawn(files::accept_loop(l.clone(), c.clone(), cid));
+    h.emit();
+    h.flush_notes(&l);
+    files::resume_jobs(&l);
+    let datagrams = c.clone();
+    let drain = tokio::spawn(async move { while datagrams.read_datagram().await.is_ok() {} });
+    while let Ok(m) = msg::read(&mut r).await {
+        if !l
+            .st
+            .lock()
+            .unwrap()
+            .peer
+            .as_ref()
+            .is_some_and(|p| p.conn_id == cid)
+        {
+            break;
+        }
+        if matches!(m, Msg::Unpair) {
+            if let Err(e) = h.forget(&fp, Some(cid)) {
+                h.error(e)
+            }
+            break;
+        }
+        dispatch(&h, &l, cid, m);
+    }
+    drain.abort();
+    uni.abort();
+    writer.abort();
+    c.close(0u32.into(), b"done");
+    {
+        let mut st = l.st.lock().unwrap();
+        if st.peer.as_ref().is_some_and(|p| p.conn_id == cid) {
+            st.peer = None;
+            st.files.on_disconnect();
+        }
+    }
+    h.emit();
+    h.kick.notify_one();
+    Ok(())
+}
+fn dispatch(h: &Hub, l: &Arc<Inner>, cid: u64, m: Msg) {
+    match m {
+        Msg::Battery { level, charging } => {
+            if let Some(p) = l.st.lock().unwrap().peer.as_mut() {
+                p.battery = level as i32;
+                p.charging = charging;
+            }
+            h.emit();
+        }
+        Msg::Clip { text } => l.emit(Event::Clip { text }),
+        Msg::ClipZ { data } => {
+            if let Ok(text) = msg::unclip(&data) {
+                l.emit(Event::Clip { text })
+            }
+        }
+        Msg::Note { id, text } => {
+            let g = h.registry.lock().unwrap();
+            if !g.links.get(&l.fp).is_some_and(|link| Arc::ptr_eq(link, l))
+                || !l
+                    .st
+                    .lock()
+                    .unwrap()
+                    .peer
+                    .as_ref()
+                    .is_some_and(|p| p.shelf && p.conn_id == cid)
+            {
+                return;
+            }
+            let kind = if valid_url(&text) { "link" } else { "text" };
+            let result = h
+                .shelf
+                .lock()
+                .unwrap()
+                .add(&l.fp, kind, &text, "", true, Some(&id));
+            drop(g);
+            if let Ok(added) = result {
+                l.send_on(cid, Msg::NoteAck { id });
+                if added {
+                    h.changed()
+                }
+            }
+        }
+        Msg::NoteAck { id } => {
+            let mut s = h.shelf.lock().unwrap();
+            if s.items
+                .iter()
+                .any(|i| i.id == id && i.peer == l.fp && i.pending)
+                && s.edit("ack", &id).is_ok()
+            {
+                drop(s);
+                h.changed()
+            }
+        }
+        Msg::ClipReq => l.emit(Event::ClipReq),
+        Msg::Ring => l.emit(Event::Ring),
+        Msg::Url { url } if valid_url(&url) => l.emit(Event::Url { url }),
+        Msg::Notif(n) => {
+            // Не откладываем уведомление ради значка: удаление всегда приходит последним.
+            let path = l.icon_path(&n.icon_id);
+            let icon_path = path.is_file().then(|| path.to_string_lossy().into_owned());
+            if icon_path.is_none() && !n.icon_id.is_empty() {
+                l.send(Msg::NeedIcon {
+                    id: n.icon_id.clone(),
+                });
+            }
+            l.emit(Event::Notif {
+                n: NotifData {
+                    key: n.key,
+                    pkg: n.pkg,
+                    app: n.app,
+                    title: n.title,
+                    text: n.text,
+                    actions: n
+                        .actions
+                        .into_iter()
+                        .map(|(title, reply)| NotifAction { title, reply })
+                        .collect(),
+                    icon_id: n.icon_id,
+                    icon_path,
+                },
+            });
+        }
+        Msg::NotifRm { key } => l.emit(Event::NotifRm { key }),
+        Msg::NotifSync { keys } => l.emit(Event::NotifSync { keys }),
+        Msg::NotifAction { key, index } => l.emit(Event::NotifAction { key, index }),
+        Msg::NotifReply { key, index, text } => l.emit(Event::NotifReply { key, index, text }),
+        Msg::NotifDismiss { key } => l.emit(Event::NotifDismiss { key }),
+        Msg::NeedIcon { id } => l.emit(Event::NeedIcon { id }),
+        Msg::Icon { id, png }
+            if png.len() <= 512 * 1024 && png.starts_with(b"\x89PNG\r\n\x1a\n") =>
+        {
+            let _ = fs::create_dir_all(&l.icons).and_then(|_| fs::write(l.icon_path(&id), png));
+        }
+        Msg::FileOffer {
+            id,
+            name,
+            size,
+            key,
+        } => files::on_offer(l, cid, id, name, size, key),
+        Msg::FileAccept { id, offset } => files::on_accept(l, id, Some(offset)),
+        Msg::FileReject { id } => files::on_accept(l, id, None),
+        Msg::FileDone { id, ok } => files::on_done(l, id, ok),
+        _ => {}
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Beacon {
+    fp: String,
+    name: String,
+    model: String,
+    proto: u16,
+    port: u16,
+}
+async fn responder(h: Arc<Hub>, sock: UdpSocket) {
+    let b = Beacon {
+        fp: h.id.fp.clone(),
+        name: label(&h.cfg.name),
+        model: label(&h.cfg.model),
+        proto: msg::PROTO,
+        port: PORT,
+    };
+    let reply = format!("MOSTIK!{}", serde_json::to_string(&b).unwrap());
+    let mut buf = [0; 64];
+    while !h.stop.load(Ordering::Acquire) {
+        tokio::select! {
+            _=h.shutdown.notified()=>break,
+            got=sock.recv_from(&mut buf)=>match got{
+                Ok((n,from)) if &buf[..n]==b"MOSTIK?3"=>{let _=sock.send_to(reply.as_bytes(),from).await;}
+                Ok(_)=>(),Err(e)=>{warn!("Обнаружение: {e}");break}
+            }
+        }
+    }
+}
+async fn scan(h: &Hub) -> Result<BTreeMap<String, Device>> {
+    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
+    sock.set_broadcast(true)?;
+    let mut targets = HashSet::from([Ipv4Addr::BROADCAST]);
+    for i in if_addrs::get_if_addrs()? {
+        if !i.is_loopback() {
+            if let if_addrs::IfAddr::V4(v) = i.addr {
+                if let Some(b) = v.broadcast {
+                    targets.insert(b);
+                }
+            }
+        }
+    }
+    let mut found = BTreeMap::new();
+    let mut buf = [0; 1536];
+    for _ in 0..2 {
+        for ip in &targets {
+            let _ = sock.send_to(b"MOSTIK?3", (*ip, DISCO_PORT)).await;
+        }
+        let end = tokio::time::Instant::now() + Duration::from_millis(450);
+        while let Ok(result) = tokio::time::timeout_at(end, sock.recv_from(&mut buf)).await {
+            let (n, from) = result?;
+            let Some(data) = buf[..n].strip_prefix(b"MOSTIK!") else {
+                continue;
+            };
+            let Ok(b) = serde_json::from_slice::<Beacon>(data) else {
+                continue;
+            };
+            if b.proto != msg::PROTO
+                || b.fp == h.id.fp
+                || !valid_id(&b.fp)
+                || b.port == 0
+                || found.len() >= 64
+            {
+                continue;
+            }
+            found.insert(
+                b.fp.clone(),
+                Device {
+                    id: b.fp,
+                    name: label(&b.name),
+                    model: label(&b.model),
+                    addr: SocketAddr::new(from.ip(), b.port).to_string(),
+                    battery: -1,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    Ok(found)
+}
+async fn reconnect(h: Arc<Hub>) {
+    let mut delay = 1;
+    while !h.stop.load(Ordering::Acquire) {
+        let missing = {
+            let g = h.registry.lock().unwrap();
+            g.book
+                .records
+                .values()
+                .filter(|r| r.dial && g.links[&r.fp].st.lock().unwrap().peer.is_none())
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let manual = h.scan.swap(false, Ordering::AcqRel);
+        if h.cfg.fixed_addr.is_none() && (manual || !missing.is_empty()) {
+            h.registry.lock().unwrap().searching = true;
+            h.emit();
+            let found = scan(&h).await.unwrap_or_default();
+            {
+                let mut g = h.registry.lock().unwrap();
+                g.searching = false;
+                g.found = found;
+            }
+            h.emit();
+        }
+        let idle = missing.is_empty();
+        for r in missing {
+            let addr = h
+                .registry
+                .lock()
+                .unwrap()
+                .found
+                .get(&r.fp)
+                .map(|d| d.addr.clone())
+                .or(r.addr);
+            if let Some(a) = addr.and_then(|a| a.parse().ok()) {
+                dial(&h, r.fp, r.name, a, false);
+            }
+        }
+        if idle {
+            h.kick.notified().await;
+            delay = 1;
+            continue;
+        }
+        tokio::select! {
+            _=tokio::time::sleep(Duration::from_secs(delay))=>delay=(delay*2).min(60),
+            _=h.kick.notified()=>delay=1,
+        }
+    }
+}

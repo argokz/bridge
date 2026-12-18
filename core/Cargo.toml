@@ -1,0 +1,45 @@
+[package]
+name = "mostik-core"
+version = "0.4.0"
+edition = "2021"
+
+[lib]
+crate-type = ["lib", "cdylib"]
+name = "mostik_core"
+
+[features]
+default = []
+ffi = ["dep:uniffi"]
+cli = ["ffi", "uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+required-features = ["cli"]
+
+[[example]]
+name = "peer"
+
+[dependencies]
+anyhow = "1"
+getrandom = "0.3"
+libc = "0.2"
+blake3 = "1"
+bytes = "1"
+if-addrs = "0.16"
+log = "0.4"
+lz4_flex = "0.14"
+postcard = { version = "1", features = ["alloc"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "fs", "io-util"] }
+uniffi = { version = "0.33", optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.15"
+
+[dev-dependencies]
+tempfile = "3"

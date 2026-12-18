@@ -1,0 +1,309 @@
+package dev.mostik
+
+import android.Manifest
+import android.content.*
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.*
+import android.provider.Settings
+import android.text.format.Formatter
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.*
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts.*
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.*
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.*
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.*
+import kotlinx.coroutines.launch
+import uniffi.mostik_core.Device
+import uniffi.mostik_core.StateInfo
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        LinkService.start(this)
+        enableEdgeToEdge()
+        setContent { MostikTheme { Home() } }
+    }
+    override fun onResume() { super.onResume(); Core.node?.refresh() }
+}
+
+@Composable fun MostikTheme(content: @Composable () -> Unit) {
+    val colors = if (isSystemInDarkTheme()) darkColorScheme(
+        secondaryContainer = Color(0xFF174D47), onSecondaryContainer = Color(0xFFACF4E7),
+        primary = Color(0xFF74DFCD), onPrimary = Color(0xFF00382F), primaryContainer = Color(0xFF174D47),
+        onPrimaryContainer = Color(0xFFACF4E7), background = Color(0xFF10191D), surface = Color(0xFF182328),
+        surfaceVariant = Color(0xFF27363B), onSurfaceVariant = Color(0xFFB6C7CC)
+    ) else lightColorScheme(
+        secondaryContainer = Color(0xFFCEEFE8), onSecondaryContainer = Color(0xFF004E46),
+        primary = Color(0xFF006C62), onPrimary = Color.White, primaryContainer = Color(0xFFCEEFE8),
+        onPrimaryContainer = Color(0xFF004E46), background = Color(0xFFF2F5F6), surface = Color.White,
+        surfaceVariant = Color(0xFFE5ECEF), onSurfaceVariant = Color(0xFF51636B), onSurface = Color(0xFF152C35)
+    )
+    MaterialTheme(colorScheme = colors) { Surface(Modifier.fillMaxSize(), color = colors.background, content = content) }
+}
+
+@Composable fun Panel(content: @Composable ColumnScope.() -> Unit) {
+    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp)) {
+        Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
+    }
+}
+@Composable fun Muted(value: String) = Text(value, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp, lineHeight = 20.sp)
+@Composable fun Heading(value: String) = Text(value, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+@Composable fun DeviceTitle(d: Device) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Surface(shape = RoundedCornerShape(15.dp), color = MaterialTheme.colorScheme.primaryContainer) {
+            Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                Text(d.name.take(1).uppercase(), fontWeight = FontWeight.Bold, fontSize = 22.sp)
+            }
+        }
+        Column(Modifier.weight(1f)) {
+            Text((if (d.favorite) "★ " else "") + d.name, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Muted(listOf(d.model, d.id.take(6)).filter { it.isNotBlank() }.joinToString(" · "))
+        }
+        if (d.connected) Box(Modifier.size(10.dp).background(Color(0xFF1CB095), CircleShape))
+    }
+}
+
+@Composable fun PairDialog(s: StateInfo) {
+    val token = s.requestId ?: return
+    var waiting by remember(token) { mutableStateOf(false) }
+    AlertDialog(onDismissRequest = { Core.node?.pairRespond(token, false) },
+        title = { Text("Подключить «${s.pairingName}»?") },
+        text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(s.pairingCode.orEmpty().chunked(3).joinToString(" "), fontSize = 36.sp, letterSpacing = 3.sp, fontWeight = FontWeight.Bold)
+            Text(if (waiting) "Ждём подтверждения на втором устройстве…" else "Сравните код на обоих экранах. Подтвердите только при полном совпадении.")
+        } },
+        confirmButton = { Button(enabled = !waiting, onClick = { waiting = Core.node?.pairRespond(token, true) == true }) { Text("Совпадает") } },
+        dismissButton = { TextButton(onClick = { Core.node?.pairRespond(token, false) }) { Text("Отмена") } })
+}
+
+@Composable private fun Home() {
+    val c = LocalContext.current
+    val s by Core.state.collectAsStateWithLifecycle()
+    val transfers by Core.transfers.collectAsStateWithLifecycle()
+    val error by Core.error.collectAsStateWithLifecycle()
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    var target by rememberSaveable { mutableStateOf("") }
+    var forget by remember { mutableStateOf<Device?>(null) }
+    val scope = rememberCoroutineScope()
+    val picker = rememberLauncherForActivityResult(OpenMultipleDocuments()) { list ->
+        val id = target
+        if (list.isNotEmpty()) scope.launch { Core.send(c, id, list.distinct(), null) }
+    }
+    val permission = rememberLauncherForActivityResult(RequestPermission()) {}
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= 33 && c.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
+            !c.prefs().getBoolean("requested", false)) {
+            c.prefs().edit().putBoolean("requested", true).apply()
+            permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+    val paired = s.devices.filter { it.paired }
+    val count = paired.count { it.connected }
+    Column(Modifier.fillMaxSize().safeDrawingPadding(), horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(Modifier.widthIn(max = 760.dp).fillMaxWidth().weight(1f).padding(horizontal = 18.dp)) {
+            Row(Modifier.fillMaxWidth().padding(vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Мостик", fontSize = 30.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                if (s.searching) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                TextButton(onClick = { if (Core.node == null) LinkService.start(c) else Core.node?.refresh() }) { Text("Обновить") }
+            }
+            key(tab) {
+                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    if (error.isNotEmpty()) Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.errorContainer) {
+                        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(error, Modifier.weight(1f)); TextButton(onClick = { Core.error.value = "" }) { Text("Закрыть") }
+                        }
+                    }
+                    if (transfers.isNotEmpty()) Panel {
+                        Heading("Передачи · ${transfers.size}")
+                        transfers.values.forEach { t ->
+                            Text("${if (t.incoming) "↓" else "↑"} ${t.name}", maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            LinearProgressIndicator(progress = { if (t.total > 0) t.done.toFloat() / t.total else 0f }, modifier = Modifier.fillMaxWidth())
+                            Muted("${t.device} · ${Formatter.formatShortFileSize(c,t.done)} из ${Formatter.formatShortFileSize(c,t.total)}")
+                        }
+                    }
+                    when (tab) {
+                        0 -> {
+                            Surface(Modifier.fillMaxWidth(), color = Color(0xFF103C40), shape = RoundedCornerShape(24.dp)) {
+                                Column(Modifier.padding(22.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("ЛОКАЛЬНАЯ СЕТЬ", color = Color(0xFF8FE6D4), fontSize = 12.sp, letterSpacing = 1.6.sp, fontWeight = FontWeight.Bold)
+                                    Text(if (count == 0) "Нет подключений" else "На связи · $count из ${paired.size}", fontSize = 25.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                                    Text(if (count == 0) "Откройте Мостик на обоих устройствах в одной сети Wi-Fi и нажмите «Обновить»." else "Файлы передаются напрямую по защищённому соединению.", color = Color(0xFFD2E8E7), fontSize = 14.sp, lineHeight = 20.sp)
+                                }
+                            }
+                            paired.forEach { d -> key(d.id) {
+                                var more by rememberSaveable { mutableStateOf(false) }
+                                Panel {
+                                    DeviceTitle(d)
+                                    Muted(if (!d.connected) "Не в сети · подключится автоматически" else
+                                        "${d.addr} · ${d.rttMs} мс" + if (d.battery >= 0) " · ${d.battery}%${if (d.charging) " ⚡" else ""}" else "")
+                                    if (d.connected) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            Button({ target = d.id; picker.launch(arrayOf("*/*")) }, Modifier.weight(1f)) { Text("Файлы") }
+                                            FilledTonalButton({
+                                                val text = c.clipText() ?: return@FilledTonalButton
+                                                scope.launch {
+                                                    val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Core.node?.sendClip(d.id, text) == true }
+                                                    c.toast(if (ok) "Буфер → ${d.name}" else "Не удалось отправить текст")
+                                                }
+                                            }, Modifier.weight(1f)) { Text("Буфер →") }
+                                        }
+                                    }
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        TextButton({ more = !more }) { Text(if (more) "Свернуть" else "Папка и доступ") }
+                                        TextButton({ scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                            if (Core.node?.setFavorite(d.id, !d.favorite) != true) Core.error.value = "Не удалось изменить избранное"
+                                        } }) { Text(if (d.favorite) "★ В избранном" else "☆ В избранное") }
+                                    }
+                                    if (more) {
+                                        Folder(d.id)
+                                        Toggle("Принимать текст в буфер", "clip:${d.id}", true)
+                                        Toggle("Передавать уведомления", "notices:${d.id}", false) { NotifService.snapshot() }
+                                        Toggle("Разрешить звуковой поиск", "ring:${d.id}", false)
+                                        if (d.connected) TextButton({ Core.node?.requestClip(d.id) }) { Text("Запросить буфер") }
+                                        TextButton({ forget = d }) { Text("Забыть устройство", color = MaterialTheme.colorScheme.error) }
+                                    }
+                                }
+                            } }
+                            val found = s.devices.filterNot { it.paired }
+                            if (found.isNotEmpty()) Heading("Рядом")
+                            found.forEach { d -> Panel {
+                                DeviceTitle(d)
+                                Button({ if (Core.node?.pairRequest(d.id) != true) c.toast("Обновите список и повторите") }) { Text("Подключить") }
+                            } }
+                        }
+                        1 -> ShelfPage(paired) { target = it; picker.launch(arrayOf("*/*")) }
+                        2 -> Inbox()
+                        else -> SettingsPage()
+                    }
+                    Spacer(Modifier.height(12.dp))
+                }
+            }
+        }
+        Surface(shadowElevation = 3.dp) {
+            Row(Modifier.fillMaxWidth().padding(8.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+                listOf("Устройства","Полка","Файлы","Настройки").forEachIndexed { i, title ->
+                    Surface(onClick = { tab = i }, shape = RoundedCornerShape(14.dp),
+                        color = if (tab == i) MaterialTheme.colorScheme.primaryContainer else Color.Transparent) {
+                        Text(title, Modifier.padding(horizontal = 6.dp, vertical = 14.dp), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+    }
+    PairDialog(s)
+    forget?.let { d -> AlertDialog(onDismissRequest = { forget = null }, title = { Text("Забыть «${d.name}»?") },
+        text = { Text("Очередь отправки будет отменена. Полученные файлы останутся на месте.") },
+        confirmButton = { TextButton({
+            if (Core.node?.unpair(d.id) == true) {
+                Storage.choose(c, d.id, null)
+                c.prefs().edit().apply {
+                    listOf("notices","clip","ring").forEach { remove("$it:${d.id}") }
+                }.apply()
+            }
+            forget = null
+        }) { Text("Забыть") } }, dismissButton = { TextButton({ forget = null }) { Text("Отмена") } }) }
+}
+
+@Composable private fun Folder(id: String = "") {
+    val c = LocalContext.current
+    var title by remember(id) { mutableStateOf(Storage.title(c, id)) }
+    var custom by remember(id) { mutableStateOf(c.prefs().contains("tree:$id")) }
+    val picker = rememberLauncherForActivityResult(OpenDocumentTree()) { uri ->
+        if (uri != null) runCatching {
+            c.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            Storage.choose(c, id, uri)
+            custom = true; title = Storage.title(c, id)
+        }.onFailure { c.toast("Нет доступа к папке. Выберите другую.") }
+    }
+    Text(if (id.isEmpty()) "Куда сохранять файлы" else "Папка для этого устройства", fontWeight = FontWeight.SemiBold)
+    Muted("$title / " + if (id.isEmpty()) "имя устройства · ID" else Core.device(id)?.folder.orEmpty().substringAfterLast('/'))
+    Row {
+        TextButton({ picker.launch(null) }) { Text("Выбрать папку") }
+        if (custom) TextButton({
+            Storage.choose(c, id, null)
+            title = Storage.title(c, id); custom = false
+        }) { Text("Сбросить") }
+    }
+}
+@Composable private fun Toggle(title: String, key: String, default: Boolean, onChange: () -> Unit = {}) {
+    val c = LocalContext.current
+    var checked by remember(key) { mutableStateOf(c.prefs().getBoolean(key, default)) }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(title, Modifier.weight(1f))
+        Switch(checked, { checked = it; c.prefs().edit().putBoolean(key,it).apply(); onChange() })
+    }
+}
+@Composable private fun Inbox() {
+    val c = LocalContext.current
+    val list by Core.history.collectAsStateWithLifecycle()
+    Panel { Folder() }
+    Heading("Последние файлы")
+    if (list.isEmpty()) Muted("Здесь появятся полученные файлы. У каждого отправителя своя подпапка.")
+    list.forEach { r -> Panel {
+        Text(r.name, fontWeight = FontWeight.SemiBold)
+        Muted("От ${r.device} · ${android.text.format.DateFormat.format("dd.MM HH:mm", r.time)}")
+        Muted(r.where)
+        val uri = Uri.parse(r.uri)
+        Row {
+            TextButton({ runCatching { c.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime(r.name)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)) }
+                .onFailure { c.toast("Нет подходящей программы или файл перемещён") } }) { Text("Открыть") }
+            TextButton({ runCatching {
+                val send = Intent(Intent.ACTION_SEND).setType(mime(r.name)).putExtra(Intent.EXTRA_STREAM,uri)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                c.startActivity(Intent.createChooser(send, "Переслать"))
+            }.onFailure { c.toast("Файл недоступен") } }) { Text("Переслать") }
+        }
+    } }
+    if (list.isNotEmpty()) TextButton({ Core.rememberFile(c, null) }) { Text("Очистить историю без удаления файлов") }
+}
+@Composable private fun SettingsPage() {
+    val c = LocalContext.current
+    var granted by remember { mutableStateOf(false) }
+    var battery by remember { mutableStateOf(false) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        granted = c.getSystemService(android.app.NotificationManager::class.java).isNotificationListenerAccessGranted(ComponentName(c,NotifService::class.java))
+        battery = c.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(c.packageName)
+    }
+    Panel { Folder() }
+    Panel { HistoryControl() }
+    Panel {
+        Heading("Приватность")
+        Muted("Разрешите пересылку в карточке нужного устройства. Скрытые уведомления не пересылаются. Буфер отправляется по вашему действию.")
+        TextButton({ c.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }) {
+            Text(if (granted) "Доступ к уведомлениям включён" else "Разрешить доступ к уведомлениям")
+        }
+        val apps by Core.apps.collectAsStateWithLifecycle()
+        TextButton({ c.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, c.packageName)) }) {
+            Text("Уведомления самого Мостика")
+        }
+        if (apps.isNotEmpty()) {
+            var expanded by remember { mutableStateOf(false) }
+            TextButton({ expanded = !expanded }) { Text("Исключить приложения · ${apps.size}") }
+            if (expanded) apps.sorted().forEach { pkg ->
+                val name = remember(pkg) { runCatching { c.packageManager.getApplicationLabel(c.packageManager.getApplicationInfo(pkg,0)).toString() }.getOrDefault(pkg) }
+                Toggle(name, "block:$pkg", false) { NotifService.snapshot() }
+            }
+        }
+    }
+    Panel {
+        Heading("Фоновая работа")
+        Muted(if (battery) "Ограничения батареи сняты." else "Если связь пропадает при выключенном экране, разрешите работу в фоне.")
+        if (!battery) TextButton({ runCatching { c.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${c.packageName}"))) }
+            .onFailure { c.startActivity(Intent(Settings.ACTION_BATTERY_SAVER_SETTINGS)) } }) { Text("Настроить батарею") }
+        Muted("Huawei · Батарея → Запуск приложений → Мостик. Включите ручное управление и разрешите работу в фоне.")
+    }
+    Muted("Мостик 0.4.0 · QUIC / TLS 1.3")
+}

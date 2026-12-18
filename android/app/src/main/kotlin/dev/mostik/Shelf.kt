@@ -1,0 +1,180 @@
+package dev.mostik
+
+import android.content.*
+import android.net.Uri
+import android.os.Build
+import android.util.Size
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import android.text.format.DateFormat
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.*
+import org.json.JSONObject
+import uniffi.mostik_core.Device
+
+suspend fun postNote(id: String, text: String) =
+    withContext(Dispatchers.IO) { Core.node?.postNote(id,text) == true }
+
+private fun edit(op: String, id: String = "") {
+    CoroutineScope(Dispatchers.IO).launch {
+        if (Core.node?.editShelf(op,id) != true) Core.error.value = "Не удалось изменить полку"
+    }
+}
+
+@Composable fun HistoryControl() {
+    val raw by Core.shelf.collectAsStateWithLifecycle()
+    val enabled = remember(raw) { raw.isNotBlank() && JSONObject(raw).getBoolean("history") }
+    var confirm by remember { mutableStateOf(false) }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("История буфера", Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+        Switch(enabled, { if (it) edit("history-on") else confirm = true })
+    }
+    Muted("Только текст, переданный через Мостик на этом устройстве. До 40 записей за сутки. Закреплённые остаются. Фильтр кодов и паролей может ошибаться.")
+    if (confirm) Confirm("Отключить историю и удалить все записи буфера, включая закреплённые?", { confirm = false }) { edit("history-off") }
+}
+@Composable private fun Confirm(title: String, close: () -> Unit, action: () -> Unit) {
+    AlertDialog(onDismissRequest = close, title = { Text(title) },
+        text = { Text("Изменения касаются только этого устройства. Сохранённые файлы останутся на месте.") },
+        confirmButton = { TextButton({ action(); close() }) { Text("Подтвердить") } },
+        dismissButton = { TextButton(close) { Text("Отмена") } })
+}
+
+@Composable fun ShelfPage(devices: List<Device>, pick: (String) -> Unit) {
+    val c = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val raw by Core.shelf.collectAsStateWithLifecycle()
+    var history by rememberSaveable { mutableStateOf(false) }
+    var search by remember { mutableStateOf("") }
+    var draft by remember { mutableStateOf("") }
+    var recipient by rememberSaveable { mutableStateOf(devices.firstOrNull { it.connected }?.id ?: devices.firstOrNull()?.id.orEmpty()) }
+    val target = devices.find { it.id == recipient }
+    var busy by remember { mutableStateOf(false) }
+    var clearing by remember { mutableStateOf(false) }
+    val items = remember(raw,history) {
+        val a = if (raw.isEmpty()) null else JSONObject(raw).getJSONArray("items")
+        List(a?.length() ?: 0) { a!!.getJSONObject(it) }
+            .filter { (it.getString("kind") == "clip") == history }.sortedByDescending { it.getBoolean("pinned") }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        FilterChip(!history, { history = false; search = "" }, { Text("Общая полка") })
+        FilterChip(history, { history = true; search = "" }, { Text("История буфера") })
+    }
+    if (history) Panel { HistoryControl() }
+    else Panel {
+        Heading("Добавить на полку")
+        if (devices.isEmpty()) Muted("Сначала подключите устройство на вкладке «Устройства».")
+        else {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                devices.forEach { d ->
+                    FilterChip(target == d, { recipient = d.id }, { Text((if (d.favorite) "★ " else "") + d.label()) })
+                }
+            }
+            OutlinedTextField(draft, { draft = it }, Modifier.fillMaxWidth(), label = { Text("Заметка или ссылка") }, maxLines = 5)
+            val valid = draft.toByteArray().size <= 32768
+            Muted(when {
+                !valid -> "Текст длиннее 32 КБ"
+                target == null -> "Выберите получателя"
+                !target.connected -> "Доставим заметку при подключении в течение суток"
+                !target.shelf -> "Для заметок обновите Мостик на втором устройстве до 0.4"
+                else -> "Только для ${target.name} · буфер не изменится"
+            })
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(enabled = !busy && valid && draft.isNotBlank() && target != null && (!target.connected || target.shelf), onClick = {
+                    val id = recipient
+                    val value = draft
+                    busy = true
+                    scope.launch {
+                        if (postNote(id,value)) {
+                            if (value == draft) draft = ""
+                            search = ""
+                        } else c.toast("Полка заполнена или устройство недоступно")
+                        busy = false
+                    }
+                }) { Text("Добавить") }
+                OutlinedButton({ pick(recipient) }, enabled = target?.connected == true) { Text("Файлы") }
+                TextButton({ c.clipText()?.let { draft = it } }) { Text("Вставить") }
+            }
+        }
+    }
+    if (!history) Muted("Заметки и переданные файлы · до 40 записей за сутки. Закрепите важное. Удаление с полки не затрагивает сами файлы.")
+    if (items.isNotEmpty()) {
+        OutlinedTextField(search,{search=it},Modifier.fillMaxWidth(),singleLine=true,label={ Text("Поиск по тексту, файлу или устройству") },
+            trailingIcon = { if (search.isNotEmpty()) TextButton({search=""}) { Text("Сброс") } })
+    }
+    val shown = items.filter { i ->
+        i.getString("text").contains(search,true) || devices.find { it.id == i.getString("peer") }?.label()?.contains(search,true) == true
+    }
+    if (shown.isEmpty()) Muted(if (items.isEmpty()) "Здесь пока пусто" else "Совпадений нет")
+    shown.forEach { i -> key(i.getString("id")) {
+        val peer = devices.find { it.id == i.getString("peer") }
+        ShelfCard(i, peer)
+    } }
+    if (items.isNotEmpty()) TextButton({ clearing = true }) { Text(if (history) "Очистить историю буфера" else "Очистить незакреплённые") }
+    if (clearing) Confirm(if (history) "Удалить всю историю буфера, включая закреплённые?" else "Очистить полку? Закреплённые и очередь останутся.",
+        { clearing = false }) { edit(if (history) "clear-history" else "clear") }
+}
+
+@Composable private fun ShelfCard(i: JSONObject, peer: Device?) {
+    val c = LocalContext.current
+    val id = i.getString("id")
+    val text = i.getString("text")
+    val kind = i.getString("kind")
+    val file = kind == "file"
+    val uri = remember(id) { Uri.parse(if (file) i.getString("path") else text) }
+    val pending = i.getBoolean("pending")
+    val pin = i.getBoolean("pinned")
+    var more by remember { mutableStateOf(false) }
+    var remove by remember { mutableStateOf(false) }
+    Panel {
+        val type = when (kind) { "file" -> "Файл"; "link" -> "Ссылка"; "clip" -> "Буфер"; else -> "Заметка" }
+        val direction = if (i.getBoolean("incoming")) "От" else "Для"
+        val date = DateFormat.format("dd.MM HH:mm", i.getLong("time")*1000)
+        Muted("${if (pin) "★ " else ""}$type · $date · $direction ${peer?.label().orEmpty()}")
+        if (file && mime(text).startsWith("image/") && Build.VERSION.SDK_INT >= 29) {
+            val thumb by produceState<android.graphics.Bitmap?>(null,uri) {
+                value = withContext(Dispatchers.IO) {
+                    runCatching { c.contentResolver.loadThumbnail(uri,Size(480,280),null) }.getOrNull()
+                }
+            }
+            thumb?.let { Image(it.asImageBitmap(), "Миниатюра", Modifier.fillMaxWidth().heightIn(max=150.dp), contentScale=ContentScale.Fit) }
+        }
+        Text(text, maxLines = if (more) Int.MAX_VALUE else 4, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
+        if (text.length > 60 || text.lines().size > 4) TextButton({ more = !more }) { Text(if (more) "Свернуть" else "Весь текст") }
+        if (pending) Muted("Ожидает подтверждения доставки")
+        Row(Modifier.horizontalScroll(rememberScrollState())) {
+            if (!file) TextButton({
+                c.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Мостик", text))
+                c.toast("Скопировано")
+            }) { Text("Копировать") }
+            if (file || kind == "link") TextButton({
+                runCatching {
+                    val view = Intent(Intent.ACTION_VIEW)
+                    if (file) view.setDataAndType(uri,mime(text)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) else view.data = uri
+                    c.startActivity(view)
+                }.onFailure { c.toast("Нет доступа к файлу или подходящего приложения") }
+            }) { Text("Открыть") }
+            TextButton({
+                runCatching {
+                    val send = Intent(Intent.ACTION_SEND)
+                    if (file) send.setType(mime(text)).putExtra(Intent.EXTRA_STREAM,uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    else send.setType("text/plain").putExtra(Intent.EXTRA_TEXT,text)
+                    c.startActivity(Intent.createChooser(send,"Переслать"))
+                }.onFailure { c.toast("Не удалось открыть меню отправки") }
+            }) { Text("Переслать") }
+            if (!pending) TextButton({ edit("pin",id) }) { Text(if (pin) "Открепить" else "Закрепить") }
+            TextButton({ remove = true }) { Text("Убрать",color=MaterialTheme.colorScheme.error) }
+        }
+    }
+    if (remove) Confirm(if (pending) "Прекратить повторную отправку? Сообщение могло уже дойти." else "Убрать запись?",{remove=false}) { edit("remove",id) }
+}

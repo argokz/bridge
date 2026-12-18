@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>dev.mostik.mac</string>
+<key>CFBundleExecutable</key><string>Mostik</string>
+<key>CFBundleName</key><string>Мостик</string>
+<key>CFBundleDisplayName</key><string>Мостик</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>5</string>
+<key>CFBundleShortVersionString</key><string>0.4.0</string>
+<key>LSMinimumSystemVersion</key><string>12.0</string>
+<key>LSUIElement</key><true/>
+<key>NSLocalNetworkUsageDescription</key><string>Поиск и прямое подключение к вашим устройствам для передачи файлов.</string>
+<key>NSDownloadsFolderUsageDescription</key><string>Сохранение принятых файлов в папке каждого отправителя.</string>
+<key>CFBundleDocumentTypes</key><array><dict>
+<key>CFBundleTypeName</key><string>Файлы</string>
+<key>CFBundleTypeRole</key><string>Viewer</string>
+<key>LSHandlerRank</key><string>Alternate</string>
+<key>LSItemContentTypes</key><array><string>public.data</string></array>
+</dict></array>
+<key>NSServices</key><array><dict>
+<key>NSMenuItem</key><dict><key>default</key><string>Отправить через Мостик</string></dict>
+<key>NSMessage</key><string>share</string>
+<key>NSPortName</key><string>Мостик</string>
+<key>NSSendTypes</key><array><string>public.file-url</string><string>public.utf8-plain-text</string><string>NSStringPboardType</string></array>
+</dict></array>
+</dict></plist>

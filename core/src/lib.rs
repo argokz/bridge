@@ -1,0 +1,15 @@
+//! Общее ядро «Мостика»: один протокол для ПК (Linux/macOS) и телефона (Android через UniFFI).
+#[cfg(feature = "ffi")]
+uniffi::setup_scaffolding!();
+
+pub mod api;
+mod files;
+mod ident;
+mod msg;
+pub mod node;
+mod shelf;
+mod tls;
+
+pub use api::*;
+pub use files::{sanitize, unique_path};
+pub use node::{Node, Role};

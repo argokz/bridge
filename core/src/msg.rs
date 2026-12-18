@@ -1,0 +1,148 @@
+//! Сообщения управляющего потока. Кадр: u32 BE длина + postcard.
+use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
+
+pub const PROTO: u16 = 3;
+const MAX_MSG: usize = 16 << 20;
+/// Текст буфера длиннее этого сжимается LZ4.
+const CLIP_COMPRESS_FROM: usize = 2048;
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct WireNotif {
+    pub key: String,
+    pub pkg: String,
+    pub app: String,
+    pub title: String,
+    pub text: String,
+    pub actions: Vec<(String, bool)>,
+    pub icon_id: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum Msg {
+    Hello {
+        name: String,
+        model: String,
+        proto: u16,
+        pair: bool,
+    },
+    Welcome {
+        name: String,
+        model: String,
+    },
+    PairAccept,
+    PairOk,
+    PairReject,
+    Unpair,
+    Battery {
+        level: i8,
+        charging: bool,
+    },
+    Clip {
+        text: String,
+    },
+    ClipZ {
+        data: Vec<u8>,
+    },
+    ClipReq,
+    Notif(WireNotif),
+    NotifRm {
+        key: String,
+    },
+    NotifSync {
+        keys: Vec<String>,
+    },
+    NeedIcon {
+        id: String,
+    },
+    Icon {
+        id: String,
+        png: Vec<u8>,
+    },
+    NotifAction {
+        key: String,
+        index: u32,
+    },
+    NotifReply {
+        key: String,
+        index: u32,
+        text: String,
+    },
+    NotifDismiss {
+        key: String,
+    },
+    Ring,
+    Url {
+        url: String,
+    },
+    FileOffer {
+        id: u64,
+        name: String,
+        size: u64,
+        key: String,
+    },
+    FileAccept {
+        id: u64,
+        offset: u64,
+    },
+    FileReject {
+        id: u64,
+    },
+    FileDone {
+        id: u64,
+        ok: bool,
+    },
+    Note {
+        id: String,
+        text: String,
+    },
+    NoteAck {
+        id: String,
+    },
+}
+
+impl Msg {
+    pub fn clip(text: String) -> Msg {
+        if text.len() >= CLIP_COMPRESS_FROM {
+            Msg::ClipZ {
+                data: lz4_flex::compress_prepend_size(text.as_bytes()),
+            }
+        } else {
+            Msg::Clip { text }
+        }
+    }
+}
+
+pub fn unclip(data: &[u8]) -> Result<String> {
+    if data.len() >= 4
+        && u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize > MAX_MSG
+    {
+        bail!("clip too large");
+    }
+    Ok(String::from_utf8(lz4_flex::decompress_size_prepended(
+        data,
+    )?)?)
+}
+
+pub fn encode(m: &Msg) -> Result<Vec<u8>> {
+    let body = postcard::to_allocvec(m)?;
+    if body.len() > MAX_MSG {
+        bail!("message too large")
+    }
+    let mut out = Vec::with_capacity(body.len() + 4);
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+pub async fn read(r: &mut quinn::RecvStream) -> Result<Msg> {
+    let mut len = [0u8; 4];
+    r.read_exact(&mut len).await?;
+    let n = u32::from_be_bytes(len) as usize;
+    if n > MAX_MSG {
+        bail!("message too large: {n}");
+    }
+    let mut b = vec![0u8; n];
+    r.read_exact(&mut b).await?;
+    Ok(postcard::from_bytes(&b)?)
+}
