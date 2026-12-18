@@ -1,0 +1,104 @@
+#!/usr/bin/python3
+"""Мост браузерного расширения «Мостика» (native messaging) ↔ демон mostikd (D-Bus).
+
+Браузер запускает эту программу сам и общается через stdin/stdout:
+4 байта длины (little-endian) + JSON. Каждый запрос — {"id", "cmd", ...}; ответ — {"id", "ok", ...}.
+Пока порт открыт, программа сама присылает {"devices": [...]} при изменении списка устройств.
+"""
+import base64
+import json
+import struct
+import sys
+import threading
+
+import gi
+from gi.repository import Gio, GLib
+
+BUS, PATH, IFACE = "dev.mostik.Daemon", "/dev/mostik/Daemon", "dev.mostik.Daemon1"
+MAX_IMAGE = 12 << 20
+out_lock = threading.Lock()
+
+
+def send(obj):
+    data = json.dumps(obj, ensure_ascii=False).encode()
+    with out_lock:
+        sys.stdout.buffer.write(struct.pack("<I", len(data)) + data)
+        sys.stdout.buffer.flush()
+
+
+def read():
+    head = sys.stdin.buffer.read(4)
+    if len(head) < 4:
+        return None
+    (n,) = struct.unpack("<I", head)
+    if n > 64 << 20:
+        return None
+    return json.loads(sys.stdin.buffer.read(n))
+
+
+bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+
+
+def call(method, sig=None, *args):
+    params = GLib.Variant(sig, args) if sig else None
+    res = bus.call_sync(BUS, PATH, IFACE, method, params, None, Gio.DBusCallFlags.NONE, 8000, None)
+    return res.unpack()[0] if res and len(res.unpack()) else None
+
+
+def devices():
+    try:
+        s = json.loads(call("GetState"))
+    except GLib.Error:
+        return {"devices": [], "error": "Служба «Мостик» не запущена"}
+    return {"devices": [
+        {"id": d["id"], "name": d["name"], "connected": d["connected"], "favorite": d.get("favorite", False),
+         "battery": d.get("battery", -1)}
+        for d in s["devices"] if d.get("paired")
+    ]}
+
+
+def handle(m):
+    cmd, dev = m.get("cmd"), m.get("device", "")
+    if cmd == "devices":
+        return devices()
+    if cmd == "url":
+        return {"ok": bool(call("SendUrl", "(ss)", dev, m["url"]))}
+    if cmd == "text":
+        return {"ok": bool(call("PcClipboard", "(ss)", dev, m["text"]))}
+    if cmd == "note":
+        return {"ok": bool(call("PostNote", "(ss)", dev, m["text"]))}
+    if cmd == "image":
+        data = base64.b64decode(m["data"])
+        if len(data) > MAX_IMAGE:
+            return {"ok": False, "error": "Картинка больше 12 МБ"}
+        return {"ok": bool(call("SendClipImage", "(ssay)", dev, m["mime"], data))}
+    if cmd == "screen":
+        call("ShowScreen", "(s)", dev)
+        return {"ok": True}
+    return {"ok": False, "error": "Неизвестная команда"}
+
+
+def watch():
+    # Изменения списка устройств → расширению (для меню и значка).
+    last = [None]
+
+    def changed(*_):
+        d = devices()
+        if d != last[0]:
+            last[0] = d
+            send(d)
+    bus.signal_subscribe(BUS, IFACE, "StateChanged", PATH, None, Gio.DBusSignalFlags.NONE, changed)
+    GLib.MainLoop().run()
+
+
+threading.Thread(target=watch, daemon=True).start()
+while True:
+    msg = read()
+    if msg is None:
+        break
+    try:
+        reply = handle(msg)
+    except Exception as e:  # ответ расширению вместо падения моста
+        reply = {"ok": False, "error": str(e)}
+    reply["id"] = msg.get("id")
+    send(reply)

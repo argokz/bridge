@@ -13,6 +13,23 @@ mkdir -p "$BIN" "$HOME/.config/systemd/user" "$HOME/.local/share/applications"
 install -m755 target/release/mostikd "$BIN/mostikd.new"
 mv "$BIN/mostikd.new" "$BIN/mostikd"
 install -m755 linux/mostik "$BIN/mostik"
+
+# Браузерное расширение: мост native messaging + манифесты для Chrome/Chromium/Firefox.
+install -m755 linux/mostik-native "$BIN/mostik-native"
+EXT_ID=$(tr -d '[:space:]' < browser-extension/EXTENSION_ID)
+SHARE="$HOME/.local/share/mostik/browser-extension"
+mkdir -p "$SHARE" && cp browser-extension/*.{json,js,html,png} "$SHARE/"
+for dir in "$HOME/.config/google-chrome" "$HOME/.config/chromium" "$HOME/.config/BraveSoftware/Brave-Browser" "$HOME/.config/yandex-browser"; do
+  [ -d "$dir" ] || continue
+  mkdir -p "$dir/NativeMessagingHosts"
+  cat > "$dir/NativeMessagingHosts/dev.mostik.json" <<JSON
+{"name":"dev.mostik","description":"Мостик","path":"$BIN/mostik-native","type":"stdio","allowed_origins":["chrome-extension://$EXT_ID/"]}
+JSON
+done
+mkdir -p "$HOME/.mozilla/native-messaging-hosts"
+cat > "$HOME/.mozilla/native-messaging-hosts/dev.mostik.json" <<JSON
+{"name":"dev.mostik","description":"Мостик","path":"$BIN/mostik-native","type":"stdio","allowed_extensions":["mostik@mostik.dev"]}
+JSON
 cat > "$HOME/.config/systemd/user/mostikd.service" <<'UNIT'
 [Unit]
 Description=Мостик — обмен между устройствами

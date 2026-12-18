@@ -1,0 +1,162 @@
+// «Мостик» в браузере: связь с демоном через native messaging (программа mostik-native).
+const HOST = 'dev.mostik';
+let port = null;
+let devices = [];
+let lastError = '';
+let seq = 0;
+const waiting = new Map();
+
+function connect() {
+  if (port) return port;
+  port = chrome.runtime.connectNative(HOST);
+  port.onMessage.addListener(m => {
+    if (m.devices) {
+      devices = m.devices;
+      lastError = m.error || '';
+      rebuildMenus();
+    }
+    if (m.id != null && waiting.has(m.id)) {
+      waiting.get(m.id)(m);
+      waiting.delete(m.id);
+    }
+  });
+  port.onDisconnect.addListener(() => {
+    lastError = chrome.runtime.lastError?.message || 'Мост «Мостика» не установлен: запустите install.sh';
+    port = null;
+    devices = [];
+    for (const done of waiting.values()) done({ok: false, error: lastError});
+    waiting.clear();
+    rebuildMenus();
+  });
+  return port;
+}
+
+function request(cmd, extra = {}) {
+  return new Promise(resolve => {
+    const id = ++seq;
+    waiting.set(id, resolve);
+    try {
+      connect().postMessage({id, cmd, ...extra});
+    } catch (e) {
+      waiting.delete(id);
+      resolve({ok: false, error: String(e)});
+    }
+    setTimeout(() => {
+      if (waiting.delete(id)) resolve({ok: false, error: 'Нет ответа от «Мостика»'});
+    }, 15000);
+  });
+}
+
+async function refresh() {
+  const r = await request('devices');
+  if (r.devices) {
+    devices = r.devices;
+    lastError = r.error || '';
+    rebuildMenus();
+  }
+  return {devices, error: lastError};
+}
+
+const CONTEXTS = ['page', 'link', 'selection', 'image', 'video'];
+let rebuilding = Promise.resolve();
+function rebuildMenus() {
+  rebuilding = rebuilding.then(() => new Promise(done => chrome.contextMenus.removeAll(() => {
+    const online = devices.filter(d => d.connected);
+    chrome.contextMenus.create({id: 'root', title: 'Мостик', contexts: CONTEXTS});
+    if (!online.length) {
+      chrome.contextMenus.create({id: 'none', parentId: 'root', enabled: false, contexts: CONTEXTS,
+        title: lastError || 'Нет устройств на связи'});
+    }
+    for (const d of online) {
+      chrome.contextMenus.create({id: 'send:' + d.id, parentId: 'root', contexts: CONTEXTS,
+        title: (d.favorite ? '★ ' : '') + d.name});
+    }
+    done();
+  })));
+}
+
+// Текущая секунда видео на странице: для YouTube добавляем t=, чтобы продолжить с того же места.
+async function pageUrl(tab) {
+  let url = tab.url;
+  try {
+    const [res] = await chrome.scripting.executeScript({
+      target: {tabId: tab.id},
+      func: () => {
+        const v = [...document.querySelectorAll('video')].find(v => v.currentTime > 0);
+        return v ? Math.floor(v.currentTime) : null;
+      },
+    });
+    const t = res?.result;
+    const u = new URL(url);
+    if (t && /(^|\.)youtube\.com$/.test(u.hostname) && u.searchParams.has('v')) {
+      u.searchParams.set('t', t + 's');
+      url = u.toString();
+    } else if (t && u.hostname === 'youtu.be') {
+      u.searchParams.set('t', String(t));
+      url = u.toString();
+    }
+  } catch (e) {
+    // Служебные страницы браузера недоступны для скриптов — отправляем адрес как есть.
+  }
+  return url;
+}
+
+async function imageMessage(src) {
+  const resp = await fetch(src);
+  const blob = await resp.blob();
+  const mime = blob.type;
+  if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(mime) || blob.size > 12 << 20) return null;
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return {mime, data: btoa(bin)};
+}
+
+function badge(ok) {
+  chrome.action.setBadgeBackgroundColor({color: ok ? '#2e7d32' : '#c62828'});
+  chrome.action.setBadgeText({text: ok ? '✓' : '!'});
+  setTimeout(() => chrome.action.setBadgeText({text: ''}), 2500);
+}
+
+async function sendPage(device, tab) {
+  return request('url', {device, url: await pageUrl(tab)});
+}
+
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (!String(info.menuItemId).startsWith('send:')) return;
+  const device = String(info.menuItemId).slice(5);
+  let r;
+  if (info.selectionText) {
+    r = await request('text', {device, text: info.selectionText});
+  } else if (info.mediaType === 'image' && info.srcUrl) {
+    const img = await imageMessage(info.srcUrl).catch(() => null);
+    r = img ? await request('image', {device, ...img}) : await request('url', {device, url: info.srcUrl});
+  } else if (info.linkUrl) {
+    r = await request('url', {device, url: info.linkUrl});
+  } else if (info.srcUrl && info.mediaType === 'video') {
+    r = await sendPage(device, tab);
+  } else {
+    r = await sendPage(device, tab);
+  }
+  badge(r.ok);
+});
+
+// Сообщения от всплывающего окна.
+chrome.runtime.onMessage.addListener((m, _sender, reply) => {
+  (async () => {
+    if (m.cmd === 'state') return reply(await refresh());
+    if (m.cmd === 'page') {
+      const [tab] = await chrome.tabs.query({active: true, currentWindow: true});
+      const r = await sendPage(m.device, tab);
+      badge(r.ok);
+      return reply(r);
+    }
+    if (m.cmd === 'screen') return reply(await request('screen', {device: m.device}));
+    reply({ok: false});
+  })();
+  return true;
+});
+
+chrome.runtime.onStartup.addListener(refresh);
+chrome.runtime.onInstalled.addListener(refresh);
+refresh();
