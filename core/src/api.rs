@@ -119,6 +119,11 @@ pub enum Event {
         button: u8,
         down: bool,
     },
+    /// Сосед сообщил, что у него открыто (продолжить здесь). Пустая ссылка — снято.
+    Activity {
+        url: String,
+        title: String,
+    },
     Ring,
     Url {
         url: String,

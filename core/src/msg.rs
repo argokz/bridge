@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 /// 4: картинки в буфере (ClipImage). 5: альбом в FileOffer (умные папки).
 /// 6: «Экран компьютера» (Desk*), байт вида в начале однонаправленных потоков.
 /// 7: курсор (DeskPointer/DeskButton) и битрейт в DeskStart.
-pub const PROTO: u16 = 7;
+/// 8: Activity — «продолжить на другом устройстве».
+pub const PROTO: u16 = 8;
 /// Наибольшая картинка буфера (сообщение целиком должно влезть в MAX_MSG).
 pub const MAX_IMAGE: usize = 12 << 20;
 const MAX_MSG: usize = 16 << 20;
@@ -149,6 +150,11 @@ pub enum Msg {
     DeskButton {
         button: u8,
         down: bool,
+    },
+    /// Что сейчас открыто на устройстве (Handoff): ссылка и заголовок; пустая ссылка — ничего.
+    Activity {
+        url: String,
+        title: String,
     },
 }
 

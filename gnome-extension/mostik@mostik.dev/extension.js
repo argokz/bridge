@@ -15,6 +15,7 @@ const proxyFactory = Gio.DBusProxy.makeProxyWrapper(`<node><interface name="dev.
   <method name="PairRespond"><arg type="s" direction="in"/><arg type="b" direction="in"/><arg type="b" direction="out"/></method>
   <method name="ShowWindow"><arg type="s" direction="in"/><arg type="s" direction="in"/></method>
   <method name="ShowScreen"><arg type="s" direction="in"/></method>
+  <method name="OpenHandoff"/>
   <method name="ShowInput"><arg type="s" direction="in"/></method>
   <method name="ToggleCamera"><arg type="s" direction="in"/><arg type="b" direction="in"/></method>
   <method name="ClipImageChanged"><arg type="s" direction="in"/><arg type="ay" direction="in"/><arg type="u" direction="out"/></method>
@@ -52,6 +53,11 @@ const Indicator = GObject.registerClass(class MostikIndicator extends PanelMenu.
             return;
         }
         const proxy = this.proxy;
+        if (s.handoff) {
+            const t = s.handoff.title.length > 48 ? s.handoff.title.slice(0, 47) + '…' : s.handoff.title;
+            this.menu.addAction(`↪ Продолжить с «${s.handoff.device}»: ${t}`, () => proxy.OpenHandoffRemote());
+            this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        }
         this.menu.addAction('Открыть Мостик', () => proxy.ShowWindowRemote('', 'main'));
         if (s.pending) {
             const p = s.pending;

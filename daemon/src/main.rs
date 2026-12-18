@@ -40,6 +40,8 @@ struct Desk {
     screens: HashMap<String, u32>,
     /// Виртуальные мониторы «Второго экрана» (для расширения GNOME: перерисовка при движении курсора).
     desk_rects: Vec<(i32, i32, i32, i32)>,
+    /// Handoff: что открыто на устройстве (устройство, ссылка, заголовок, когда).
+    handoff: Option<(String, String, String, std::time::Instant)>,
 }
 
 struct App {
@@ -124,6 +126,18 @@ impl Daemon {
         let app = self.app.clone();
         tokio::spawn(async move { open_mode(app, id, screen::Mode::Camera { front }).await });
     }
+    /// Handoff: что сейчас открыто на ПК (активная вкладка браузера). Уходит на устройства на связи.
+    async fn set_activity(&self, url: String, title: String) -> u32 {
+        self.app.node.set_activity(url, title)
+    }
+    /// Открыть на ПК то, что открыто на устройстве (пункт «Продолжить с …»).
+    async fn open_handoff(&self) {
+        let h = self.app.d.lock().unwrap().handoff.take();
+        if let Some((_, url, _, _)) = h {
+            spawn_detached("xdg-open", &[&url]);
+        }
+        emit_state(&self.app).await;
+    }
     async fn set_autoclip(&self, id: String, value: bool) -> bool {
         self.app.node.set_autoclip(id, value)
     }
@@ -185,6 +199,11 @@ fn state_json(app: &App) -> Value {
         "cameras": d.screens.iter().filter(|(k, p)| k.starts_with("camera:") && alive(**p)).map(|(k, _)| &k[7..]).collect::<Vec<_>>(),
         "camera_ready": screen::camera_sink().is_some(),
         "desk_rects": d.desk_rects.iter().map(|r| [r.0, r.1, r.2, r.3]).collect::<Vec<_>>(),
+        // Предложение продолжить живёт 15 минут.
+        "handoff": d.handoff.as_ref().filter(|h| h.3.elapsed().as_secs() < 900).map(|(dev, url, title, _)| json!({
+            "device": s.devices.iter().find(|x| &x.id == dev).map(|x| x.name.clone()).unwrap_or_default(),
+            "url": url, "title": title,
+        })),
         "transfers": d.transfers.values().map(|t| json!({
             "source":t.source,"name": t.name, "done": t.done, "total": t.total, "incoming": t.incoming,
         })).collect::<Vec<_>>(),
@@ -335,7 +354,18 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
                 let _ = Daemon::shelf_changed(&em).await;
             }
         }
+        Event::Activity { url, title } => {
+            app.d.lock().unwrap().handoff = (!url.is_empty()).then(|| (source.clone(), url, title, std::time::Instant::now()));
+            emit_state(app).await;
+        }
         Event::Clip { text } => {
+            // Скопированная на устройстве ссылка — тоже повод продолжить на ПК.
+            let t = text.trim();
+            if (t.starts_with("https://") || t.starts_with("http://")) && !t.contains(char::is_whitespace) && t.len() <= 4096 {
+                let title = t.split('/').nth(2).unwrap_or(t).to_string();
+                app.d.lock().unwrap().handoff = Some((source.clone(), t.to_string(), title, std::time::Instant::now()));
+                emit_state(app).await;
+            }
             app.node
                 .remember_item(source.clone(), text.clone(), String::new(), true);
             if let Ok(em) = SignalEmitter::new(&app.dbus, PATH) {

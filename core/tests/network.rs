@@ -597,3 +597,22 @@ async fn desk_video_starts_at_keyframe_touch_goes_back_and_end_is_reported() {
     assert_ne!(pc.node.send_file_path(tab.id(), src), 0);
     wait(|| !tab.incoming().is_empty()).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_activity_reaches_peers_and_rejects_non_web_links() {
+    let (pc, tab) = (TestNode::new("ПК"), TestNode::new("Планшет"));
+    pair(&pc, &tab).await;
+    assert_eq!(pc.node.set_activity("https://example.org/a?t=42s".into(), "Статья".into()), 1);
+    assert_eq!(pc.node.set_activity("file:///etc/passwd".into(), "x".into()), 0);
+    assert_eq!(pc.node.set_activity("javascript:alert(1)".into(), "x".into()), 0);
+    assert_eq!(pc.node.set_activity(String::new(), String::new()), 1);
+    let acts = || {
+        tab.log.0.lock().unwrap().iter().filter_map(|(_, e)| match e {
+            Event::Activity { url, title } => Some((url.clone(), title.clone())),
+            _ => None,
+        }).collect::<Vec<_>>()
+    };
+    wait(|| acts().len() == 2).await;
+    assert_eq!(acts()[0], ("https://example.org/a?t=42s".to_string(), "Статья".to_string()));
+    assert_eq!(acts()[1].0, "");
+}
