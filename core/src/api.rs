@@ -14,6 +14,9 @@ pub struct Config {
     pub cache_dir: String,
     /// Для стенда: локальный адрес прослушивания без широковещательного обнаружения.
     pub fixed_addr: Option<String>,
+    /// Куда складывать файлы умных папок (альбомы): <album_dir>/<устройство>/<альбом>.
+    /// None — внутрь обычной папки отправителя.
+    pub album_dir: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]

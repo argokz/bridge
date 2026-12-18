@@ -81,6 +81,7 @@ fn launch(dir: &TempDir, name: &str, addr: &str, log: Arc<Log>) -> anyhow::Resul
             download_dir: path("down"),
             cache_dir: path("cache"),
             fixed_addr: Some(addr.into()),
+            album_dir: Some(path("albums")),
         },
         log,
         Some(tokio::runtime::Handle::current()),
@@ -291,6 +292,7 @@ async fn legacy_pair_and_folder_survive_restart() {
                 download_dir: b.dir.path().join("down").display().to_string(),
                 cache_dir: b.dir.path().join("cache").display().to_string(),
                 fixed_addr: Some("127.0.0.1:0".into()),
+                album_dir: None,
             },
             b.log.clone(),
             Some(tokio::runtime::Handle::current()),
@@ -516,4 +518,27 @@ async fn clipboard_images_autoclip_history_and_cleanup() {
     // Удаление записи удаляет и файл.
     assert!(b.node.edit_shelf("remove".into(), item["id"].as_str().unwrap().into()));
     assert!(!std::path::Path::new(&path).exists(), "файл картинки удалён вместе с записью");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn smart_folder_album_goes_to_album_dir_and_bad_names_are_rejected() {
+    let (a, b) = (TestNode::new("A"), TestNode::new("B"));
+    pair(&a, &b).await;
+    let src = a.file("dcim", 9);
+    let fd = |p: &str| {
+        use std::os::fd::IntoRawFd;
+        fs::File::open(p).unwrap().into_raw_fd()
+    };
+    assert_ne!(a.node.send_file_fd_album(b.id(), fd(&src), "IMG_1.jpg".into(), src.clone(), "Камера".into()), 0);
+    wait(|| !b.incoming().is_empty()).await;
+    let (from, path) = b.incoming()[0].clone();
+    assert_eq!(from, a.id());
+    let albums = b.dir.path().join("albums");
+    assert!(path.starts_with(&albums), "в папке альбомов: {path:?}");
+    assert_eq!(path.parent().unwrap().file_name().unwrap(), "Камера");
+    assert_eq!(fs::read(&path).unwrap(), fs::read(&src).unwrap());
+    // Опасные имена альбомов не принимаются отправителем.
+    for bad in ["../etc", "a/b", "", ".hidden", "-x"] {
+        assert_eq!(a.node.send_file_fd_album(b.id(), fd(&src), "x.jpg".into(), src.clone(), bad.into()), 0, "{bad:?}");
+    }
 }

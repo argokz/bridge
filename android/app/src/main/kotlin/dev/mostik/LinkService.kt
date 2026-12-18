@@ -66,6 +66,7 @@ class LinkService : Service() {
     private var fileNotif = 100
     private var level = -2
     private var charging = false
+    private var mediaObserver: android.database.ContentObserver? = null
     private lateinit var netCb: ConnectivityManager.NetworkCallback
 
     override fun onBind(i: Intent?): IBinder? = null
@@ -89,6 +90,7 @@ class LinkService : Service() {
             downloadDir = File(filesDir, "incoming").path,
             cacheDir = File(cacheDir, "core").path,
             fixedAddr = null,
+            albumDir = null,
         )
         node = runCatching { Node.client(cfg, object : Events {
             override fun onEvent(source: String, e: Event) {
@@ -113,6 +115,8 @@ class LinkService : Service() {
         events.trySend("" to Event.ShelfChanged)
 
         registerReceiver(battery, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        mediaObserver = AutoSync.observer(this, scope)
+        runCatching { contentResolver.registerContentObserver(android.provider.MediaStore.Files.getContentUri("external"), true, mediaObserver!!) }
         registerReceiver(wakeUp, IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(Intent.ACTION_USER_PRESENT) })
         netCb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(n: Network) = node.networkChanged()
@@ -132,6 +136,7 @@ class LinkService : Service() {
 
     override fun onDestroy() {
         runCatching { unregisterReceiver(battery); unregisterReceiver(wakeUp) }
+        mediaObserver?.let { runCatching { contentResolver.unregisterContentObserver(it) } }
         runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(netCb) }
         stopRing()
         Core.node = null
@@ -186,6 +191,8 @@ class LinkService : Service() {
             is Event.FileDone -> {
                 Core.transfers.value = Core.transfers.value - e.id
                 progressNotif()
+                // Успешные передачи умных папок проходят тихо: без уведомления на каждый снимок и без записи на полку.
+                if (!e.incoming && AutoSync.onDone(this, scope, e.id, e.ok) && e.ok) return
                 fileDone(id, sender, e)
             }
             else -> {}
@@ -207,6 +214,7 @@ class LinkService : Service() {
             level = -2
             registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))?.let { battery.onReceive(this, it) }
             NotifService.snapshot()
+            AutoSync.kick(this, scope)
         }
         if (s.requestId != null && s.requestId != prev.requestId) pairingAlert(s)
         if (s.pairingCode == null) nm.cancel(6)
@@ -239,7 +247,9 @@ class LinkService : Service() {
             val ch = i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
             if (l == level && ch == charging) return
             level = l
+            if (ch && !charging) AutoSync.kick(this@LinkService, scope)
             charging = ch
+            AutoSync.charging = ch
             Core.online.forEach { Core.node?.battery(it.id, l, ch) }
         }
     }

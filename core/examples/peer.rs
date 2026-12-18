@@ -25,6 +25,7 @@ async fn main() -> anyhow::Result<()> {
             download_dir: format!("{dir}/down"),
             cache_dir: format!("{dir}/cache"),
             fixed_addr: Some("127.0.0.1:0".into()),
+            album_dir: None,
         },
         Arc::new(Log),
         Some(tokio::runtime::Handle::current()),
