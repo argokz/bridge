@@ -16,6 +16,7 @@ const proxyFactory = Gio.DBusProxy.makeProxyWrapper(`<node><interface name="dev.
   <method name="ShowWindow"><arg type="s" direction="in"/><arg type="s" direction="in"/></method>
   <method name="ShowScreen"><arg type="s" direction="in"/></method>
   <method name="OpenHandoff"/>
+  <method name="SetHandoff"><arg type="s" direction="in"/><arg type="b" direction="in"/><arg type="b" direction="out"/></method>
   <method name="ShowInput"><arg type="s" direction="in"/></method>
   <method name="ToggleCamera"><arg type="s" direction="in"/><arg type="b" direction="in"/></method>
   <method name="ClipImageChanged"><arg type="s" direction="in"/><arg type="ay" direction="in"/><arg type="u" direction="out"/></method>
@@ -47,63 +48,80 @@ const Indicator = GObject.registerClass(class MostikIndicator extends PanelMenu.
         this.autoclip = online.some(d => d.autoclip);
         const battery = online.length === 1 && online[0].battery >= 0 ? ` ${online[0].battery}%${online[0].charging ? '⚡' : ''}` : '';
         this.label.text = online.length > 1 ? ` ${online.length}` : battery;
-        const line = text => this.menu.addMenuItem(new PopupMenu.PopupMenuItem(text, {reactive: false}));
+        const line = (text, parent = this.menu) => {
+            const it = new PopupMenu.PopupMenuItem(text, {reactive: false});
+            it.label.add_style_class_name('dim-label');
+            parent.addMenuItem(it);
+        };
+        const sep = (parent = this.menu) => parent.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         if (!s) {
             line('Мостик · служба недоступна');
             return;
         }
         const proxy = this.proxy;
+        const paired = s.devices.filter(d => d.paired);
+        line(online.length ? `Мостик · на связи ${online.length} из ${paired.length}` : 'Мостик · нет устройств на связи');
         if (s.handoff) {
-            const t = s.handoff.title.length > 48 ? s.handoff.title.slice(0, 47) + '…' : s.handoff.title;
-            this.menu.addAction(`↪ Продолжить с «${s.handoff.device}»: ${t}`, () => proxy.OpenHandoffRemote());
-            this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            const t = s.handoff.title.length > 44 ? s.handoff.title.slice(0, 43) + '…' : s.handoff.title;
+            this.menu.addAction(`Продолжить с «${s.handoff.device}»: ${t}`, () => proxy.OpenHandoffRemote(), 'web-browser-symbolic');
         }
-        this.menu.addAction('Открыть Мостик', () => proxy.ShowWindowRemote('', 'main'));
         if (s.pending) {
             const p = s.pending;
-            line(`${p.name} · код ${p.code}`);
-            this.menu.addAction('Код совпадает', () => proxy.PairRespondRemote(p.token, true));
-            this.menu.addAction('Отклонить', () => proxy.PairRespondRemote(p.token, false));
+            sep();
+            line(`Подключить «${p.name}»? Код ${p.code.slice(0, 3)} ${p.code.slice(3)}`);
+            this.menu.addAction('Код совпадает', () => proxy.PairRespondRemote(p.token, true), 'emblem-ok-symbolic');
+            this.menu.addAction('Отклонить', () => proxy.PairRespondRemote(p.token, false), 'window-close-symbolic');
         }
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-        this.menu.addAction('Общая полка', () => proxy.ShowWindowRemote('', 'shelf'));
-        this.menu.addAction('История буфера', () => proxy.ShowWindowRemote('', 'history'));
-        for (const d of s.devices) {
-            const title = `${d.favorite ? '★ ' : ''}${d.name} · ${d.id.slice(0, 6)}`;
-            if (!d.paired) {
-                this.menu.addAction(`Подключить · ${title}`, () => proxy.PairRequestRemote(d.id));
-                continue;
-            }
-            const status = d.connected ? (d.battery >= 0 ? `${d.battery}%` : 'на связи') : 'не в сети';
-            const item = new PopupMenu.PopupSubMenuMenuItem(`${title} · ${status}`);
+        sep();
+        for (const d of paired) {
+            let status = 'не в сети';
+            if (d.connected)
+                status = d.battery >= 0 ? `${d.battery}%${d.charging ? ' ⚡' : ''}` : 'на связи';
+            const item = new PopupMenu.PopupSubMenuMenuItem(`${d.favorite ? '★ ' : ''}${d.name} · ${status}`, true);
+            item.icon.icon_name = d.connected ? 'phone-symbolic' : 'phone-disabled-symbolic';
             this.menu.addMenuItem(item);
+            const m = item.menu;
             if (d.connected) {
-                item.menu.addAction('Экран устройства', () => proxy.ShowScreenRemote(d.id));
-                item.menu.addAction('Клавиатура и мышь', () => proxy.ShowInputRemote(d.id));
-                const cam = (s.cameras ?? []).includes(d.id);
-                if (cam) {
-                    item.menu.addAction('Выключить веб-камеру', () => proxy.ToggleCameraRemote(d.id, false));
-                } else {
-                    item.menu.addAction('Веб-камера: основная', () => proxy.ToggleCameraRemote(d.id, false));
-                    item.menu.addAction('Веб-камера: фронтальная', () => proxy.ToggleCameraRemote(d.id, true));
+                m.addAction('Отправить файлы…', () => proxy.ShowWindowRemote(d.id, 'files'), 'document-send-symbolic');
+                m.addAction('Отправить буфер', () => St.Clipboard.get_default().get_text(St.ClipboardType.CLIPBOARD, (_c, t) => {
+                    if (t) proxy.PcClipboardRemote(d.id, t);
+                    else Main.notify('Мостик', 'В буфере нет текста');
+                }), 'edit-paste-symbolic');
+                m.addAction('Забрать буфер устройства', () => proxy.RequestPhoneClipboardRemote(d.id), 'edit-copy-symbolic');
+                sep(m);
+                m.addAction('Экран устройства', () => proxy.ShowScreenRemote(d.id), 'video-display-symbolic');
+                m.addAction('Клавиатура и мышь', () => proxy.ShowInputRemote(d.id), 'input-keyboard-symbolic');
+                if ((s.cameras ?? []).includes(d.id)) {
+                    m.addAction('Выключить веб-камеру', () => proxy.ToggleCameraRemote(d.id, false), 'camera-disabled-symbolic');
+                } else if (s.camera_ready) {
+                    m.addAction('Веб-камера: основная', () => proxy.ToggleCameraRemote(d.id, false), 'camera-web-symbolic');
+                    m.addAction('Веб-камера: фронтальная', () => proxy.ToggleCameraRemote(d.id, true), 'camera-web-symbolic');
                 }
-                item.menu.addAction('Отправить файлы…', () => proxy.ShowWindowRemote(d.id, 'files'));
-                item.menu.addAction('Отправить буфер', () => St.Clipboard.get_default().get_text(
-                    St.ClipboardType.CLIPBOARD, (_c, t) => {
-                        if (t) proxy.PcClipboardRemote(d.id, t);
-                        else Main.notify('Мостик', 'Нет текста в буфере');
-                    }));
-                const sync = new PopupMenu.PopupSwitchMenuItem('Автобуфер', d.autoclip);
-                sync.connect('toggled', (_row, enabled) => proxy.SetAutoclipRemote(d.id, enabled));
-                item.menu.addMenuItem(sync);
-                item.menu.addAction('Запросить буфер', () => proxy.RequestPhoneClipboardRemote(d.id));
-                item.menu.addAction('Найти устройство', () => proxy.RingRemote(d.id));
+                m.addAction('Найти устройство', () => proxy.RingRemote(d.id), 'find-location-symbolic');
+                sep(m);
+            } else {
+                line('Подключится автоматически, когда появится в сети', m);
             }
-            item.menu.addAction('Папка приёма…', () => proxy.ShowWindowRemote(d.id, 'folder'));
+            const sync = new PopupMenu.PopupSwitchMenuItem('Автобуфер', d.autoclip);
+            sync.connect('toggled', (_row, on) => proxy.SetAutoclipRemote(d.id, on));
+            m.addMenuItem(sync);
+            const hand = new PopupMenu.PopupSwitchMenuItem('Продолжить с устройства', !(s.handoff_off ?? []).includes(d.id));
+            hand.connect('toggled', (_row, on) => proxy.SetHandoffRemote(d.id, on));
+            m.addMenuItem(hand);
+            m.addAction('Папка приёма…', () => proxy.ShowWindowRemote(d.id, 'folder'), 'folder-symbolic');
         }
-        for (const t of s.transfers)
-            line(`${t.incoming ? '↓' : '↑'} ${t.name} · ${Math.floor(100 * t.done / Math.max(t.total, 1))}%`);
-        this.menu.addAction(s.searching ? 'Поиск…' : 'Обновить', () => proxy.RefreshRemote());
+        for (const d of s.devices.filter(x => !x.paired))
+            this.menu.addAction(`Подключить «${d.name}»`, () => proxy.PairRequestRemote(d.id), 'list-add-symbolic');
+        if (s.transfers.length) {
+            sep();
+            for (const t of s.transfers)
+                line(`${t.incoming ? '↓' : '↑'} ${t.name} · ${Math.floor(100 * t.done / Math.max(t.total, 1))}%`);
+        }
+        sep();
+        this.menu.addAction('Открыть Мостик', () => proxy.ShowWindowRemote('', 'main'), 'phone-symbolic');
+        this.menu.addAction('Полка', () => proxy.ShowWindowRemote('', 'shelf'), 'view-list-symbolic');
+        this.menu.addAction('История буфера', () => proxy.ShowWindowRemote('', 'history'), 'edit-paste-symbolic');
+        this.menu.addAction(s.searching ? 'Поиск устройств…' : 'Найти устройства', () => proxy.RefreshRemote(), 'view-refresh-symbolic');
     }
 });
 

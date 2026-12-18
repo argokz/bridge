@@ -32,7 +32,8 @@ data class Receipt(val name: String, val device: String, val where: String, val 
 fun Context.prefs() = getSharedPreferences("mostik", Context.MODE_PRIVATE)
 fun Context.toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
 fun Device.label() = "$name · ${id.take(6)}"
-fun Context.allowed(id: String, feature: String) = prefs().getBoolean("$feature:$id", feature == "clip")
+/** Разрешения для устройства: буфер и «Продолжить с …» включены по умолчанию, остальное — по желанию. */
+fun Context.allowed(id: String, feature: String) = prefs().getBoolean("$feature:$id", feature == "clip" || feature == "handoff")
 fun mime(name: String) = MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
 
 object Core {

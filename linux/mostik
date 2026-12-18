@@ -408,15 +408,26 @@ def window():
     call("Refresh")
     Gtk.main()
 
+def app(*extra):
+    """Окно — новое приложение на GTK 4 + libadwaita (mostik-app рядом с этим файлом)."""
+    exe = os.path.join(os.path.dirname(os.path.realpath(sys.argv[0])), "mostik-app")
+    if not os.path.exists(exe):
+        return window()
+    if os.environ.get("GDK_BACKEND") == "x11":
+        os.environ.pop("GDK_BACKEND")  # x11 нужен только запасному буферу, окно — родное для Wayland
+    os.execv(sys.executable, [sys.executable, exe, *extra])
+
 if not proxy.get_name_owner():
     sys.exit("Сервис mostikd не запущен")
 if args.bridge:
     bridge()
-elif args.action in ("folder","files"):
-    choose(args.device,args.action=="folder")
 elif args.action in ("clipboard","url"):
     send_clip(args.device,args.action=="url")
 elif args.device and (args.files or args.text):
     send(args.device,args.files)
+elif args.files or args.text:
+    app(*(["--text", args.text] if args.text else []), "--", *args.files)
+elif args.action in ("folder","files"):
+    app("--action", args.action, "--device", args.device)
 else:
-    window()
+    app("--page", {"shelf": "shelf", "history": "history", "settings": "settings"}.get(args.action, "devices"))

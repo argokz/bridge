@@ -186,7 +186,7 @@ class LinkService : Service() {
             }
             is Event.Ring -> if (allowed(id, "ring")) withContext(Dispatchers.Main) { ring() }
             is Event.Url -> openUrl(sender, e.url)
-            is Event.Activity -> handoff(sender, e.url, e.title)
+            is Event.Activity -> if (allowed(id, "handoff") || e.url.isEmpty()) handoff(sender, e.url, e.title)
             is Event.NotifAction -> if (notices) NotifService.action(e.key, e.index.toInt())
             is Event.NotifReply -> if (notices) NotifService.reply(e.key, e.index.toInt(), e.text)
             is Event.NotifDismiss -> if (notices) NotifService.dismiss(e.key)

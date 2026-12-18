@@ -180,6 +180,9 @@ class MainActivity : ComponentActivity() {
                                     if (more) {
                                         Folder(d.id)
                                         Toggle("Принимать текст в буфер", "clip:${d.id}", true)
+                                        Toggle("Предлагать продолжить с «${d.name}»", "handoff:${d.id}", true) {
+                                            if (!c.prefs().getBoolean("handoff:${d.id}", true)) c.getSystemService(android.app.NotificationManager::class.java).cancel(8)
+                                        }
                                         Toggle("Передавать уведомления", "notices:${d.id}", false) { NotifService.snapshot() }
                                         Toggle("Разрешить звуковой поиск", "ring:${d.id}", false)
                                         SmartFolders(d)
@@ -221,7 +224,7 @@ class MainActivity : ComponentActivity() {
             if (Core.node?.unpair(d.id) == true) {
                 Storage.choose(c, d.id, null)
                 c.prefs().edit().apply {
-                    listOf("notices","clip","ring").forEach { remove("$it:${d.id}") }
+                    listOf("notices","clip","ring","handoff").forEach { remove("$it:${d.id}") }
                 AutoSync.forget(c, d.id)
                 }.apply()
             }

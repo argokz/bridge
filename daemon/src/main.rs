@@ -33,6 +33,8 @@ struct Desk {
     pair_notif: u32,
     /// Уведомление «Продолжить с …» (одно, обновляется).
     handoff_notif: u32,
+    /// Устройства, от которых не предлагать «Продолжить с …» (сохраняется в desktop.json).
+    handoff_off: std::collections::BTreeSet<String>,
     /// ключ уведомления телефона → (id на рабочем столе, хеш содержимого)
     notifs: HashMap<String, (u32, u64)>,
     notifs_rev: HashMap<u32, (String, Vec<usize>)>,
@@ -132,6 +134,23 @@ impl Daemon {
     async fn set_activity(&self, url: String, title: String) -> u32 {
         self.app.node.set_activity(url, title)
     }
+    /// Предлагать ли на ПК «Продолжить с …» для ссылок с этого устройства.
+    async fn set_handoff(&self, id: String, on: bool) -> bool {
+        let saved = {
+            let mut d = self.app.d.lock().unwrap();
+            if on {
+                d.handoff_off.remove(&id);
+            } else {
+                d.handoff_off.insert(id.clone());
+                if d.handoff.as_ref().is_some_and(|h| h.0 == id) {
+                    d.handoff = None;
+                }
+            }
+            save_desktop(&d)
+        };
+        emit_state(&self.app).await;
+        saved
+    }
     /// Открыть на ПК то, что открыто на устройстве (пункт «Продолжить с …»).
     async fn open_handoff(&self) {
         let h = self.app.d.lock().unwrap().handoff.take();
@@ -201,6 +220,7 @@ fn state_json(app: &App) -> Value {
         "cameras": d.screens.iter().filter(|(k, p)| k.starts_with("camera:") && alive(**p)).map(|(k, _)| &k[7..]).collect::<Vec<_>>(),
         "camera_ready": screen::camera_sink().is_some(),
         "desk_rects": d.desk_rects.iter().map(|r| [r.0, r.1, r.2, r.3]).collect::<Vec<_>>(),
+        "handoff_off": d.handoff_off.iter().collect::<Vec<_>>(),
         // Предложение продолжить живёт 15 минут.
         "handoff": d.handoff.as_ref().filter(|h| h.3.elapsed().as_secs() < 900).map(|(dev, url, title, _)| json!({
             "device": s.devices.iter().find(|x| &x.id == dev).map(|x| x.name.clone()).unwrap_or_default(),
@@ -766,6 +786,7 @@ async fn main() -> Result<()> {
         notif,
         d: Mutex::new(Desk {
             state: node.state(),
+            handoff_off: load_desktop(),
             ..Default::default()
         }),
         shares: tokio::sync::Mutex::new(HashMap::new()),
@@ -955,6 +976,9 @@ async fn refresh_desk_rects(app: &Arc<App>) {
 
 /// Handoff с устройства: пункт в панели и уведомление с кнопкой «Открыть» (одно, обновляется; повтор той же ссылки не всплывает).
 async fn offer_handoff(app: &Arc<App>, source: &str, url: String, title: String) {
+    if app.d.lock().unwrap().handoff_off.contains(source) {
+        return;
+    }
     let (same, replaces) = {
         let d = app.d.lock().unwrap();
         (d.handoff.as_ref().is_some_and(|h| h.1 == url), d.handoff_notif)
@@ -967,4 +991,23 @@ async fn offer_handoff(app: &Arc<App>, source: &str, url: String, title: String)
     let name = app.node.state().devices.into_iter().find(|d| d.id == source).map(|d| d.name).unwrap_or_default();
     let id = notify(app, replaces, "web-browser-symbolic", &format!("Продолжить с «{name}»"), &title, &["default", "Открыть", "open", "Открыть"], false).await;
     app.d.lock().unwrap().handoff_notif = id;
+}
+
+/// Настройки рабочего стола (то, что не относится к ядру): ~/.config/mostik/desktop.json.
+fn desktop_path() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config/mostik/desktop.json")
+}
+
+fn load_desktop() -> std::collections::BTreeSet<String> {
+    std::fs::read(desktop_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v["handoff_off"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()))
+        .unwrap_or_default()
+}
+
+fn save_desktop(d: &Desk) -> bool {
+    let v = json!({ "handoff_off": d.handoff_off });
+    let tmp = desktop_path().with_extension("tmp");
+    std::fs::write(&tmp, v.to_string()).and_then(|_| std::fs::rename(&tmp, desktop_path())).is_ok()
 }
