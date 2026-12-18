@@ -1,6 +1,7 @@
 //! mostikd — демон «Мостика» для Linux: ядро mostik-core в роли сервера + интеграция с рабочим столом
 //! (уведомления, D-Bus для панели GNOME, открытие ссылок и файлов).
 mod desk;
+mod screen;
 
 use std::{
     collections::HashMap,
@@ -34,6 +35,8 @@ struct Desk {
     notifs_rev: HashMap<u32, (String, Vec<usize>)>,
     file_notifs: HashMap<u32, PathBuf>,
     transfers: HashMap<u64, Transfer>,
+    /// Открытые окна экрана: id устройства → pid scrcpy.
+    screens: HashMap<String, u32>,
 }
 
 struct App {
@@ -100,6 +103,11 @@ impl Daemon {
     }
     async fn send_clip_image(&self, id: String, mime: String, data: Vec<u8>) -> bool {
         self.app.node.send_clip_image(id, mime, data)
+    }
+    /// Открыть экран устройства в окне (scrcpy). Ошибки показываются уведомлением.
+    async fn show_screen(&self, id: String) {
+        let app = self.app.clone();
+        tokio::spawn(async move { show_screen(app, id).await });
     }
     async fn set_autoclip(&self, id: String, value: bool) -> bool {
         self.app.node.set_autoclip(id, value)
@@ -683,4 +691,46 @@ async fn main() -> Result<()> {
     node.shutdown();
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     Ok(())
+}
+
+async fn show_screen(app: Arc<App>, id: String) {
+    let Some(d) = app.node.state().devices.into_iter().find(|d| d.id == id && d.paired) else {
+        return;
+    };
+    // Окно уже открыто — второе не нужно.
+    let running = app.d.lock().unwrap().screens.get(&id).copied();
+    if running.is_some_and(|pid| Path::new(&format!("/proc/{pid}")).exists()) {
+        return;
+    }
+    let title = format!("{} · Мостик", d.name);
+    let res = async {
+        let serial = screen::find(&d.addr, &d.model).await?;
+        let mut child = screen::launch(&serial, &title)?;
+        if let Some(pid) = child.id() {
+            app.d.lock().unwrap().screens.insert(id.clone(), pid);
+        }
+        // Если scrcpy упал сразу — покажем причину из его вывода.
+        match tokio::time::timeout(std::time::Duration::from_secs(4), child.wait()).await {
+            Ok(Ok(status)) if !status.success() => {
+                let mut err = String::new();
+                if let Some(mut e) = child.stderr.take() {
+                    use tokio::io::AsyncReadExt;
+                    let _ = e.read_to_string(&mut err).await;
+                }
+                let line = err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("scrcpy завершился").to_string();
+                anyhow::bail!(line)
+            }
+            _ => {
+                tokio::spawn(async move {
+                    let _ = child.wait().await;
+                });
+                Ok(())
+            }
+        }
+    }
+    .await;
+    if let Err(e) = res {
+        app.d.lock().unwrap().screens.remove(&id);
+        notify(&app, 0, "dialog-warning-symbolic", &format!("Экран «{}» не открыт", d.name), &format!("{e:#}"), &[], false).await;
+    }
 }

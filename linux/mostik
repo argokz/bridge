@@ -384,6 +384,7 @@ def window():
             if d["connected"]:
                 r = row()
                 button(r,"Файлы",lambda f=fp:choose(f))
+                button(r,"Экран",lambda f=fp:call("ShowScreen","s",f))
                 button(r,"Буфер →",lambda f=fp:send_clip(f))
                 button(r,"← Запросить",lambda f=fp:call("RequestPhoneClipboard","s",f))
                 button(r,"Ссылка",lambda f=fp:send_clip(f,True))
