@@ -88,6 +88,37 @@ pub enum Event {
         path: String,
     },
     ClipReq,
+    /// ПК: устройство просит показать экран (mode 0 — второй экран, 1 — основной).
+    DeskRequest {
+        mode: u8,
+        width: u32,
+        height: u32,
+        fps: u32,
+        kbps: u32,
+    },
+    DeskStopped,
+    DeskTouch {
+        slot: u32,
+        phase: u8,
+        x: f32,
+        y: f32,
+    },
+    DeskKey {
+        keysym: u32,
+        down: bool,
+    },
+    DeskScroll {
+        dx: f32,
+        dy: f32,
+    },
+    DeskPointer {
+        dx: f32,
+        dy: f32,
+    },
+    DeskButton {
+        button: u8,
+        down: bool,
+    },
     Ring,
     Url {
         url: String,

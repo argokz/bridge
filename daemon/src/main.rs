@@ -2,6 +2,7 @@
 //! (уведомления, D-Bus для панели GNOME, открытие ссылок и файлов).
 mod desk;
 mod screen;
+mod share;
 
 use std::{
     collections::HashMap,
@@ -37,6 +38,8 @@ struct Desk {
     transfers: HashMap<u64, Transfer>,
     /// Открытые окна экрана: id устройства → pid scrcpy.
     screens: HashMap<String, u32>,
+    /// Виртуальные мониторы «Второго экрана» (для расширения GNOME: перерисовка при движении курсора).
+    desk_rects: Vec<(i32, i32, i32, i32)>,
 }
 
 struct App {
@@ -44,6 +47,8 @@ struct App {
     dbus: zbus::Connection,
     notif: desk::NotificationsProxy<'static>,
     d: Mutex<Desk>,
+    /// «Экран компьютера» на устройствах: id устройства → сеанс GNOME.
+    shares: tokio::sync::Mutex<HashMap<String, share::Session>>,
 }
 
 struct Fwd(mpsc::Sender<(String, Event)>);
@@ -179,6 +184,7 @@ fn state_json(app: &App) -> Value {
         "pending":s.pairing_code.as_ref().map(|c|json!({"name":s.pairing_name,"code":c,"token":s.request_id})),
         "cameras": d.screens.iter().filter(|(k, p)| k.starts_with("camera:") && alive(**p)).map(|(k, _)| &k[7..]).collect::<Vec<_>>(),
         "camera_ready": screen::camera_sink().is_some(),
+        "desk_rects": d.desk_rects.iter().map(|r| [r.0, r.1, r.2, r.3]).collect::<Vec<_>>(),
         "transfers": d.transfers.values().map(|t| json!({
             "source":t.source,"name": t.name, "done": t.done, "total": t.total, "incoming": t.incoming,
         })).collect::<Vec<_>>(),
@@ -235,6 +241,41 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
     let sender = name_of(&source);
     let prefix = format!("{source}/");
     match e {
+        Event::DeskRequest { mode, width, height, fps, kbps } => {
+            let a = app.clone();
+            tokio::spawn(async move { share_start(a, source, mode, width, height, fps, kbps).await });
+        }
+        Event::DeskPointer { dx, dy } => {
+            if let Some(s) = app.shares.lock().await.get(&source) {
+                s.pointer(dx, dy).await;
+            }
+        }
+        Event::DeskButton { button, down } => {
+            if let Some(s) = app.shares.lock().await.get(&source) {
+                s.button(button, down).await;
+            }
+        }
+        Event::DeskStopped => {
+            if let Some(s) = app.shares.lock().await.remove(&source) {
+                s.stop().await;
+            }
+            refresh_desk_rects(app).await;
+        }
+        Event::DeskTouch { slot, phase, x, y } => {
+            if let Some(s) = app.shares.lock().await.get(&source) {
+                s.touch(slot, phase, x, y).await;
+            }
+        }
+        Event::DeskKey { keysym, down } => {
+            if let Some(s) = app.shares.lock().await.get(&source) {
+                s.key(keysym, down).await;
+            }
+        }
+        Event::DeskScroll { dx, dy } => {
+            if let Some(s) = app.shares.lock().await.get(&source) {
+                s.scroll(dx, dy).await;
+            }
+        }
         Event::State { .. } => {
             let state = app.node.state();
             let (code_now, old_notif) = {
@@ -676,7 +717,10 @@ async fn main() -> Result<()> {
             state: node.state(),
             ..Default::default()
         }),
+        shares: tokio::sync::Mutex::new(HashMap::new()),
     });
+    let a = app.clone();
+    tokio::spawn(async move { share_watch(a).await });
     dbus.object_server()
         .at(PATH, Daemon { app: app.clone() })
         .await?;
@@ -779,4 +823,81 @@ async fn open_mode(app: Arc<App>, id: String, mode: screen::Mode) {
             notify(&app, 0, "dialog-warning-symbolic", &format!("«{}»: не открыто", d.name), &format!("{e:#}"), &[], false).await;
         }
     }
+}
+
+/// Планшет попросил экран ПК: новый сеанс GNOME (прежний для этого устройства закрываем).
+async fn share_start(app: Arc<App>, fp: String, mode: u8, width: u32, height: u32, fps: u32, kbps: u32) {
+    if let Some(old) = app.shares.lock().await.remove(&fp) {
+        old.stop().await;
+    }
+    let name = app.node.state().devices.into_iter().find(|d| d.id == fp).map(|d| d.name).unwrap_or_default();
+    let res = match share::check_mode(mode) {
+        Ok(()) => share::Session::start(&app.dbus, app.node.clone(), fp.clone(), mode, width, height, fps, kbps).await,
+        Err(e) => Err(e),
+    };
+    match res {
+        Ok(s) => {
+            let what = if mode == 0 { "второй экран" } else { "управление ПК" };
+            log::info!("экран для {name}: {what}, {}×{}", s.width, s.height);
+            app.shares.lock().await.insert(fp, s);
+            if mode == 0 {
+                // Монитор появляется чуть позже начала потока.
+                for _ in 0..10 {
+                    let r = share::virtual_rects(&app.dbus).await;
+                    if !r.is_empty() {
+                        app.d.lock().unwrap().desk_rects = r;
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                emit_state(&app).await;
+            }
+            notify(&app, 0, "video-display-symbolic", &format!("{name}: {what}"),
+                "Закрыть — кнопка ✕ на панели устройства.", &[], false).await;
+        }
+        Err(e) => {
+            app.node.desk_end(fp, format!("{e:#}"));
+            notify(&app, 0, "dialog-warning-symbolic", &format!("{name}: экран не показан"), &format!("{e:#}"), &[], false).await;
+        }
+    }
+}
+
+/// Раз в секунду: закрыть сеансы устройств, которые ушли из сети, и упавшие кодировщики.
+async fn share_watch(app: Arc<App>) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let online: Vec<String> = app.node.state().devices.into_iter().filter(|d| d.connected).map(|d| d.id).collect();
+        let mut map = app.shares.lock().await;
+        let gone: Vec<(String, Option<String>)> = map
+            .iter_mut()
+            .filter_map(|(fp, s)| {
+                if !online.contains(fp) {
+                    Some((fp.clone(), None))
+                } else {
+                    s.failed().map(|r| (fp.clone(), Some(r)))
+                }
+            })
+            .collect();
+        let changed = !gone.is_empty();
+        for (fp, reason) in gone {
+            if let Some(s) = map.remove(&fp) {
+                s.stop().await;
+            }
+            if let Some(r) = reason {
+                app.node.desk_end(fp, r);
+            }
+        }
+        drop(map);
+        if changed {
+            refresh_desk_rects(&app).await;
+        }
+    }
+}
+
+/// После закрытия сеанса виртуальный монитор исчезает — обновить список для расширения.
+async fn refresh_desk_rects(app: &Arc<App>) {
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let r = share::virtual_rects(&app.dbus).await;
+    app.d.lock().unwrap().desk_rects = r;
+    emit_state(app).await;
 }

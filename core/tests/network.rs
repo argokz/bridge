@@ -542,3 +542,58 @@ async fn smart_folder_album_goes_to_album_dir_and_bad_names_are_rejected() {
         assert_eq!(a.node.send_file_fd_album(b.id(), fd(&src), "x.jpg".into(), src.clone(), bad.into()), 0, "{bad:?}");
     }
 }
+
+#[derive(Default)]
+struct Frames(Mutex<Vec<(Vec<u8>, u64)>>, Mutex<Option<String>>);
+impl VideoSink for Frames {
+    fn on_frame(&self, data: Vec<u8>, pts_us: u64) {
+        self.0.lock().unwrap().push((data, pts_us));
+    }
+    fn on_end(&self, reason: String) {
+        *self.1.lock().unwrap() = Some(reason);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desk_video_starts_at_keyframe_touch_goes_back_and_end_is_reported() {
+    let (pc, tab) = (TestNode::new("ПК"), TestNode::new("Планшет"));
+    pair(&pc, &tab).await;
+    let sink = Arc::new(Frames::default());
+    assert!(tab.node.desk_start(pc.id(), 0, 1400, 920, 60, 15000, sink.clone()));
+    let req = || {
+        pc.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::DeskRequest { mode: 0, width: 1400, height: 920, fps: 60, kbps: 15000 }))
+    };
+    wait(req).await;
+    let p_frame = vec![0, 0, 0, 1, 9, 0xf0, 0, 0, 0, 1, 0x41, 7, 7];
+    let key = vec![0, 0, 0, 1, 9, 0xf0, 0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x65, 2];
+    // P-кадр до опорного не уходит: декодер планшета начал бы с мусора.
+    assert!(pc.node.desk_frame(tab.id(), p_frame.clone(), 1));
+    assert!(pc.node.desk_frame(tab.id(), key.clone(), 2));
+    assert!(pc.node.desk_frame(tab.id(), p_frame.clone(), 3));
+    wait(|| sink.0.lock().unwrap().len() == 2).await;
+    {
+        let f = sink.0.lock().unwrap();
+        assert_eq!(f[0], (key, 2));
+        assert_eq!(f[1], (p_frame, 3));
+    }
+    // Касание и клавиша идут обратно на ПК.
+    assert!(tab.node.desk_touch(pc.id(), 0, 0, 0.25, 0.75));
+    assert!(tab.node.desk_key(pc.id(), 0xff0d, true));
+    assert!(tab.node.desk_pointer(pc.id(), 12.5, -3.0));
+    assert!(tab.node.desk_button(pc.id(), 1, true));
+    wait(|| {
+        let l = pc.log.0.lock().unwrap();
+        l.iter().any(|(_, e)| matches!(e, Event::DeskTouch { slot: 0, phase: 0, x, y } if *x == 0.25 && *y == 0.75))
+            && l.iter().any(|(_, e)| matches!(e, Event::DeskKey { keysym: 0xff0d, down: true }))
+            && l.iter().any(|(_, e)| matches!(e, Event::DeskPointer { dx, dy } if *dx == 12.5 && *dy == -3.0))
+            && l.iter().any(|(_, e)| matches!(e, Event::DeskButton { button: 1, down: true }))
+    })
+    .await;
+    // Окончание показа доходит до планшета с причиной.
+    pc.node.desk_end(tab.id(), "Сеанс экрана закрыт на ПК".into());
+    wait(|| sink.1.lock().unwrap().is_some()).await;
+    // Файлы по-прежнему ходят (поток с байтом вида 0).
+    let src = pc.file("f", 3);
+    assert_ne!(pc.node.send_file_path(tab.id(), src), 0);
+    wait(|| !tab.incoming().is_empty()).await;
+}
