@@ -37,3 +37,11 @@ async function render() {
   }
 }
 render();
+
+// Handoff: включение просит у Chrome право видеть адреса вкладок; выключение его отзывает.
+const handoff = document.getElementById('handoff');
+chrome.permissions.contains({permissions: ['tabs']}).then(v => { handoff.checked = v; });
+handoff.onchange = async () => {
+  if (handoff.checked) handoff.checked = await chrome.permissions.request({permissions: ['tabs']});
+  else await chrome.permissions.remove({permissions: ['tabs']});
+};

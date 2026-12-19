@@ -1,0 +1,576 @@
+#!/usr/bin/python3
+"""Мостик — окно для GNOME (GTK 4 + libadwaita). Клиент демона mostikd по D-Bus.
+
+mostik-app [--page devices|shelf|history|settings] [--device ID] [--action files|folder] [--text T] [файлы…]
+"""
+import argparse
+import json
+import os
+import sys
+from datetime import datetime
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+
+BUS = "dev.mostik.Daemon"
+REPO = "https://github.com/argokz/bridge"
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--page", default="devices")
+ap.add_argument("--device", default="")
+ap.add_argument("--action", default="")
+ap.add_argument("--text")
+ap.add_argument("files", nargs="*")
+args = ap.parse_args()
+
+
+class Daemon:
+    """Тонкая обёртка над D-Bus: синхронные вызовы, сигналы в главном цикле."""
+
+    def __init__(self):
+        self.proxy = Gio.DBusProxy.new_for_bus_sync(
+            Gio.BusType.SESSION, Gio.DBusProxyFlags.DO_NOT_AUTO_START, None, BUS, "/dev/mostik/Daemon", BUS + "1", None)
+
+    @property
+    def alive(self):
+        return bool(self.proxy.get_name_owner())
+
+    def call(self, method, sig="", *values):
+        try:
+            params = GLib.Variant("(" + sig + ")", values) if sig else None
+            res = self.proxy.call_sync(method, params, Gio.DBusCallFlags.NONE, 8000, None).unpack()
+            return res[0] if res else True
+        except GLib.Error as e:
+            print("mostik:", method, e.message, file=sys.stderr)
+            return None
+
+    def state(self):
+        raw = self.call("GetState")
+        return json.loads(raw) if raw else None
+
+    def shelf(self):
+        raw = self.call("GetShelf")
+        return json.loads(raw) if raw else {"history": False, "items": []}
+
+
+def esc(text):
+    return GLib.markup_escape_text(text or "")
+
+
+def button(label=None, icon=None, tooltip=None, style=None, cb=None):
+    b = Gtk.Button(valign=Gtk.Align.CENTER)
+    if icon and label:
+        b.set_child(Adw.ButtonContent(icon_name=icon, label=label))
+    elif icon:
+        b.set_icon_name(icon)
+    else:
+        b.set_label(label)
+    if tooltip:
+        b.set_tooltip_text(tooltip)
+    for s in (style or "").split():
+        b.add_css_class(s)
+    if cb:
+        b.connect("clicked", lambda *_: cb())
+    return b
+
+
+def row(title, subtitle="", markup=True):
+    r = Adw.ActionRow(title=title if markup else esc(title), subtitle=subtitle)
+    r.set_subtitle_lines(2)
+    return r
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app, d):
+        super().__init__(application=app, title="Мостик", default_width=780, default_height=760)
+        self.d = d
+        self.state = None
+        self.signature = None
+        self.pending_token = None
+        self.groups = []
+
+        self.toasts = Adw.ToastOverlay()
+        tv = Adw.ToolbarView()
+        self.stack = Adw.ViewStack()
+        header = Adw.HeaderBar(title_widget=Adw.ViewSwitcher(stack=self.stack, policy=Adw.ViewSwitcherPolicy.WIDE))
+        header.pack_start(button(icon="view-refresh-symbolic", tooltip="Найти устройства в сети", cb=self.refresh))
+        tv.add_top_bar(header)
+        self.banner = Adw.Banner(button_label="Открыть")
+        self.banner.connect("button-clicked", lambda *_: d.call("OpenHandoff"))
+        tv.add_top_bar(self.banner)
+        tv.set_content(self.stack)
+        self.toasts.set_child(tv)
+        self.set_content(self.toasts)
+
+        self.devices = Adw.PreferencesPage()
+        self.stack.add_titled_with_icon(self.devices, "devices", "Устройства", "phone-symbolic")
+        self.shelf_page = ShelfPage(self, history=False)
+        self.stack.add_titled_with_icon(self.shelf_page, "shelf", "Полка", "view-list-symbolic")
+        self.history_page = ShelfPage(self, history=True)
+        self.stack.add_titled_with_icon(self.history_page, "history", "История", "edit-paste-symbolic")
+        self.settings = Adw.PreferencesPage()
+        self.stack.add_titled_with_icon(self.settings, "settings", "Настройки", "emblem-system-symbolic")
+        if args.page in ("devices", "shelf", "history", "settings"):
+            self.stack.set_visible_child_name(args.page)
+
+        d.proxy.connect("g-signal", self.on_signal)
+        d.proxy.connect("notify::g-name-owner", lambda *_: self.render(d.state() if d.alive else None))
+        self.render(d.state() if d.alive else None)
+        self.refresh()
+
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=esc(text), timeout=3))
+
+    def refresh(self):
+        self.d.call("Refresh")
+
+    def on_signal(self, _p, _sender, name, params):
+        if name == "StateChanged":
+            self.render(json.loads(params.unpack()[0]))
+        elif name == "ShelfChanged":
+            self.shelf_page.reload()
+            self.history_page.reload()
+
+    # ───── состояние ─────
+
+    def render(self, s):
+        self.state = s
+        if s is None:
+            self.rebuild_devices(None)
+            return
+        h = s.get("handoff")
+        self.banner.set_title(f"Продолжить с «{esc(h['device'])}»: {esc(h['title'])}" if h else "")
+        self.banner.set_revealed(bool(h))
+        p = s.get("pending")
+        if p and p.get("token") != self.pending_token:
+            self.pending_token = p.get("token")
+            self.pair_dialog(p)
+        sig = json.dumps([
+            [(x["id"], x["name"], x["paired"], x["connected"], x.get("autoclip"), x.get("favorite"), x.get("folder")) for x in s["devices"]],
+            s.get("cameras", []), s.get("handoff_off", []), s.get("folder"), bool(s["transfers"]),
+        ])
+        if sig != self.signature:
+            names_changed = self.signature is None or json.loads(sig)[0] != json.loads(self.signature)[0]
+            self.signature = sig
+            self.rebuild_devices(s)
+            self.rebuild_settings(s)
+            if names_changed:
+                # Имена устройств и список получателей полки берутся из состояния.
+                self.shelf_page.reload()
+                self.history_page.reload()
+        self.update_live(s)
+
+    def pair_dialog(self, p):
+        code = p["code"]
+        dlg = Adw.AlertDialog(heading=f"Подключить «{esc(p['name'])}»?",
+                              body="Сравните код на обоих устройствах. Подтверждайте только свои устройства.")
+        lbl = Gtk.Label(label=f"{code[:3]} {code[3:]}")
+        lbl.add_css_class("title-1")
+        dlg.set_extra_child(lbl)
+        dlg.add_response("reject", "Отклонить")
+        dlg.add_response("accept", "Совпадает")
+        dlg.set_response_appearance("accept", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("accept")
+        dlg.connect("response", lambda _d, r: self.d.call("PairRespond", "sb", p["token"], r == "accept"))
+        dlg.present(self)
+
+    def clear(self, page, groups):
+        for g in groups:
+            page.remove(g)
+        groups.clear()
+
+    def add(self, page, groups, g):
+        page.add(g)
+        groups.append(g)
+        return g
+
+    def rebuild_devices(self, s):
+        self.clear(self.devices, self.groups)
+        self.live = {}
+        if s is None:
+            g = self.add(self.devices, self.groups, Adw.PreferencesGroup())
+            g.add(Adw.StatusPage(icon_name="network-offline-symbolic", title="Служба «Мостик» не запущена",
+                                 description="Запустите её: systemctl --user start mostikd"))
+            return
+        paired = [x for x in s["devices"] if x["paired"]]
+        nearby = [x for x in s["devices"] if not x["paired"]]
+        if not paired and not nearby:
+            g = self.add(self.devices, self.groups, Adw.PreferencesGroup())
+            g.add(Adw.StatusPage(icon_name="phone-symbolic", title="Нет устройств",
+                                 description="Откройте «Мостик» на телефоне или планшете в той же сети Wi-Fi и нажмите ⟳."))
+        for x in paired:
+            self.device_group(s, x)
+        if nearby:
+            g = self.add(self.devices, self.groups, Adw.PreferencesGroup(title="Рядом", description="Устройства с «Мостиком» в этой сети"))
+            for x in nearby:
+                r = row(x["name"], f"{esc(x['model'])} · {x['id'][:6]}", markup=False)
+                r.add_suffix(button("Подключить", style="suggested-action", cb=lambda f=x["id"]: self.d.call("PairRequest", "s", f)))
+                g.add(r)
+        self.transfers = self.add(self.devices, self.groups, Adw.PreferencesGroup(title="Передачи"))
+        self.transfer_rows = {}
+
+    def status(self, x):
+        if not x["connected"]:
+            return "Не в сети · подключится автоматически"
+        parts = ["На связи", x.get("addr", ""), f"{x.get('rtt_ms', 0)} мс"]
+        if x.get("battery", -1) >= 0:
+            parts.append(f"{x['battery']}%" + (" · заряжается" if x.get("charging") else ""))
+        return " · ".join(p for p in parts if p)
+
+    def device_group(self, s, x):
+        fp, on = x["id"], x["connected"]
+        g = self.add(self.devices, self.groups, Adw.PreferencesGroup(
+            title=("★ " if x.get("favorite") else "") + esc(x["name"]), description=self.status(x)))
+        self.live[fp] = g
+        if on:
+            box = Gtk.Box(spacing=6)
+            box.append(button("Файлы", "document-send-symbolic", "Отправить файлы (или перетащите их сюда)", cb=lambda: self.pick_files(fp)))
+            box.append(button("Буфер", "edit-paste-symbolic", "Отправить буфер обмена ПК", cb=lambda: self.send_clipboard(fp)))
+            g.set_header_suffix(box)
+            # Перетаскивание файлов на карточку — отправка на это устройство.
+            drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+            drop.connect("drop", lambda _t, value, _x, _y, f=fp: self.send_paths(f, [i.get_path() for i in value.get_files() if i.get_path()]))
+            g.add_controller(drop)
+
+            r = row("Экран устройства", "Окно с управлением мышью и клавиатурой")
+            r.add_prefix(Gtk.Image(icon_name="video-display-symbolic"))
+            r.add_suffix(button("Открыть", cb=lambda: self.d.call("ShowScreen", "s", fp)))
+            g.add(r)
+            r = row("Клавиатура и мышь", "Клавиатура и мышь ПК работают на устройстве")
+            r.add_prefix(Gtk.Image(icon_name="input-keyboard-symbolic"))
+            r.add_suffix(button("Включить", cb=lambda: self.d.call("ShowInput", "s", fp)))
+            g.add(r)
+            cam = fp in s.get("cameras", [])
+            r = row("Веб-камера", "Включена: «Мостик камера» в Zoom, Telegram, браузере" if cam
+                    else ("Камера устройства как камера ПК" if s.get("camera_ready") else "Нужна разовая настройка: sudo bash camera-root.sh"))
+            r.add_prefix(Gtk.Image(icon_name="camera-web-symbolic"))
+            if cam:
+                r.add_suffix(button("Выключить", style="destructive-action", cb=lambda: self.d.call("ToggleCamera", "sb", fp, False)))
+            elif s.get("camera_ready"):
+                r.add_suffix(button("Основная", cb=lambda: self.d.call("ToggleCamera", "sb", fp, False)))
+                r.add_suffix(button("Фронтальная", cb=lambda: self.d.call("ToggleCamera", "sb", fp, True)))
+            g.add(r)
+            r = row("Буфер обмена", "Отправить буфер ПК или забрать буфер устройства")
+            r.add_prefix(Gtk.Image(icon_name="edit-paste-symbolic"))
+            r.add_suffix(button("Запросить", cb=lambda: (self.d.call("RequestPhoneClipboard", "s", fp), self.toast("Подтвердите на устройстве"))))
+            g.add(r)
+            r = row("Найти устройство", "Громкий звук, даже в беззвучном режиме")
+            r.add_prefix(Gtk.Image(icon_name="find-location-symbolic"))
+            r.add_suffix(button("Позвонить", cb=lambda: self.d.call("Ring", "s", fp)))
+            g.add(r)
+
+        sw = Adw.SwitchRow(title="Автобуфер", subtitle="Скопированное на ПК сразу появится на устройстве. Пароли и коды не уходят.", active=bool(x.get("autoclip")))
+        sw.connect("notify::active", lambda w, _p: self.d.call("SetAutoclip", "sb", fp, w.get_active()))
+        g.add(sw)
+        sw = Adw.SwitchRow(title="Предлагать продолжить с устройства", subtitle="Ссылка, скопированная на устройстве, — уведомлением «Открыть»",
+                           active=fp not in s.get("handoff_off", []))
+        sw.connect("notify::active", lambda w, _p: self.d.call("SetHandoff", "sb", fp, w.get_active()))
+        g.add(sw)
+        sw = Adw.SwitchRow(title="Избранное", subtitle="Первым в списках и в меню «Поделиться»", active=bool(x.get("favorite")))
+        sw.connect("notify::active", lambda w, _p: self.d.call("SetFavorite", "sb", fp, w.get_active()))
+        g.add(sw)
+        r = row("Папка приёма", esc(x.get("folder", "")))
+        r.add_suffix(button(icon="folder-open-symbolic", tooltip="Открыть папку", cb=lambda: Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(x.get("folder", "")).get_uri(), None)))
+        r.add_suffix(button("Изменить", cb=lambda: self.pick_folder(fp)))
+        g.add(r)
+        forget = Adw.ButtonRow(title="Забыть устройство")
+        forget.add_css_class("destructive-action")
+        forget.connect("activated", lambda *_: self.confirm_forget(x))
+        g.add(forget)
+
+    def update_live(self, s):
+        for x in s["devices"]:
+            g = getattr(self, "live", {}).get(x["id"])
+            if g:
+                g.set_description(self.status(x))
+        if not hasattr(self, "transfers"):
+            return
+        seen = set()
+        for t in s["transfers"]:
+            key = (t.get("source", ""), t["name"], t["incoming"])
+            seen.add(key)
+            r = self.transfer_rows.get(key)
+            if not r:
+                r = row(("↓ " if t["incoming"] else "↑ ") + t["name"], "", markup=False)
+                bar = Gtk.ProgressBar(valign=Gtk.Align.CENTER, width_request=180)
+                r.add_suffix(bar)
+                r.bar = bar
+                self.transfers.add(r)
+                self.transfer_rows[key] = r
+            r.bar.set_fraction(t["done"] / max(1, t["total"]))
+            r.set_subtitle(f"{t['done'] * 100 // max(1, t['total'])}% из {GLib.format_size(t['total'])}")
+        for key in [k for k in self.transfer_rows if k not in seen]:
+            self.transfers.remove(self.transfer_rows.pop(key))
+        self.transfers.set_visible(bool(self.transfer_rows))
+
+    def confirm_forget(self, x):
+        dlg = Adw.AlertDialog(heading=f"Забыть «{esc(x['name'])}»?", body="Очередь отправки для него отменится. Подключиться снова можно будет только с новым сопряжением.")
+        dlg.add_response("cancel", "Отмена")
+        dlg.add_response("forget", "Забыть")
+        dlg.set_response_appearance("forget", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.connect("response", lambda _d, r: r == "forget" and self.d.call("Unpair", "s", x["id"]))
+        dlg.present(self)
+
+    # ───── файлы и буфер ─────
+
+    def send_paths(self, fp, paths):
+        paths = [p for p in paths if p]
+        if paths and self.d.call("SendFiles", "sas", fp, paths) is not None:
+            self.toast(f"Отправляю файлов: {len(paths)}")
+        return True
+
+    def pick_files(self, fp):
+        dlg = Gtk.FileDialog(title="Отправить на устройство")
+
+        def done(d, res):
+            try:
+                files = d.open_multiple_finish(res)
+            except GLib.Error:
+                return
+            self.send_paths(fp, [files.get_item(i).get_path() for i in range(files.get_n_items())])
+        dlg.open_multiple(self, None, done)
+
+    def pick_folder(self, fp):
+        dlg = Gtk.FileDialog(title="Папка приёма")
+
+        def done(d, res):
+            try:
+                folder = d.select_folder_finish(res)
+            except GLib.Error:
+                return
+            if self.d.call("SetFolder", "ss", fp, folder.get_path()):
+                self.toast("Папка изменена")
+        dlg.select_folder(self, None, done)
+
+    def send_clipboard(self, fp):
+        cb = self.get_clipboard()
+
+        def done(c, res):
+            try:
+                text = c.read_text_finish(res)
+            except GLib.Error:
+                text = None
+            if not text:
+                self.toast("В буфере нет текста")
+            elif self.d.call("PcClipboard", "ss", fp, text):
+                self.toast("Буфер отправлен")
+        cb.read_text_async(None, done)
+
+    # ───── настройки ─────
+
+    def rebuild_settings(self, s):
+        for g in getattr(self, "settings_groups", []):
+            self.settings.remove(g)
+        self.settings_groups = []
+        g = Adw.PreferencesGroup(title="Файлы")
+        r = row("Папка для принятых файлов", esc(s.get("folder", "")) + " / имя устройства · ID")
+        r.add_suffix(button("Изменить", cb=lambda: self.pick_folder("")))
+        g.add(r)
+        g.add(row("Фото и скриншоты (умные папки)", "«Изображения/Мостик/устройство/альбом» — включается на телефоне"))
+        self.settings.add(g)
+        self.settings_groups.append(g)
+        g = Adw.PreferencesGroup(title="Служба")
+        r = row("Найти устройства", "Обновить список устройств в сети")
+        r.add_suffix(button("Обновить", cb=self.refresh))
+        g.add(r)
+        g.add(row("Веб-камера", "Готова" if s.get("camera_ready") else "Не настроена: sudo bash camera-root.sh"))
+        self.settings.add(g)
+        self.settings_groups.append(g)
+        g = Adw.PreferencesGroup(title="О программе")
+        r = row("Мостик", "Прямой обмен между телефоном, планшетом и ПК в локальной сети, без облака")
+        r.add_suffix(Gtk.LinkButton(uri=REPO, label="Исходный код", valign=Gtk.Align.CENTER))
+        g.add(r)
+        self.settings.add(g)
+        self.settings_groups.append(g)
+
+
+class ShelfPage(Gtk.Box):
+    """Полка (заметки и файлы) или история буфера (текст и картинки)."""
+
+    def __init__(self, win, history):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.win, self.history = win, history
+        self.search = Gtk.SearchEntry(placeholder_text="Поиск по тексту, файлу или устройству", margin_top=12, margin_start=24, margin_end=24)
+        self.search.connect("search-changed", lambda *_: self.reload())
+        self.append(self.search)
+        self.page = Adw.PreferencesPage(vexpand=True)
+        self.append(self.page)
+        self.groups = []
+        self.reload()
+
+    def names(self):
+        s = self.win.state or {"devices": []}
+        return {x["id"]: x["name"] for x in s["devices"]}
+
+    def reload(self):
+        for g in self.groups:
+            self.page.remove(g)
+        self.groups = []
+        data = self.win.d.shelf()
+        names = self.names()
+        if self.history:
+            g = Adw.PreferencesGroup()
+            sw = Adw.SwitchRow(title="Вести историю буфера", subtitle="Текст и картинки, полученные и отправленные. До 40 записей за сутки, закреплённые дольше.", active=bool(data.get("history")))
+            sw.connect("notify::active", lambda w, _p: self.win.d.call("EditShelf", "ss", "history-on" if w.get_active() else "history-off", ""))
+            g.add(sw)
+            self.add(g)
+        else:
+            self.composer()
+        kinds = ("clip", "image") if self.history else ("text", "link", "file")
+        q = self.search.get_text().casefold()
+        items = [i for i in data.get("items", []) if i["kind"] in kinds and q in (i["text"] + " " + names.get(i["peer"], "")).casefold()]
+        items.sort(key=lambda i: (not i["pinned"], -i["time"]))
+        g = Adw.PreferencesGroup(title="Записи" if items else "")
+        if not items:
+            g.add(Adw.StatusPage(icon_name="edit-paste-symbolic" if self.history else "view-list-symbolic",
+                                 title="Совпадений нет" if q else "Здесь пока пусто"))
+        for i in items:
+            g.add(self.item_row(i, names))
+        if items:
+            clear = Adw.ButtonRow(title="Очистить историю" if self.history else "Убрать незакреплённое")
+            clear.add_css_class("destructive-action")
+            clear.connect("activated", lambda *_: self.win.d.call("EditShelf", "ss", "clear-history" if self.history else "clear", ""))
+            g.add(clear)
+        self.add(g)
+
+    def add(self, g):
+        self.page.add(g)
+        self.groups.append(g)
+
+    def composer(self):
+        s = self.win.state or {"devices": []}
+        devs = [x for x in s["devices"] if x["paired"]]
+        g = Adw.PreferencesGroup(title="Новая заметка", description="Только выбранному устройству, буфер не меняется. Не на связи — доставим при подключении (сутки).")
+        if not devs:
+            g.add(row("Нет сопряжённых устройств", "Сначала подключите устройство на вкладке «Устройства»"))
+            self.add(g)
+            return
+        combo = Adw.ComboRow(title="Кому", model=Gtk.StringList.new([("★ " if x.get("favorite") else "") + x["name"] for x in devs]))
+        entry = Adw.EntryRow(title="Текст или ссылка")
+
+        def send():
+            text = entry.get_text().strip()
+            if text and self.win.d.call("PostNote", "ss", devs[combo.get_selected()]["id"], text):
+                entry.set_text("")
+                self.win.toast("Добавлено на полку")
+        entry.add_suffix(button(icon="mail-send-symbolic", tooltip="Добавить", style="flat", cb=send))
+        entry.connect("entry-activated", lambda *_: send())
+        g.add(combo)
+        g.add(entry)
+        self.add(g)
+
+    def item_row(self, i, names):
+        kind = {"link": "Ссылка", "text": "Заметка", "file": "Файл", "clip": "Буфер", "image": "Картинка"}.get(i["kind"], "Запись")
+        when = datetime.fromtimestamp(i["time"]).strftime("%d.%m %H:%M")
+        who = ("от " if i["incoming"] else "для ") + names.get(i["peer"], i["peer"][:6] or "этого ПК")
+        first = (i["text"].strip().splitlines() or [""])[0][:160]
+        r = Adw.ActionRow(title=esc(first), subtitle=esc(f"{'★ ' if i['pinned'] else ''}{kind} · {when} · {who}" + (" · ждёт доставки" if i["pending"] else "")))
+        r.set_title_lines(2)
+        if i["kind"] == "image" or (i["kind"] == "file" and i["path"].lower().endswith((".png", ".jpg", ".jpeg", ".webp"))):
+            pic = Gtk.Picture.new_for_filename(i["path"])
+            pic.set_size_request(72, 48)
+            pic.set_content_fit(Gtk.ContentFit.COVER)
+            r.add_prefix(pic)
+        else:
+            r.add_prefix(Gtk.Image(icon_name={"link": "web-browser-symbolic", "file": "text-x-generic-symbolic"}.get(i["kind"], "edit-paste-symbolic")))
+        d = self.win.d
+        if i["kind"] == "image":
+            r.add_suffix(button(icon="edit-copy-symbolic", tooltip="Копировать картинку", style="flat", cb=lambda: self.copy_image(i["path"])))
+        elif i["kind"] != "file":
+            r.add_suffix(button(icon="edit-copy-symbolic", tooltip="Копировать", style="flat", cb=lambda: (self.win.get_clipboard().set(i["text"]), self.win.toast("Скопировано"))))
+        if i["kind"] in ("link", "file", "image"):
+            uri = i["text"] if i["kind"] == "link" else Gio.File.new_for_path(i["path"]).get_uri()
+            r.add_suffix(button(icon="external-link-symbolic" if i["kind"] == "link" else "document-open-symbolic", tooltip="Открыть", style="flat",
+                                cb=lambda: Gio.AppInfo.launch_default_for_uri(uri, None)))
+        if not i["pending"]:
+            r.add_suffix(button(icon="view-pin-symbolic", tooltip="Открепить" if i["pinned"] else "Закрепить", style="flat",
+                                cb=lambda: d.call("EditShelf", "ss", "pin", i["id"])))
+        r.add_suffix(button(icon="user-trash-symbolic", tooltip="Убрать запись", style="flat", cb=lambda: d.call("EditShelf", "ss", "remove", i["id"])))
+        return r
+
+    def copy_image(self, path):
+        try:
+            tex = Gdk.Texture.new_from_filename(path)
+        except GLib.Error:
+            self.win.toast("Картинка больше недоступна")
+            return
+        self.win.get_clipboard().set(tex)
+        self.win.toast("Картинка скопирована")
+
+
+class ShareWindow(Adw.ApplicationWindow):
+    """«Отправить на устройство» для файлов из Nautilus («Открыть с помощью») и текста из командной строки."""
+
+    def __init__(self, app, d):
+        super().__init__(application=app, title="Отправить — Мостик", default_width=460, default_height=420)
+        tv = Adw.ToolbarView()
+        tv.add_top_bar(Adw.HeaderBar())
+        page = Adw.PreferencesPage()
+        what = f"Файлов: {len(args.files)}" if args.files else "Текст или ссылка"
+        g = Adw.PreferencesGroup(title="Кому отправить?", description=what)
+        s = d.state() or {"devices": []}
+        online = [x for x in s["devices"] if x["paired"] and x["connected"]]
+        if not online:
+            g.add(Adw.StatusPage(icon_name="network-offline-symbolic", title="Нет устройств на связи"))
+        for x in online:
+            r = row(("★ " if x.get("favorite") else "") + x["name"], "", markup=False)
+            r.add_suffix(button("Отправить", style="suggested-action", cb=lambda f=x["id"]: self.send(d, f)))
+            g.add(r)
+        page.add(g)
+        tv.set_content(page)
+        self.set_content(tv)
+
+    def send(self, d, fp):
+        if args.files:
+            d.call("SendFiles", "sas", fp, args.files)
+        elif args.text:
+            t = args.text.strip()
+            if t.startswith(("https://", "http://")) and not any(c.isspace() for c in t):
+                d.call("SendUrl", "ss", fp, t)
+            else:
+                d.call("PcClipboard", "ss", fp, args.text)
+        self.close()
+
+
+def snapshot(win, path):
+    """Отладка: сохранить изображение окна в PNG (MOSTIK_SNAPSHOT=путь)."""
+    w, h = win.get_width(), win.get_height()
+    paintable = Gtk.WidgetPaintable.new(win)
+    snap = Gtk.Snapshot()
+    paintable.snapshot(snap, w, h)
+    node = snap.to_node()
+    if node:
+        win.get_native().get_renderer().render_texture(node, None).save_to_png(path)
+
+
+def main():
+    d = Daemon()
+    sharing = bool(args.files or args.text)
+    flags = Gio.ApplicationFlags.NON_UNIQUE if sharing or args.action else Gio.ApplicationFlags.DEFAULT_FLAGS
+    app = Adw.Application(application_id="dev.mostik.App", flags=flags)
+
+    def activate(a):
+        if sharing:
+            ShareWindow(a, d).present()
+            return
+        if a.get_active_window():
+            a.get_active_window().present()
+            return
+        win = Window(a, d)
+        win.present()
+        shot = os.environ.get("MOSTIK_SNAPSHOT")
+        if shot:
+            GLib.timeout_add(2500, lambda: (snapshot(win, shot), a.quit()) and False)
+        if args.action == "files" and args.device:
+            win.pick_files(args.device)
+        elif args.action == "folder":
+            win.pick_folder(args.device)
+    app.connect("activate", activate)
+    return app.run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

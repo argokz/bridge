@@ -77,6 +77,12 @@ class LinkService : Service() {
         nm.createNotificationChannel(NotificationChannel(CH_LINK, "Состояние связи", NotificationManager.IMPORTANCE_MIN))
         nm.createNotificationChannel(NotificationChannel(CH_ALERT, "Поиск телефона, ссылки, сопряжение", NotificationManager.IMPORTANCE_HIGH))
         nm.createNotificationChannel(NotificationChannel(CH_FILES, "Файлы", NotificationManager.IMPORTANCE_LOW))
+        // Короткий баннер без звука и вибрации: заметно, но не навязчиво.
+        runCatching { nm.deleteNotificationChannel("handoff") }
+        nm.createNotificationChannel(NotificationChannel("handoff_banner", "Продолжить с компьютера", NotificationManager.IMPORTANCE_HIGH).apply {
+            setSound(null, null)
+            enableVibration(false)
+        })
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(1, ongoing("Запуск…"), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         } else {
@@ -180,6 +186,7 @@ class LinkService : Service() {
             }
             is Event.Ring -> if (allowed(id, "ring")) withContext(Dispatchers.Main) { ring() }
             is Event.Url -> openUrl(sender, e.url)
+            is Event.Activity -> if (allowed(id, "handoff") || e.url.isEmpty()) handoff(sender, e.url, e.title)
             is Event.NotifAction -> if (notices) NotifService.action(e.key, e.index.toInt())
             is Event.NotifReply -> if (notices) NotifService.reply(e.key, e.index.toInt(), e.text)
             is Event.NotifDismiss -> if (notices) NotifService.dismiss(e.key)
@@ -289,6 +296,20 @@ class LinkService : Service() {
             oldAlarmVol = -1
         }
         nm.cancel(3)
+    }
+
+    /** Handoff: тихое предложение открыть то же, что открыто на ПК. Само исчезает через 15 минут. */
+    private fun handoff(sender: String, url: String, title: String) {
+        if (url.isEmpty()) { nm.cancel(8); return }
+        val host = runCatching { Uri.parse(url).host }.getOrNull().orEmpty().removePrefix("www.")
+        val view = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        nm.notify(8, Notification.Builder(this, "handoff_banner").setSmallIcon(R.drawable.ic)
+            .setContentTitle("Продолжить с «$sender»")
+            .setContentText(title.ifBlank { host })
+            .setSubText(host)
+            .setAutoCancel(true).setOnlyAlertOnce(true).setShowWhen(false)
+            .setTimeoutAfter(15 * 60 * 1000L)
+            .setContentIntent(PendingIntent.getActivity(this, 8, view, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)).build())
     }
 
     private fun openUrl(sender: String, url: String) {

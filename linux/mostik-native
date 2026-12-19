@@ -75,6 +75,8 @@ def handle(m):
     if cmd == "screen":
         call("ShowScreen", "(s)", dev)
         return {"ok": True}
+    if cmd == "activity":
+        return {"ok": True, "sent": call("SetActivity", "(ss)", m.get("url", ""), m.get("title", ""))}
     if cmd == "input":
         call("ShowInput", "(s)", dev)
         return {"ok": True}

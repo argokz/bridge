@@ -160,3 +160,32 @@ chrome.runtime.onMessage.addListener((m, _sender, reply) => {
 chrome.runtime.onStartup.addListener(refresh);
 chrome.runtime.onInstalled.addListener(refresh);
 refresh();
+
+// ───── Handoff: активная вкладка → «Продолжить с ПК» на телефоне/планшете ─────
+// Работает, только если пользователь включил это в окне расширения (право «tabs» выдаётся по запросу).
+let lastActivity = '';
+let activityTimer = 0;
+async function handoffEnabled() {
+  return chrome.permissions.contains({permissions: ['tabs']});
+}
+function scheduleActivity() {
+  clearTimeout(activityTimer);
+  activityTimer = setTimeout(sendActivity, 1500);
+}
+async function sendActivity() {
+  if (!(await handoffEnabled())) return;
+  const [tab] = await chrome.tabs.query({active: true, lastFocusedWindow: true});
+  if (!tab || !/^https?:/.test(tab.url || '') || tab.incognito) return;
+  const key = tab.url + '\n' + tab.title;
+  if (key === lastActivity) return;
+  lastActivity = key;
+  request('activity', {url: tab.url, title: tab.title || tab.url});
+}
+chrome.tabs.onActivated.addListener(scheduleActivity);
+chrome.tabs.onUpdated.addListener((_id, change, tab) => {
+  if (tab.active && (change.url || change.title || change.status === 'complete')) scheduleActivity();
+});
+chrome.windows.onFocusChanged.addListener(id => { if (id !== chrome.windows.WINDOW_ID_NONE) scheduleActivity(); });
+chrome.permissions.onRemoved.addListener(p => {
+  if (p.permissions?.includes('tabs')) { lastActivity = ''; request('activity', {url: '', title: ''}); }
+});

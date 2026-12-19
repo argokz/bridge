@@ -900,6 +900,18 @@ impl Node {
     pub fn desk_scroll(&self, fp: String, dx: f32, dy: f32) -> bool {
         self.send(&fp, Msg::DeskScroll { dx, dy })
     }
+    /// Handoff: сообщить устройствам на связи, что сейчас открыто здесь. Пустая ссылка — снять.
+    /// Возвращает число адресатов.
+    pub fn set_activity(&self, url: String, title: String) -> u32 {
+        if !(url.is_empty() || url.starts_with("https://") || url.starts_with("http://")) || url.len() > 4096 {
+            return 0;
+        }
+        let peers: Vec<String> = self.state().devices.into_iter().filter(|d| d.connected).map(|d| d.id).collect();
+        peers
+            .into_iter()
+            .filter(|fp| self.send(fp, Msg::Activity { url: url.clone(), title: title.chars().take(200).collect() }))
+            .count() as u32
+    }
     /// Трекпад: сдвиг курсора в пикселях экрана ПК.
     pub fn desk_pointer(&self, fp: String, dx: f32, dy: f32) -> bool {
         self.send(&fp, Msg::DeskPointer { dx, dy })
@@ -1315,6 +1327,13 @@ fn dispatch(h: &Hub, l: &Arc<Inner>, cid: u64, m: Msg) {
             dy: dy.clamp(-2000.0, 2000.0),
         }),
         Msg::DeskButton { button, down } if button <= 2 => l.emit(Event::DeskButton { button, down }),
+        Msg::Activity { url, title } => {
+            // Только веб-ссылки и без управляющих символов: открывать будем в браузере.
+            let ok = url.is_empty() || (url.len() <= 4096 && (url.starts_with("https://") || url.starts_with("http://")));
+            if ok && !url.chars().any(char::is_control) {
+                l.emit(Event::Activity { url, title: title.chars().filter(|c| !c.is_control()).take(200).collect() })
+            }
+        }
         Msg::DeskStop => {
             crate::desk::close(l);
             l.emit(Event::DeskStopped)
