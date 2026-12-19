@@ -1,5 +1,7 @@
 //! «Экран устройства»: окно scrcpy с управлением мышью и клавиатурой.
-//! Legacy video only. Never enable network debugging or connect to another ADB host.
+//! Подключение — отладка Android по Wi-Fi (adb tcpip). Если её ещё нет, но устройство
+//! подключено кабелем, включаем её один раз через USB (до перезагрузки устройства).
+//! Доступ получают только ПК, чей ключ ADB устройство уже разрешило.
 use std::{
     path::PathBuf,
     process::Stdio,
@@ -45,14 +47,13 @@ fn norm(s: &str) -> String {
     s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_uppercase()
 }
 
-/// Only an already authorised, connected device can supply video.
+/// Найти устройство: сначала по Wi-Fi, иначе по кабелю (и включить Wi-Fi-отладку). Возвращает serial для scrcpy.
 pub async fn find(addr: &str, model: &str) -> Result<String> {
     if !addr.is_empty() {
         let serial = format!("{addr}:{ADB_PORT}");
         if ready(&serial).await {
             return Ok(serial);
         }
-        // Only reconnects to a device that already trusts this PC's ADB key.
         let _ = run(&["connect", &serial], 5).await;
         if ready(&serial).await {
             return Ok(serial);
@@ -74,8 +75,21 @@ pub async fn find(addr: &str, model: &str) -> Result<String> {
         if list.lines().any(|l| l.contains("unauthorized")) {
             bail!("Разрешите отладку на экране устройства («Разрешить отладку по USB») и повторите.");
         }
-        bail!("Для видео через scrcpy требуется подключённое устройство ADB. Переход через край работает без отладки.");
+        bail!("Нет отладки по Wi-Fi. Подключите устройство кабелем один раз (с включённой «Отладкой по USB») и повторите — дальше будет работать по Wi-Fi до перезагрузки.");
     };
+    if !addr.is_empty() {
+        // Wi-Fi-отладка живёт до перезагрузки устройства; доступ всё равно только для доверенных ключей adb.
+        let _ = run(&["-s", &usb, "tcpip", &ADB_PORT.to_string()], 8).await;
+        let serial = format!("{addr}:{ADB_PORT}");
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let _ = run(&["connect", &serial], 4).await;
+            if ready(&serial).await {
+                return Ok(serial);
+            }
+        }
+    }
+    // Не вышло по Wi-Fi — показываем по кабелю.
     Ok(usb)
 }
 
