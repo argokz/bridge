@@ -37,7 +37,8 @@ fn cert_key(id: &Identity) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'stat
 pub fn transport(client: bool) -> Arc<TransportConfig> {
     let mut t = TransportConfig::default();
     t.max_concurrent_uni_streams(VarInt::from_u32(8));
-    t.max_concurrent_bidi_streams(VarInt::from_u32(4));
+    // Управляющий канал и параллельные запросы к файлам (Nautilus читает папку с картинками разом).
+    t.max_concurrent_bidi_streams(VarInt::from_u32(32));
     t.stream_receive_window(VarInt::from_u32(8 << 20));
     t.receive_window(VarInt::from_u32(32 << 20));
     t.send_window(32 << 20);
