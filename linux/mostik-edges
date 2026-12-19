@@ -505,6 +505,8 @@ class Manager:
                 t.w,t.h=w,h
             if side in self.pending:
                 self.ready[side]=self.pending.pop(side)
+                # The pending interval (2 s) is longer than the ready timeout (1.8 s).
+                t.next_ping=0
                 self.rebuild()
             return
 

@@ -38,6 +38,22 @@ class Edges(unittest.TestCase):
         self.assertIs(manager.ready["left"],t)
         manager.rebuild.assert_called_once()
 
+    def test_ready_session_keeps_pinging(self):
+        manager = edge["Manager"].__new__(edge["Manager"])
+        t = edge["Tablet"]({"id":"x","name":"test"},Mock(),"left")
+        t.send = Mock()
+        manager.active = None
+        manager.failed = False
+        manager.ready = {}
+        manager.pending = {"left":t}
+        manager.targets = {"left":"x"}
+        manager.rebuild = Mock()
+        manager.tick()
+        manager.reply("x",f"ready {t.token} 2800 1840")
+        t.send.reset_mock()
+        manager.tick()
+        t.send.assert_called_once_with("ping","L")
+
     def test_keyboard(self):
         t=edge["Tablet"]({"id":"x","name":"test"},Mock(),"right")
         t.send=Mock()
