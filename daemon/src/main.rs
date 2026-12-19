@@ -40,7 +40,12 @@ struct Desk {
     /// ключ уведомления телефона → (id на рабочем столе, хеш содержимого)
     notifs: HashMap<String, (u32, u64)>,
     notifs_rev: HashMap<u32, (String, Vec<usize>)>,
-    file_notifs: HashMap<u32, PathBuf>,
+    /// Уведомление о принятых файлах → их пути (одно уведомление на пачку).
+    file_notifs: HashMap<u32, Vec<PathBuf>>,
+    /// Текущая пачка приёма: (id уведомления, отправитель, когда пришёл последний файл).
+    recv_batch: Option<(u32, String, std::time::Instant)>,
+    /// Корень альбомов умных папок: такие файлы приходят без всплывающего окна.
+    albums: PathBuf,
     transfers: HashMap<u64, Transfer>,
     /// Открытые окна экрана: id устройства → pid scrcpy.
     screens: HashMap<String, u32>,
@@ -298,6 +303,7 @@ async fn notify(
     urgent: bool,
 ) -> u32 {
     let mut hints: HashMap<&str, zvariant::Value> = HashMap::new();
+    hints.insert("desktop-entry", zvariant::Value::from("dev.mostik"));
     if urgent {
         hints.insert("urgency", zvariant::Value::U8(2));
     }
@@ -565,25 +571,8 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
                 }
             }
             if incoming && ok {
-                let nid = notify(
-                    app,
-                    0,
-                    "document-save-symbolic",
-                    &format!("Получен файл · {sender}"),
-                    &path.as_deref().map_or_else(|| name.clone(), |p| {
-                        let dir = Path::new(p).parent().map(|d| d.display().to_string()).unwrap_or_default();
-                        format!("{name}\nПапка: {dir}")
-                    }),
-                    &["open", "Открыть", "folder", "Показать в папке"],
-                    false,
-                )
-                .await;
                 if let Some(p) = path {
-                    app.d
-                        .lock()
-                        .unwrap()
-                        .file_notifs
-                        .insert(nid, PathBuf::from(p));
+                    received(app, &source, &sender, PathBuf::from(p)).await;
                 }
             } else if ok {
                 notify(
@@ -714,26 +703,19 @@ async fn on_action(app: &Arc<App>, id: u32, key: String) {
         app.node.pair_respond(token, key == "accept");
         return;
     }
-    if let Some(path) = file {
-        if key == "folder" {
-            // Nautilus opens the folder with the file selected; plain xdg-open only shows the folder.
-            let shown = app
-                .dbus
-                .call_method(
-                    Some("org.freedesktop.FileManager1"),
-                    "/org/freedesktop/FileManager1",
-                    Some("org.freedesktop.FileManager1"),
-                    "ShowItems",
-                    &(vec![file_uri(&path)], ""),
-                )
-                .await
-                .is_ok();
-            if !shown {
-                let dir = path.parent().map(Path::to_path_buf).unwrap_or(path);
-                spawn_detached("xdg-open", &[dir.to_string_lossy().as_ref()]);
+    if let Some(paths) = file {
+        // A click on the body ("default") opens a single file; for a batch it shows them in the folder.
+        if key == "open" || (key == "default" && paths.len() == 1) {
+            if let Some(p) = paths.first() {
+                spawn_detached("xdg-open", &[p.to_string_lossy().as_ref()]);
             }
         } else {
-            spawn_detached("xdg-open", &[path.to_string_lossy().as_ref()]);
+            show_in_folder(app, &paths).await;
+        }
+        let mut d = app.d.lock().unwrap();
+        d.file_notifs.remove(&id);
+        if d.recv_batch.as_ref().is_some_and(|b| b.0 == id) {
+            d.recv_batch = None;
         }
         return;
     }
@@ -773,6 +755,63 @@ async fn on_action(app: &Arc<App>, id: u32, key: String) {
     }
 }
 
+/// Принятый файл: одно уведомление на пачку от отправителя, остаётся на экране до действия.
+/// Фото умных папок попадают в ту же пачку, но без всплывающего окна.
+async fn received(app: &App, source: &str, sender: &str, path: PathBuf) {
+    let (replaces, paths, quiet) = {
+        let mut d = app.d.lock().unwrap();
+        let quiet = !d.albums.as_os_str().is_empty() && path.starts_with(&d.albums);
+        let current = d
+            .recv_batch
+            .take()
+            .filter(|(nid, src, at)| src == source && at.elapsed().as_secs() < 30 && d.file_notifs.contains_key(nid));
+        let (replaces, mut paths) = match current {
+            Some((nid, ..)) => (nid, d.file_notifs.remove(&nid).unwrap_or_default()),
+            None => (0, Vec::new()),
+        };
+        paths.push(path);
+        (replaces, paths, quiet)
+    };
+    let name = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir = paths[0].parent().map(|d| d.display().to_string()).unwrap_or_default();
+    let (title, body, actions): (String, String, &[&str]) = if paths.len() == 1 {
+        (format!("Получен файл · {sender}"), format!("{}\nПапка: {dir}", name(&paths[0])),
+            &["default", "Открыть", "open", "Открыть", "folder", "Показать в папке"])
+    } else {
+        let mut list: Vec<String> = paths.iter().rev().take(4).map(name).collect();
+        if paths.len() > 4 {
+            list.push(format!("и ещё {}", paths.len() - 4));
+        }
+        (format!("Получено файлов: {} · {sender}", paths.len()), format!("{}\nПапка: {dir}", list.join(", ")),
+            &["default", "Показать", "folder", "Показать в папке"])
+    };
+    let nid = notify(app, replaces, "document-save-symbolic", &title, &body, actions, !quiet).await;
+    let mut d = app.d.lock().unwrap();
+    d.file_notifs.insert(nid, paths);
+    d.recv_batch = Some((nid, source.to_owned(), std::time::Instant::now()));
+}
+
+/// Nautilus с выделенными файлами; без FileManager1 — просто папка.
+async fn show_in_folder(app: &App, paths: &[PathBuf]) {
+    let uris: Vec<String> = paths.iter().map(|p| file_uri(p)).collect();
+    let shown = app
+        .dbus
+        .call_method(
+            Some("org.freedesktop.FileManager1"),
+            "/org/freedesktop/FileManager1",
+            Some("org.freedesktop.FileManager1"),
+            "ShowItems",
+            &(uris, ""),
+        )
+        .await
+        .is_ok();
+    if !shown {
+        if let Some(dir) = paths.first().and_then(|p| p.parent()) {
+            spawn_detached("xdg-open", &[dir.to_string_lossy().as_ref()]);
+        }
+    }
+}
+
 /// file:// URI with percent-encoding (Cyrillic and spaces in «Загрузки/Мостик/…»).
 fn file_uri(path: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
@@ -796,6 +835,9 @@ fn on_closed(app: &App, id: u32, reason: u32) {
     let key = {
         let mut d = app.d.lock().unwrap();
         d.file_notifs.remove(&id);
+        if d.recv_batch.as_ref().is_some_and(|b| b.0 == id) {
+            d.recv_batch = None;
+        }
         match d.notifs_rev.remove(&id) {
             Some((k, _)) => {
                 d.notifs.remove(&k);
@@ -884,6 +926,7 @@ async fn main() -> Result<()> {
         d: Mutex::new(Desk {
             state: node.state(),
             handoff_off: load_desktop(),
+            albums: xdg_dir(&home, "XDG_PICTURES_DIR", "Pictures").join("Мостик"),
             edges: load_edges(&node.state()),
             edge_input: std::fs::read(desktop_path()).ok()
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
