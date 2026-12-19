@@ -11,6 +11,8 @@ name = "mostik_core"
 default = []
 ffi = ["dep:uniffi"]
 cli = ["ffi", "uniffi/cli"]
+# Локальный WebDAV-шлюз к файлам устройств (ПК: Nautilus, Finder). Android не нужен.
+dav = ["dep:dav-server", "dep:hyper", "dep:hyper-util", "dep:futures-util"]
 
 [[bin]]
 name = "uniffi-bindgen"
@@ -37,6 +39,10 @@ serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "fs", "io-util"] }
 uniffi = { version = "0.33", optional = true }
+dav-server = { version = "0.12", default-features = false, optional = true }
+hyper = { version = "1", features = ["server", "http1"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"], optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.15"

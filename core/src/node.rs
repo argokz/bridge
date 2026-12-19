@@ -10,7 +10,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         Arc, Mutex, RwLock,
     },
     time::Duration,
@@ -53,6 +53,9 @@ struct Record {
     /// Автобуфер: всё, что копируется здесь, сразу уходит этому устройству.
     #[serde(default)]
     autoclip: bool,
+    /// Доступ этого устройства к моим файлам (fs::OFF/READ/WRITE).
+    #[serde(default)]
+    files: u8,
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Book {
@@ -131,6 +134,10 @@ pub(crate) struct Peer {
     pub conn_id: u64,
     shelf: bool,
     edge: bool,
+    /// Сосед понимает запросы к файлам (протокол mostik/8).
+    pub files: bool,
+    /// Доступ к файлам соседа, который он дал нам.
+    pub remote_files: u8,
     pub conn: Connection,
     pub tx: mpsc::Sender<Msg>,
     battery: i32,
@@ -149,6 +156,9 @@ pub(crate) struct Inner {
     pub dir: RwLock<PathBuf>,
     /// Корень альбомов умных папок для этого отправителя (если задан в Config).
     pub albums: Option<PathBuf>,
+    /// Доступ соседа к моим файлам и открытая папка (общая для всех пар).
+    pub share: AtomicU8,
+    pub share_root: Arc<RwLock<Option<PathBuf>>>,
     pub st: Mutex<St>,
     events: Arc<dyn Events>,
     ids: Arc<AtomicU64>,
@@ -164,6 +174,8 @@ impl Inner {
             fp: r.fp.clone(),
             outbox: Path::new(&h.cfg.data_dir).join("outbox").join(&r.fp),
             albums,
+            share: AtomicU8::new(r.files.min(crate::fs::WRITE)),
+            share_root: h.share_root.clone(),
             dir: RwLock::new(dir),
             st: Mutex::default(),
             events: h.events.clone(),
@@ -187,6 +199,14 @@ impl Inner {
             .peer
             .as_ref()
             .is_some_and(|p| p.tx.try_send(m).is_ok())
+    }
+    /// Сообщить соседу, какой доступ к моим файлам у него сейчас есть.
+    pub fn offer_files(&self) {
+        let mode = if self.share_root.read().unwrap().is_some() { self.share.load(Ordering::Acquire) } else { crate::fs::OFF };
+        let st = self.st.lock().unwrap();
+        if let Some(p) = st.peer.as_ref().filter(|p| p.files) {
+            let _ = p.tx.try_send(Msg::FilesOffer { mode });
+        }
     }
     pub fn send_on(&self, cid: u64, m: Msg) -> bool {
         self.st
@@ -230,6 +250,8 @@ struct Hub {
     ids: Arc<AtomicU64>,
     send_slots: Arc<Semaphore>,
     receive_slots: Arc<Semaphore>,
+    /// Папка, которую это устройство открывает соседям (на Android — память устройства).
+    share_root: Arc<RwLock<Option<PathBuf>>>,
     kick: Notify,
     stop: AtomicBool,
     scan: AtomicBool,
@@ -320,6 +342,8 @@ impl Hub {
                 paired: true,
                 favorite: r.favorite,
                 autoclip: r.autoclip,
+                files: r.files,
+                remote_files: p.filter(|p| p.files).map_or(0, |p| p.remote_files),
                 shelf: p.is_some_and(|p| p.shelf),
                 battery: p.map_or(-1, |p| p.battery),
                 charging: p.is_some_and(|p| p.charging),
@@ -415,6 +439,18 @@ pub struct Node {
     rt: Mutex<Option<Runtime>>,
 }
 impl Node {
+    /// Рантайм узла (для служб рядом с ним, например WebDAV-шлюза).
+    pub fn runtime_handle(&self) -> Handle {
+        self.h.handle.clone()
+    }
+    /// Файлы сопряжённого устройства (для WebDAV-шлюза и тестов).
+    pub fn remote_files(&self, fp: &str) -> Option<crate::fs::Remote> {
+        self.h.link(fp).map(|l| crate::fs::Remote { l })
+    }
+    /// Сопряжённые устройства, открывшие мне файлы: (отпечаток, имя).
+    pub fn file_peers(&self) -> Vec<(String, String)> {
+        self.h.state().devices.into_iter().filter(|d| d.paired && d.remote_files > 0).map(|d| (d.id, d.name)).collect()
+    }
     pub fn start(
         role: Role,
         cfg: Config,
@@ -462,6 +498,7 @@ impl Node {
             ids: Arc::new(AtomicU64::new(1)),
             send_slots: Arc::new(Semaphore::new(4)),
             receive_slots: Arc::new(Semaphore::new(4)),
+            share_root: Arc::default(),
             kick: Notify::new(),
             stop: AtomicBool::new(false),
             scan: AtomicBool::new(true),
@@ -675,6 +712,39 @@ impl Node {
         drop(g);
         self.h.emit();
         true
+    }
+    /// Доступ устройства к моим файлам: 0 — нет, 1 — просмотр, 2 — просмотр и изменение.
+    pub fn set_file_share(&self, fp: String, mode: u8) -> bool {
+        let mode = mode.min(crate::fs::WRITE);
+        let mut g = self.h.registry.lock().unwrap();
+        let Some(r) = g.book.records.get_mut(&fp) else {
+            return false;
+        };
+        let old = r.files;
+        r.files = mode;
+        if g.book.save(&self.h.cfg).is_err() {
+            g.book.records.get_mut(&fp).unwrap().files = old;
+            return false;
+        }
+        let link = g.links.get(&fp).cloned();
+        drop(g);
+        if let Some(l) = link {
+            l.share.store(mode, Ordering::Release);
+            l.offer_files();
+        }
+        self.h.emit();
+        true
+    }
+    /// Папка, которую это устройство открывает соседям ("" — ничего не открывать).
+    /// На Android — общая память после разрешения «Доступ ко всем файлам».
+    pub fn set_share_root(&self, path: String) {
+        let root = (!path.is_empty()).then(|| PathBuf::from(path)).filter(|p| p.is_dir());
+        *self.h.share_root.write().unwrap() = root;
+        let links: Vec<_> = self.h.registry.lock().unwrap().links.values().cloned().collect();
+        for l in links {
+            l.offer_files();
+        }
+        self.h.emit();
     }
     pub fn set_autoclip(&self, fp: String, value: bool) -> bool {
         let mut g = self.h.registry.lock().unwrap();
@@ -1185,6 +1255,7 @@ fn dial(h: &Arc<Hub>, fp: String, name: String, addr: SocketAddr, pair: bool) ->
                 dial: true,
                 favorite: false,
                 autoclip: false,
+                files: 0,
                 folder: String::new(),
             };
             session(h.clone(), c, s, r, record, pair).await
@@ -1226,6 +1297,7 @@ async fn session(
             rec.folder = old.folder.clone();
             rec.favorite = old.favorite;
             rec.autoclip = old.autoclip;
+            rec.files = old.files;
             rec.name = old.name.clone();
             if pair && g.links[&fp].st.lock().unwrap().peer.is_some() {
                 bail!("Уже подключено")
@@ -1256,8 +1328,10 @@ async fn session(
             .and_then(|v| v.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
         let protocol = negotiated.as_ref().and_then(|d| d.protocol.as_deref());
         st.peer = Some(Peer {
-            shelf: matches!(protocol, Some(tls::SHELF | tls::EDGE)),
-            edge: protocol == Some(tls::EDGE),
+            shelf: matches!(protocol, Some(tls::SHELF | tls::EDGE | tls::FILES)),
+            edge: matches!(protocol, Some(tls::EDGE | tls::FILES)),
+            files: protocol == Some(tls::FILES),
+            remote_files: 0,
             conn_id: cid,
             conn: c.clone(),
             tx,
@@ -1280,6 +1354,8 @@ async fn session(
         let _ = s.finish();
     });
     let uni = tokio::spawn(files::accept_loop(l.clone(), c.clone(), cid));
+    let fs_serve = tokio::spawn(crate::fs::serve_loop(l.clone(), c.clone(), cid));
+    l.offer_files();
     h.emit();
     h.flush_notes(&l);
     files::resume_jobs(&l);
@@ -1306,6 +1382,7 @@ async fn session(
     }
     drain.abort();
     uni.abort();
+    fs_serve.abort();
     writer.abort();
     c.close(0u32.into(), b"done");
     {
@@ -1326,6 +1403,12 @@ fn dispatch(h: &Hub, l: &Arc<Inner>, cid: u64, m: Msg) {
             if l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.edge && p.conn_id == cid) {
                 l.emit(Event::Edge { packet });
             }
+        }
+        Msg::FilesOffer { mode } => {
+            if let Some(p) = l.st.lock().unwrap().peer.as_mut().filter(|p| p.conn_id == cid && p.files) {
+                p.remote_files = mode.min(crate::fs::WRITE);
+            }
+            h.emit();
         }
         Msg::Battery { level, charging } => {
             if let Some(p) = l.st.lock().unwrap().peer.as_mut() {

@@ -62,6 +62,8 @@ struct App {
     d: Mutex<Desk>,
     /// «Экран компьютера» на устройствах: id устройства → сеанс GNOME.
     shares: tokio::sync::Mutex<HashMap<String, share::Session>>,
+    /// Локальный WebDAV-шлюз: файлы устройств в Nautilus.
+    dav: Option<mostik_core::dav::Gateway>,
 }
 
 struct Fwd(mpsc::Sender<(String, Event)>);
@@ -121,6 +123,14 @@ impl Daemon {
     }
     async fn send_clip_image(&self, id: String, mime: String, data: Vec<u8>) -> bool {
         self.app.node.send_clip_image(id, mime, data)
+    }
+    /// Открыть файлы устройства в Nautilus (WebDAV через gvfs).
+    async fn open_files(&self, id: String) -> bool {
+        let Some(uri) = files_uri(&self.app, &id) else {
+            return false;
+        };
+        spawn_detached("gio", &["open", &uri]);
+        true
     }
     /// Открыть экран устройства в окне (scrcpy). Ошибки показываются уведомлением.
     async fn show_screen(&self, id: String) {
@@ -266,7 +276,8 @@ fn state_json(app: &App) -> Value {
     let d = app.d.lock().unwrap();
     let s = &d.state;
     json!({
-        "local_id":app.node.fingerprint(), "devices":s.devices,"searching":s.searching,"folder":s.download_dir,
+        "local_id":app.node.fingerprint(), "devices":s.devices,
+        "files": s.devices.iter().filter(|x| x.remote_files > 0).filter_map(|x| files_uri(app, &x.id).map(|u| (x.id.clone(), u))).collect::<HashMap<_, _>>(),"searching":s.searching,"folder":s.download_dir,
         "pending":s.pairing_code.as_ref().map(|c|json!({"name":s.pairing_name,"code":c,"token":s.request_id})),
         "cameras": d.screens.iter().filter(|(k, p)| k.starts_with("camera:") && alive(**p)).map(|(k, _)| &k[7..]).collect::<Vec<_>>(),
         "camera_ready": screen::camera_sink().is_some(),
@@ -408,6 +419,7 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
                 d.state = state;
                 (code_now, old)
             };
+            sync_bookmarks(app);
             if old_notif != 0 {
                 let _ = app.notif.close_notification(old_notif).await;
             }
@@ -602,7 +614,7 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
         Event::NotifAction { .. }
         | Event::NotifReply { .. }
         | Event::NotifDismiss { .. }
-        | Event::Edge { .. } | Event::NeedIcon { .. } => {}
+        | Event::Edge { .. } | Event::FsChanged { .. } | Event::NeedIcon { .. } => {}
     }
 }
 
@@ -812,6 +824,66 @@ async fn show_in_folder(app: &App, paths: &[PathBuf]) {
     }
 }
 
+const DAV_PORT: u16 = 47822;
+
+/// Секретный префикс путей шлюза. Хранится, чтобы закладки Nautilus жили между перезапусками.
+fn dav_token() -> anyhow::Result<String> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let path = desktop_path().with_file_name("dav-token");
+    if let Ok(t) = std::fs::read_to_string(&path) {
+        let t = t.trim().to_owned();
+        if t.len() >= 32 && t.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Ok(t);
+        }
+    }
+    let mut raw = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut raw)?;
+    let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
+    std::io::Write::write_all(&mut f, token.as_bytes())?;
+    Ok(token)
+}
+
+/// dav://127.0.0.1:порт/префикс/устройство/ — если устройство открыло мне файлы.
+fn files_uri(app: &App, id: &str) -> Option<String> {
+    let dav = app.dav.as_ref()?;
+    app.node.state().devices.iter().find(|d| d.id == id && d.paired && d.remote_files > 0)?;
+    Some(dav.device_uri(id, "dav"))
+}
+
+/// Закладки Nautilus «Мостик · имя» для устройств, открывших файлы.
+/// Отключённое устройство сохраняет закладку; закрывшее доступ или отвязанное — теряет.
+fn sync_bookmarks(app: &App) {
+    let Some(dav) = app.dav.as_ref() else { return };
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return };
+    let path = home.join(".config/gtk-3.0/bookmarks");
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let marker = format!("/{}/", dav.token);
+    let had: std::collections::HashSet<String> = old
+        .lines()
+        .filter_map(|l| l.split_once(&marker).map(|(_, rest)| rest.chars().take(16).collect()))
+        .collect();
+    let mut lines: Vec<String> = old.lines().filter(|l| !l.contains(&marker)).map(str::to_owned).collect();
+    for d in app.node.state().devices.iter().filter(|d| d.paired) {
+        let short: String = d.id.chars().take(16).collect();
+        let keep = if d.connected { d.remote_files > 0 } else { had.contains(&short) };
+        if keep {
+            lines.push(format!("{} Мостик · {}", dav.device_uri(&d.id, "dav"), d.name.replace('\n', " ")));
+        }
+    }
+    let mut new = lines.join("\n");
+    if !new.is_empty() {
+        new.push('\n');
+    }
+    if new != old {
+        let _ = std::fs::create_dir_all(path.parent().unwrap());
+        let tmp = path.with_extension("mostik-tmp");
+        if std::fs::write(&tmp, &new).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
+            eprintln!("закладки Nautilus не обновлены");
+        }
+    }
+}
+
 /// file:// URI with percent-encoding (Cyrillic and spaces in «Загрузки/Мостик/…»).
 fn file_uri(path: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
@@ -934,7 +1006,12 @@ async fn main() -> Result<()> {
             ..Default::default()
         }),
         shares: tokio::sync::Mutex::new(HashMap::new()),
+        dav: dav_token()
+            .and_then(|t| mostik_core::dav::start(node.clone(), DAV_PORT, t))
+            .map_err(|e| eprintln!("файлы устройств: {e:#}"))
+            .ok(),
     });
+    sync_bookmarks(&app);
     let a = app.clone();
     tokio::spawn(async move { share_watch(a).await });
     dbus.object_server()

@@ -119,6 +119,7 @@ class LinkService : Service() {
             return
         }
         Core.node = node
+        DeviceFiles.apply(this)
         AutoClip.watch(this, scope)
         scope.launch {
             for ((id, e) in events) runCatching { handle(id, e) }.onFailure {
@@ -172,6 +173,7 @@ class LinkService : Service() {
         val notices = allowed(id, "notices")
         when (e) {
             is Event.Edge -> withContext(Dispatchers.Main) { edgeCursor.receive(id,e.packet) }
+            is Event.FsChanged -> DeviceFiles.changed(this, e.path)
             is Event.ShelfChanged -> Core.refreshShelf(this, node)
             is Event.State -> onState(node.state())
             is Event.Error -> Core.error.value = e.message
