@@ -1,0 +1,546 @@
+#!/usr/bin/python3
+"""GNOME edge input and URI drops. Input is read only during a Mutter capture."""
+import contextlib
+import ctypes as C
+import json
+import os
+import secrets
+import signal
+import subprocess
+import sys
+import time
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+os.environ["GDK_BACKEND"] = "x11"
+from gi.repository import Gio, GLib, Gtk, Gdk
+
+BUS = "dev.mostik.Daemon"
+CAP = "org.gnome.Mutter.InputCapture"
+SIDES = {"left":"L", "right":"R", "top":"T", "bottom":"B"}
+
+def log(message):
+    print("Мостик · границы:", message, file=sys.stderr, flush=True)
+
+def notify(message):
+    log(message)
+    with contextlib.suppress(OSError):
+        subprocess.Popen(["notify-send", "-a", "Мостик", "Мостик · переход", message])
+
+def segments(zones, side):
+    """Subtract adjacent monitors and leave hot corners unobstructed."""
+    vertical = side in ("left", "right")
+    for w,h,x,y in zones:
+        axis = (x if side=="left" else x+w) if vertical else (y if side=="top" else y+h)
+        start, length = (y,h) if vertical else (x,w)
+        parts = [(start, start+length)]
+        for ow,oh,ox,oy in zones:
+            near = {"left":ox+ow,"right":ox,"top":oy+oh,"bottom":oy}[side]
+            if near != axis:
+                continue
+            a,b = (oy,oy+oh) if vertical else (ox,ox+ow)
+            parts = [(u,v) for i,j in parts for u,v in ((i,min(j,a)),(max(i,b),j)) if v>u]
+        for a,b in parts:
+            if b-a > 96:
+                yield (axis,a+32,axis,b-33) if vertical else (a+32,axis,b-33,axis)
+
+def key_text(code, keys):
+    # XKB group and modifiers from the current layout, without observing desktop keystrokes.
+    keymap = Gdk.Keymap.get_for_display(Gdk.Display.get_default())
+    state = int(keymap.get_modifier_state()) & int(Gdk.ModifierType.LOCK_MASK)
+    if keys.intersection({42,54}):
+        state |= int(Gdk.ModifierType.SHIFT_MASK)
+    group = (int(Gdk.get_default_root_window().get_pointer().mask) >> 13) & 3
+    result = keymap.translate_keyboard_state(code+8,Gdk.ModifierType(state),group)
+    return Gdk.keyval_to_unicode(result.keyval) if result[0] else 0
+
+
+class Tablet:
+    def __init__(self, device, proxy, side):
+        self.id, self.side = device["id"], side
+        self.name = device["name"]
+        self.proxy = proxy
+        self.token = secrets.token_hex(8)
+        self.keys = set()
+        self.buttons = 0
+        self.x = self.y = self.w = self.h = 0
+        self.ack = self.next_ping = self.next_move = 0
+        self.dirty = False
+
+    def send(self, action, *values):
+        packet = " ".join(map(str,(action,self.token,*values)))
+        self.proxy.call("EdgeSend",GLib.Variant("(ss)",(self.id,packet)),
+                        Gio.DBusCallFlags.NO_AUTO_START,1000,None,None)
+
+    def key(self, code, pressed):
+        if not pressed:
+            self.keys.discard(code)
+            return
+        self.keys.add(code)
+        if code not in (29,42,54,97,56,100,125,126):
+            self.send("key",code,key_text(code,self.keys),int(bool(self.keys.intersection({29,97}))))
+
+    def flush(self):
+        if self.dirty:
+            self.send("move",int(self.x),int(self.y))
+            self.dirty = False
+
+    def button(self, code, down):
+        self.flush()
+        if code == 272:
+            self.buttons = int(down)
+            self.send("down" if down else "up",int(self.x),int(self.y))
+        elif code == 273 and down:
+            self.send("back",int(self.x),int(self.y))
+
+    def scroll(self, dx, dy):
+        if dy:
+            self.send("scroll",int(self.x),int(self.y),int(max(-450,min(450,-dy*190))))
+
+    def enter(self, rect, pos):
+        self.send("enter")
+        x,y,r,b = rect
+        if self.side in ("left","right"):
+            self.x = self.w-5 if self.side=="left" else 4
+            self.y = (pos[1]-y)/(b-y)*(self.h-1)
+        else:
+            self.y = self.h-5 if self.side=="top" else 4
+            self.x = (pos[0]-x)/(r-x)*(self.w-1)
+        self.motion(0,0)
+
+    def motion(self, dx, dy):
+        x,y = self.x+dx,self.y+dy
+        if not self.buttons and {"right":x<0, "left":x>=self.w,
+                                 "top":y>=self.h,"bottom":y<0}[self.side]:
+            return False
+        self.x,self.y = max(0,min(self.w-1,x)), max(0,min(self.h-1,y))
+        self.dirty = True
+        if time.monotonic() >= self.next_move:
+            self.flush()
+            self.next_move = time.monotonic()+.012
+        return True
+
+    def return_point(self, rect):
+        x,y,r,b = rect
+        if self.side in ("left","right"):
+            return (x+(16 if self.side=="left" else -16),y+(b-y)*self.y/(self.h-1))
+        return (x+(r-x)*self.x/(self.w-1),y+(16 if self.side=="top" else -16))
+
+    def leave(self):
+        self.dirty=False
+        self.keys.clear()
+        self.buttons=0
+        self.send("leave")
+
+    def close(self):
+        self.send("bye")
+
+
+class Receiver:
+    """Typed subset of libei's public receiver API. No system input device access."""
+    def __init__(self, fd, handler):
+        lib = C.CDLL("libei.so.1")
+        ptr,integer,real = C.c_void_p,C.c_int,C.c_double
+        def api(name,result,*args):
+            f = getattr(lib,"ei_"+name)
+            f.argtypes=list(args)
+            f.restype=result
+            setattr(self,name,f)
+        api("new_receiver",ptr,ptr)
+        api("configure_name",None,ptr,C.c_char_p)
+        api("setup_backend_fd",integer,ptr,integer)
+        api("dispatch",None,ptr)
+        api("get_event",ptr,ptr)
+        api("get_fd",integer,ptr)
+        api("unref",ptr,ptr)
+        api("event_unref",ptr,ptr)
+        api("event_get_type",integer,ptr)
+        api("event_get_seat",ptr,ptr)
+        api("seat_bind_capabilities",None,ptr)
+        for name in ("pointer_get_dx","pointer_get_dy","scroll_get_dx","scroll_get_dy"):
+            api("event_"+name,real,ptr)
+        for name in ("button_get_button","keyboard_get_key","scroll_get_discrete_dx","scroll_get_discrete_dy"):
+            api("event_"+name,integer,ptr)
+        for name in ("button_get_is_press","keyboard_get_key_is_press"):
+            api("event_"+name,C.c_bool,ptr)
+        self.handler=handler
+        self.ctx=self.new_receiver(None)
+        self.configure_name(self.ctx,b"Mostik")
+        if self.setup_backend_fd(self.ctx,fd):
+            self.unref(self.ctx)
+            raise OSError("libei: EIS недоступен")
+        self.watch=GLib.io_add_watch(self.get_fd(self.ctx),GLib.PRIORITY_DEFAULT,
+                                     GLib.IO_IN|GLib.IO_HUP|GLib.IO_ERR,self.events)
+
+    def events(self, fd, flags):
+        self.dispatch(self.ctx)
+        while (e:=self.get_event(self.ctx)):
+            try:
+                kind=self.event_get_type(e)
+                if kind==3:  # EI_EVENT_SEAT_ADDED
+                    self.seat_bind_capabilities(self.event_get_seat(e),1,4,16,32,0)
+                elif kind==2:
+                    self.handler(2,0,0)
+                elif kind==300:
+                    self.handler(kind,self.event_pointer_get_dx(e),self.event_pointer_get_dy(e))
+                elif kind==500:
+                    self.handler(kind,self.event_button_get_button(e),self.event_button_get_is_press(e))
+                elif kind==600:
+                    self.handler(kind,self.event_scroll_get_dx(e)/15,self.event_scroll_get_dy(e)/15)
+                elif kind==603:
+                    self.handler(kind,self.event_scroll_get_discrete_dx(e)/120,self.event_scroll_get_discrete_dy(e)/120)
+                elif kind==700:
+                    self.handler(kind,self.event_keyboard_get_key(e),self.event_keyboard_get_key_is_press(e))
+            finally:
+                self.event_unref(e)
+        if flags & (GLib.IO_HUP|GLib.IO_ERR):
+            self.watch=0
+            self.handler(2,0,0)
+            return False
+        return True
+
+    def close(self):
+        if self.watch:
+            GLib.source_remove(self.watch)
+        self.unref(self.ctx)
+
+class DropStrip(Gtk.Window):
+    """A native URI-list destination. Only an explicit drop is allowed to enqueue files."""
+    def __init__(self, owner, peer, side, rect):
+        super().__init__(type=Gtk.WindowType.POPUP)
+        self.owner,self.peer,self.side,self.rect=owner,peer,side,rect
+        self.set_accept_focus(False)
+        self.set_focus_on_map(False)
+        self.set_keep_above(True)
+        self.set_skip_taskbar_hint(True)
+        self.set_title("Мостик · "+peer["name"])
+        self.label=Gtk.Label(label={"left":"← ", "right":"→ ", "bottom":"↓ ", "top":"↑ "}[side]+peer["name"])
+        self.label.set_angle(90 if side in ("left","right") else 0)
+        self.label.set_no_show_all(True)
+        self.add(self.label)
+        style=Gtk.CssProvider()
+        style.load_from_data(b"window, label { background-color: #00766a; color: white; font-weight: bold; }")
+        for widget in (self,self.label):
+            widget.get_style_context().add_provider(style,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.add_events(Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+        self.connect("enter-notify-event", self.approach)
+        self.connect("leave-notify-event", lambda *_: self.owner.disarm())
+        self.drag_dest_set(Gtk.DestDefaults.ALL,[],Gdk.DragAction.COPY)
+        self.drag_dest_add_uri_targets()
+        self.connect("drag-motion",self.hover)
+        self.connect("drag-leave",self.leave)
+        self.connect("drag-data-received",self.drop_files)
+        self.place(False)
+        self.show()
+
+    def place(self, expanded):
+        x,y,r,b=self.rect
+        width=62 if expanded else 5
+        if self.side in ("left","right"):
+            w,h=width,b-y+1
+        else:
+            w,h=r-x+1,width
+        if self.side=="right": x-=w
+        if self.side=="bottom": y-=h
+        self.label.set_visible(expanded)
+        self.props.opacity = 0.96 if expanded else 0.34
+        self.set_size_request(w,h)
+        self.resize(w,h)
+        self.move(x,y)
+
+    def approach(self, widget, event):
+        # Wayland sends drag-motion instead of pointer enter during a file drag.
+        if not int(event.state) & 0x1f00:
+            self.owner.arm(self.side)
+        return False
+
+    def hover(self,widget,context,x,y,stamp):
+        self.owner.drag_until=time.monotonic()+.5
+        if self.owner.active:
+            self.owner.release()
+        self.owner.disarm()
+        self.place(True)
+        return False
+
+    def leave(self,*args):
+        self.owner.drag_until=time.monotonic()+.3
+        self.place(False)
+
+    def drop_files(self,widget,context,x,y,data,kind,stamp):
+        paths=[Gio.File.new_for_uri(uri).get_path() for uri in data.get_uris() or ()]
+        paths=[p for p in paths if p and os.path.isfile(p)]
+        count=0
+        if paths and self.owner.targets.get(self.side)==self.peer["id"]:
+            try:
+                count=self.owner.proxy.call_sync("SendFiles",GLib.Variant("(sas)",(self.peer["id"],paths)),
+                    Gio.DBusCallFlags.NONE,5000,None).unpack()[0]
+            except GLib.Error as e:
+                log(e.message)
+        self.leave()
+        notify(f'{self.peer["name"]} · в очереди {count} из {len(paths)}' if count else "Перетащите доступные локальные файлы")
+
+
+class Manager:
+    def __init__(self):
+        self.bus=Gio.bus_get_sync(Gio.BusType.SESSION)
+        self.proxy=Gio.DBusProxy.new_sync(self.bus,Gio.DBusProxyFlags.DO_NOT_AUTO_START,None,
+                                         BUS,"/dev/mostik/Daemon",BUS+"1",None)
+        self.state={}
+        self.peers={}
+        self.targets={}
+        self.ready={}
+        self.pending={}
+        self.strips=[]
+        self.active=None
+        self.path=None
+        self.receiver=None
+        self.subscription=None
+        self.rect=None
+        self.armed=False
+        self.drag_until=0
+        self.locked=False
+        self.failed=False
+        self.pause_until=0
+        self.proxy.connect("g-signal",self.signal)
+        self.proxy.connect("notify::g-name-owner",lambda *_: Gtk.main_quit())
+        self.bus.signal_subscribe("org.gnome.ScreenSaver","org.gnome.ScreenSaver","ActiveChanged",
+            "/org/gnome/ScreenSaver",None,Gio.DBusSignalFlags.NONE,self.screen_lock)
+        self.locked=self.bus.call_sync("org.gnome.ScreenSaver","/org/gnome/ScreenSaver","org.gnome.ScreenSaver",
+            "GetActive",None,None,0,1500).unpack()[0]
+        self.update(json.loads(self.proxy.GetState()))
+        GLib.timeout_add(150,self.tick)
+
+    def signal(self,proxy,sender,name,params):
+        if name=="EdgeReply":
+            self.reply(*params.unpack())
+        if name=="StateChanged":
+            self.update(json.loads(params.unpack()[0]))
+
+    def screen_lock(self,bus,sender,path,iface,name,data):
+        self.locked=data.unpack()[0]
+        self.update(self.state)
+
+    def update(self,s):
+        self.state=s
+        devices={d["id"]:d for d in s["devices"] if d["paired"] and d["connected"]}
+        edges={k:v for k,v in s.get("edges",{}).items() if k in SIDES and v in devices} if s.get("edge_input") and not self.locked else {}
+        if edges==self.targets and all(self.peers[v]["addr"]==devices[v]["addr"] for v in edges.values()):
+            return
+        self.stop()
+        self.peers=devices
+        self.targets=edges
+        self.failed=False
+        self.pending={side:Tablet(devices[fp],self.proxy,side) for side,fp in edges.items()}
+        if edges:
+            self.rebuild()
+
+    def stop(self):
+        self.clear_capture()
+        for t in list(self.ready.values())+list(self.pending.values()):
+            t.close()
+        self.ready.clear()
+        self.pending.clear()
+        self.targets={}
+
+    def call(self,method,signature=None,values=()):
+        params=GLib.Variant(signature,values) if signature else None
+        return self.bus.call_sync(CAP,self.path,CAP+".Session",method,params,None,0,1500).unpack()
+
+    def clear_capture(self):
+        self.release()
+        self.armed=False
+        for strip in self.strips:
+            strip.destroy()
+        self.strips.clear()
+        if self.subscription:
+            self.bus.signal_unsubscribe(self.subscription)
+            self.subscription=None
+        if self.path:
+            with contextlib.suppress(GLib.Error):
+                self.call("Close")
+            self.path=None
+        if self.receiver:
+            self.receiver.close()
+            self.receiver=None
+
+    def rebuild(self):
+        self.clear_capture()
+        if not self.targets or self.failed:
+            return False
+        try:
+            self.path=self.bus.call_sync(CAP,"/org/gnome/Mutter/InputCapture",CAP,"CreateSession",
+                GLib.Variant("(u)",(3,)),None,0,1500).unpack()[0]
+            self.subscription=self.bus.signal_subscribe(CAP,CAP+".Session",None,self.path,None,0,self.capture_signal)
+            serial,zones=self.call("GetZones")
+            self.barriers={}
+            for side,fp in self.targets.items():
+                for rect in segments(zones,side):
+                    self.strips.append(DropStrip(self,self.peers[fp],side,rect))
+                    if side in self.ready:
+                        key,=self.call("AddBarrier","(u(iiii))",(serial,rect))
+                        self.barriers[key]=(side,rect)
+            if self.ready:
+                reply,fds=self.bus.call_with_unix_fd_list_sync(CAP,self.path,CAP+".Session","ConnectToEIS",
+                    None,None,0,1500,None,None)
+                self.receiver=Receiver(fds.get(reply.unpack()[0]),self.event)
+                log("Готово: "+", ".join(self.ready))
+        except Exception as e:
+            self.failed=True
+            self.clear_capture()
+            notify("Не удалось подключить ввод GNOME: "+str(e))
+        return False
+
+    def arm(self, side):
+        if self.armed or side not in self.ready or not self.path or self.active:
+            return
+        try:
+            # Mutter keeps the registered barriers across Disable/Enable cycles.
+            self.call("Enable")
+            self.armed=True
+        except GLib.Error as e:
+            log(e.message)
+            GLib.idle_add(self.rebuild)
+
+    def disarm(self):
+        if self.armed and not self.active:
+            self.armed=False
+            with contextlib.suppress(GLib.Error):
+                self.call("Disable")
+
+    def capture_signal(self,bus,sender,path,iface,name,data):
+        if path!=self.path:
+            return
+        if name=="Activated":
+            key,_,pos=data.unpack()
+            side,self.rect=self.barriers.get(key,(None,None))
+            self.active=self.ready.get(side)
+            try:
+                if not self.active or self.drag_until>time.monotonic() or self.pause_until>time.monotonic():
+                    self.release(original=pos)
+                    return
+                self.active.enter(self.rect,pos)
+                log("Ввод на планшете")
+            except OSError as e:
+                log(str(e))
+                self.release()
+        elif name=="Deactivated" and self.active:
+            self.active.leave()
+            self.active=None
+        elif name in ("ZonesChanged","Disabled","Closed"):
+            GLib.idle_add(self.rebuild)
+
+    def release(self,original=None):
+        t,self.active=self.active,None
+        if not t and not original:
+            return
+        if t:
+            t.leave()
+        point=original or t.return_point(self.rect)
+        try:
+            self.call("Release","(a{sv})",({"cursor_position":GLib.Variant("(dd)",point)},))
+        except GLib.Error:
+            with contextlib.suppress(GLib.Error):
+                self.call("Disable")
+        self.disarm()
+        self.pause_until=time.monotonic()+.2
+        log("Ввод на ПК")
+
+    def event(self,kind,a,b):
+        if kind==2:
+            GLib.idle_add(self.rebuild)
+            return
+        t=self.active
+        if not t:
+            return
+        try:
+            if kind==300:
+                if not t.motion(a,b):
+                    self.release()
+                elif t.dirty and not getattr(self,"flush_id",0):
+                    self.flush_id=GLib.timeout_add(13,self.flush_motion)
+            elif kind==500:
+                t.button(a,b)
+            elif kind in (600,603):
+                t.scroll(a,b)
+            elif kind==700:
+                if a==1 and b:
+                    self.release()
+                else:
+                    t.key(a,b)
+        except Exception as e:
+            log(str(e))
+            self.release()
+
+    def flush_motion(self):
+        self.flush_id=0
+        if self.active:
+            self.active.flush()
+        return False
+
+    def reply(self,fp,packet):
+        fields=packet.split()
+        if len(fields)<2:
+            return
+        for side in self.targets:
+            t=self.ready.get(side) or self.pending.get(side)
+            if not t or t.id!=fp or t.token!=fields[1]:
+                continue
+            if fields[0]=="off":
+                if side in self.ready:
+                    self.disconnect(side)
+                return
+            if fields[0]!="ready" or len(fields)!=4:
+                return
+            try:
+                w,h=map(int,fields[2:])
+            except ValueError:
+                return
+            if not (100<=w<=16000 and 100<=h<=16000):
+                return
+            t.ack=time.monotonic()
+            if (w,h)!=(t.w,t.h):
+                if self.active is t:
+                    self.release()
+                t.w,t.h=w,h
+            if side in self.pending:
+                self.ready[side]=self.pending.pop(side)
+                # The pending interval (2 s) is longer than the ready timeout (1.8 s).
+                t.next_ping=0
+                self.rebuild()
+            return
+
+    def disconnect(self,side):
+        t=self.ready.pop(side)
+        if self.active is t:
+            self.release()
+        t.close()
+        self.pending[side]=Tablet(self.peers[t.id],self.proxy,side)
+        self.rebuild()
+
+    def tick(self):
+        now=time.monotonic()
+        for side in self.targets:
+            if self.failed:
+                break
+            t=self.ready.get(side) or self.pending[side]
+            if side in self.ready and now-t.ack>1.8:
+                self.disconnect(side)
+            elif now>=t.next_ping:
+                t.send("ping",SIDES[side])
+                t.next_ping=now+(.55 if side in self.ready else 2)
+        return True
+
+if __name__=="__main__":
+    manager=Manager()
+    try:
+        from gi.repository import GLibUnix
+        add_signal = GLibUnix.signal_add
+    except ImportError:
+        add_signal = GLib.unix_signal_add
+    add_signal(GLib.PRIORITY_HIGH,signal.SIGTERM,lambda: (Gtk.main_quit(),False)[1])
+    try:
+        Gtk.main()
+    finally:
+        manager.stop()
+

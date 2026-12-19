@@ -81,7 +81,7 @@ object Core {
     // Потоки облачных провайдеров и виртуальные документы не поддерживают pread.
     fun sendUri(c: Context, id: String, uri: Uri): Boolean = runCatching {
         val n = node ?: return false
-        if (uri.scheme != "content" || device(id)?.connected != true) return false
+        if (uri.scheme != "content" || device(id)?.paired != true) return false
         val cr = c.contentResolver
         // Only document providers offering a persistent grant support reopening after restart.
         runCatching { cr.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
@@ -122,7 +122,7 @@ object Core {
                 total == 0 -> "Нет доступного текста или файла"
                 ok == 0 -> "Не удалось отправить. Проверьте связь и доступ к файлу"
                 ok < total -> "Принято к отправке $ok из $total. Остальные объекты недоступны"
-                else -> "Отправляю → ${device(id)?.name.orEmpty()} · $ok"
+                else -> if (device(id)?.connected != true) "В очереди → ${device(id)?.name.orEmpty()} · $ok" else "Отправляю → ${device(id)?.name.orEmpty()} · $ok"
             })
         }
         ok == total && total > 0

@@ -5,6 +5,7 @@ uniffi::setup_scaffolding!();
 pub mod api;
 mod desk;
 mod files;
+mod outbox;
 mod ident;
 mod msg;
 pub mod node;

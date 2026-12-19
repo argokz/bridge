@@ -13,6 +13,7 @@ mkdir -p "$BIN" "$HOME/.config/systemd/user" "$HOME/.local/share/applications"
 install -m755 target/release/mostikd "$BIN/mostikd.new"
 mv "$BIN/mostikd.new" "$BIN/mostikd"
 install -m755 linux/mostik "$BIN/mostik"
+install -m755 linux/mostik-edges "$BIN/mostik-edges"
 install -m755 linux/mostik-app "$BIN/mostik-app"
 
 # Браузерное расширение: мост native messaging + манифесты для Chrome/Chromium/Firefox.

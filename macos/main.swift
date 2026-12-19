@@ -11,6 +11,7 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let output = Pipe()
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     var state: Object = [:]
+    var offers: [String: (URL, String, Date)] = [:]
     var shelf: Object = [:]
     var cards: [Object] { shelf["items"] as? [Object] ?? [] }
     var devices: [Object] { state["devices"] as? [Object] ?? [] }
@@ -93,6 +94,8 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let data = e["shelf"] as? Object { shelf = data; return }
         if let s = e["state"] as? Object {
             state = s
+            let online = Set(devices.compactMap { $0["connected"] as? Bool == true ? $0["id"] as? String : nil })
+            offers = offers.filter { online.contains($0.key) }
             let count = devices.filter { $0["connected"] as? Bool == true }.count
             item.button?.title = count > 0 ? "Мостик · \(count)" : "Мостик"
             if let token = s["request_id"] as? String, let code = s["pairing_code"] as? String,
@@ -106,6 +109,18 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let name = devices.first { $0["id"] as? String == source }?["name"] as? String ?? "Мостик"
         let key = source + "/" + (e["key"] as? String ?? "")
+        if let activity = e["handoff"] as? String {
+            offers[source] = nil
+            if let url = URL(string: activity), ["http", "https"].contains(url.scheme ?? ""), let host = url.host {
+                offers[source] = (url, host, Date())
+            }
+            return
+        }
+        if let path = e["clip_image"] as? String, let image = NSImage(contentsOfFile: path) {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.writeObjects([image])
+            return
+        }
         if let error = e["error"] as? String { notify("Мостик", error) }
         else if let clip = e["clip"] as? String {
             send("received-clip", source, clip)
@@ -144,7 +159,7 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate {
         chooseTarget()
     }
     func chooseTarget() {
-        let available = devices.filter { $0["connected"] as? Bool == true }
+        let available = devices.filter { $0["paired"] as? Bool == true && (pendingText == nil || $0["connected"] as? Bool == true) }
         guard !pendingFiles.isEmpty || pendingText != nil else { return }
         guard !available.isEmpty else {
             notify("Мостик", "Откройте меню Мостика и подключите устройство. Затем выберите получателя.")
@@ -157,7 +172,7 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let a = NSAlert()
         a.messageText = paths.isEmpty ? "Кому отправить текст?" : "Кому отправить? Файлов · \(paths.count)"
         let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 320, height: 28))
-        for d in available { picker.addItem(withTitle: label(d)) }
+        for d in available { picker.addItem(withTitle: label(d) + (d["connected"] as? Bool == true ? "" : " · в очередь")) }
         a.accessoryView = picker
         a.addButton(withTitle: "Отправить")
         a.addButton(withTitle: "Отмена")
@@ -179,15 +194,16 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         add(menu, "Обновить устройства", "refresh")
-        for history in [false, true] {
-            let title = history ? "История буфера" : "Общая полка"
+        for section in 0...2 {
+            let history = section == 1
+            let title = ["Общая полка", "История буфера", "Лента"][section]
             let group = NSMenu(title: title)
             menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = group
             if history {
                 let enabled = shelf["history"] as? Bool == true
                 add(group, enabled ? "Отключить и очистить…" : "Сохранять текст из Мостика", enabled ? "history-off" : "history-on")
             }
-            let entries = cards.filter { ($0["kind"] as? String == "clip") == history }
+            let entries = cards.filter { section == 2 || (["image", "clip"].contains($0["kind"] as? String ?? "") == history) }
             for entry in entries {
                 guard let key = entry["id"] as? String, let text = entry["text"] as? String else { continue }
                 let pin = entry["pinned"] as? Bool == true
@@ -218,8 +234,11 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let favorite = d["favorite"] as? Bool == true
             add(sub, favorite ? "Убрать из избранного" : "В избранное", favorite ? "unstar" : "star", fp)
             add(sub, "Текст буфера на полку…", "note", fp)
+            add(sub, online ? "Отправить файлы…" : "Файлы в очередь…", "select", fp)
             if online {
-                add(sub, "Отправить файлы…", "select", fp)
+                if let offer = offers[fp], Date().timeIntervalSince(offer.2) < 900 {
+                    add(sub, "Продолжить · " + offer.1, "continue", fp)
+                }
                 add(sub, "Отправить буфер", "clipboard", fp)
                 add(sub, "Запросить буфер", "request", fp)
                 add(sub, "Найти устройство", "ring", fp)
@@ -248,6 +267,9 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if panel.runModal() == .OK {
                 for url in panel.urls { send(folder ? "folder" : "file", id, url.path) }
             }
+        case "continue":
+            if let offer = offers.removeValue(forKey: id), Date().timeIntervalSince(offer.2) < 900,
+               alert(offer.0.absoluteString, confirm: "Открыть") { NSWorkspace.shared.open(offer.0) }
         case "star", "unstar": send("favorite", id, cmd[0] == "star" ? "yes" : "no")
         case "history-off":
             if alert("Удалить историю буфера на этом Mac, включая закреплённые?", confirm: "Отключить") { send("edit", "", cmd[0]) }
@@ -258,7 +280,12 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "use":
             guard let card = cards.first(where: { $0["id"] as? String == id }) else { return }
             if let path = card["path"] as? String, !path.isEmpty {
-                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+                if card["kind"] as? String == "image", let image = NSImage(contentsOfFile: path) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.writeObjects([image])
+                } else {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+                }
             } else if let text = card["text"] as? String {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)

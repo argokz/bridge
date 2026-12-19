@@ -66,9 +66,11 @@ class ShareActivity : ComponentActivity() {
                 devices.forEach { d ->
                     Panel {
                         DeviceTitle(d)
-                        if (!d.connected) Muted(if (files.isEmpty()) "Нет связи · заметку можно оставить на полке" else "Нет связи · дождитесь подключения")
+                        val queue = !d.connected && files.isNotEmpty() && texts.all { it.isBlank() }
+                        if (queue) Muted("Копия останется в Мостике до подключения получателя. Понадобится место на устройстве.")
+                        else if (!d.connected) Muted(if (files.isEmpty()) "Нет связи · заметку можно оставить на полке" else "Нет связи · дождитесь подключения")
                         else if (files.isNotEmpty()) Muted("После передачи файлы появятся на полке обоих устройств")
-                        Button(enabled = !busy && d.connected, modifier = Modifier.fillMaxWidth(), onClick = {
+                        Button(enabled = !busy && (d.connected || queue), modifier = Modifier.fillMaxWidth(), onClick = {
                             val text = if (intent.action == CLIP) {
                                 clipText() ?: return@Button
                             } else texts.joinToString("\n")
@@ -85,7 +87,7 @@ class ShareActivity : ComponentActivity() {
                                     finish()
                                 }
                             }
-                        }) { Text(if (requested == d.id) "Отправить → ${d.name}" else "Отправить") }
+                        }) { Text(if (queue) "В очередь" else if (requested == d.id) "Отправить → ${d.name}" else "Отправить") }
                         if (files.isEmpty() && (texts.isNotEmpty() || intent.action == CLIP) && (!d.connected || d.shelf)) {
                             OutlinedButton(enabled = !busy, modifier = Modifier.fillMaxWidth(), onClick = {
                                 val note = if (intent.action == CLIP) clipText() ?: return@OutlinedButton else texts.joinToString("\n")

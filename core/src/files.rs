@@ -19,7 +19,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{api::Event, msg::Msg, node::Inner};
+use crate::{api::Event, msg::Msg, node::Inner, outbox};
 
 const CHUNK: usize = 1 << 20;
 const STREAM_FILE: u8 = 0;
@@ -67,7 +67,38 @@ impl FileState {
 }
 
 pub(crate) fn enqueue(inner: &Arc<Inner>, f: File, name: String, location: String) -> u64 {
-    enqueue_album(inner, f, name, location, String::new())
+    enqueue_inner(inner, f, name, location, String::new(), false)
+}
+
+pub(crate) fn enqueue_fd(inner: &Arc<Inner>, f: File, name: String, location: String) -> u64 {
+    enqueue_inner(inner, f, name, location, String::new(), true)
+}
+
+pub(crate) fn purge(inner: &Inner) {
+    if let Err(e) = std::fs::remove_dir_all(&inner.outbox) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            warn!("Очистка очереди: {e}");
+        }
+    }
+}
+
+pub(crate) fn restore(inner: &Arc<Inner>) {
+    let Ok(entries) = std::fs::read_dir(&inner.outbox) else { return };
+    for entry in entries.flatten() {
+        let key = entry.file_name().to_string_lossy().into_owned();
+        if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        match outbox::load(&entry.path()) {
+            Ok((r, file)) => {
+                insert(inner, file, r.name, r.location, String::new(), key, r.size);
+            }
+            Err(e) => {
+                outbox::remove(inner, &key);
+                inner.emit(Event::Error { message: format!("Не удалось восстановить передачу: {e}") });
+            }
+        }
+    }
 }
 
 /// Имя альбома умной папки: одна безопасная подпапка (буквы, цифры, пробел, - _), до 40 символов.
@@ -80,6 +111,11 @@ pub fn album(name: &str) -> Option<String> {
 }
 
 pub(crate) fn enqueue_album(inner: &Arc<Inner>, f: File, name: String, location: String, album: String) -> u64 {
+    // MediaStore rules already retry unacknowledged items; a second queue would duplicate them.
+    enqueue_inner(inner, f, name, location, album, false)
+}
+
+fn enqueue_inner(inner: &Arc<Inner>, f: File, name: String, location: String, album: String, copy: bool) -> u64 {
     let meta = match f.metadata() {
         Ok(m) if m.is_file() => m,
         _ => return 0,
@@ -90,12 +126,26 @@ pub(crate) fn enqueue_album(inner: &Arc<Inner>, f: File, name: String, location:
         return 0;
     }
     let key = blake3::hash(&random).to_hex()[..32].to_string();
+    let name = sanitize(&name);
+    let f = if album.is_empty() {
+        match outbox::persist(inner, &key, f, &name, &location, size, copy) {
+            Ok(f) => f,
+            Err(e) => {
+                inner.emit(Event::Error { message: format!("Не удалось сохранить в очереди «{name}»: {e}") });
+                return 0;
+            }
+        }
+    } else { f };
+    insert(inner, f, name, location, album, key, size)
+}
+
+fn insert(inner: &Arc<Inner>, f: File, name: String, location: String, album: String, key: String, size: u64) -> u64 {
     let id = inner.next_id();
     let mut st = inner.st.lock().unwrap();
     if st.revoked || st.files.jobs.len() >= 128 {
+        if album.is_empty() { outbox::remove(inner, &key); }
         return 0;
     }
-    let name = sanitize(&name);
     st.files.jobs.insert(
         id,
         Job {
@@ -159,7 +209,14 @@ async fn run_job(inner: Arc<Inner>, id: u64) {
         };
         location = job.location.clone();
         job.running = false;
+        if res.is_err() && st.peer.is_none() {
+            return;
+        }
+        let job = st.files.jobs.get_mut(&id).unwrap();
         job.attempts += 1;
+        if job.album.is_empty() && (res.is_ok() || job.attempts >= MAX_ATTEMPTS) {
+            outbox::remove(&inner, &job.key);
+        }
         let name = job.name.clone();
         match &res {
             Ok(true) => {

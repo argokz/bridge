@@ -35,10 +35,17 @@ struct Desk {
     handoff_notif: u32,
     /// Устройства, от которых не предлагать «Продолжить с …» (сохраняется в desktop.json).
     handoff_off: std::collections::BTreeSet<String>,
+    edges: HashMap<String, String>,
+    edge_input: bool,
     /// ключ уведомления телефона → (id на рабочем столе, хеш содержимого)
     notifs: HashMap<String, (u32, u64)>,
     notifs_rev: HashMap<u32, (String, Vec<usize>)>,
-    file_notifs: HashMap<u32, PathBuf>,
+    /// Уведомление о принятых файлах → их пути (одно уведомление на пачку).
+    file_notifs: HashMap<u32, Vec<PathBuf>>,
+    /// Текущая пачка приёма: (id уведомления, отправитель, когда пришёл последний файл).
+    recv_batch: Option<(u32, String, std::time::Instant)>,
+    /// Корень альбомов умных папок: такие файлы приходят без всплывающего окна.
+    albums: PathBuf,
     transfers: HashMap<u64, Transfer>,
     /// Открытые окна экрана: id устройства → pid scrcpy.
     screens: HashMap<String, u32>,
@@ -120,10 +127,11 @@ impl Daemon {
         let app = self.app.clone();
         tokio::spawn(async move { open_mode(app, id, screen::Mode::Screen).await });
     }
-    /// Клавиатура и мышь ПК как физические у устройства.
+    /// The panel and the main window use the same paired, persistent input path.
     async fn show_input(&self, id: String) {
-        let app = self.app.clone();
-        tokio::spawn(async move { open_mode(app, id, screen::Mode::Input).await });
+        let placed = self.app.d.lock().unwrap().edges.values().any(|fp| *fp == id);
+        if placed { self.enable_edges(true).await; }
+        self.show_window(id, "settings".into()).await;
     }
     /// Камера устройства как веб-камера ПК; повторный вызов выключает.
     async fn toggle_camera(&self, id: String, front: bool) {
@@ -134,6 +142,49 @@ impl Daemon {
     async fn set_activity(&self, url: String, title: String) -> u32 {
         self.app.node.set_activity(url, title)
     }
+    /// Положение устройства относительно экрана ПК: left/right/top/bottom или "" (убрать).
+    async fn place_device(&self, id: String, edge: String) -> bool {
+        {
+            let mut d = self.app.d.lock().unwrap();
+            if !d.state.devices.iter().any(|x| x.paired && x.id == id)
+                || !matches!(edge.as_str(), "" | "left" | "right" | "top" | "bottom") {
+                return false;
+            }
+            let previous = d.edges.clone();
+            place(&mut d.edges, id, edge);
+            let enabled = d.edge_input;
+            d.edge_input &= !d.edges.is_empty();
+            if !save_desktop(&d) {
+                d.edge_input = enabled;
+                d.edges = previous;
+                return false;
+            }
+        }
+        emit_state(&self.app).await;
+        true
+    }
+    async fn enable_edges(&self, enabled: bool) -> bool {
+        {
+            let mut d = self.app.d.lock().unwrap();
+            if enabled && d.edges.is_empty() { return false; }
+            let previous = d.edge_input;
+            d.edge_input = enabled;
+            if !save_desktop(&d) {
+                d.edge_input = previous;
+                return false;
+            }
+        }
+        emit_state(&self.app).await;
+        true
+    }
+    async fn edge_send(&self, id: String, packet: String) -> bool {
+        let d = self.app.d.lock().unwrap();
+        d.edge_input && d.edges.values().any(|fp| fp == &id) && self.app.node.send_edge(id, packet)
+    }
+    #[zbus(signal)]
+    async fn edge_reply(emitter: &SignalEmitter<'_>, id: &str, packet: &str) -> zbus::Result<()>;
+    // Kept for pre-0.6 GNOME extensions. The dedicated InputCapture helper owns the boundary.
+    async fn cross_edge(&self, _edge: String, _id: String) {}
     /// Предлагать ли на ПК «Продолжить с …» для ссылок с этого устройства.
     async fn set_handoff(&self, id: String, on: bool) -> bool {
         let saved = {
@@ -215,11 +266,12 @@ fn state_json(app: &App) -> Value {
     let d = app.d.lock().unwrap();
     let s = &d.state;
     json!({
-        "devices":s.devices,"searching":s.searching,"folder":s.download_dir,
+        "local_id":app.node.fingerprint(), "devices":s.devices,"searching":s.searching,"folder":s.download_dir,
         "pending":s.pairing_code.as_ref().map(|c|json!({"name":s.pairing_name,"code":c,"token":s.request_id})),
         "cameras": d.screens.iter().filter(|(k, p)| k.starts_with("camera:") && alive(**p)).map(|(k, _)| &k[7..]).collect::<Vec<_>>(),
         "camera_ready": screen::camera_sink().is_some(),
         "desk_rects": d.desk_rects.iter().map(|r| [r.0, r.1, r.2, r.3]).collect::<Vec<_>>(),
+        "edges": d.edges, "edge_input": d.edge_input,
         "handoff_off": d.handoff_off.iter().collect::<Vec<_>>(),
         // Предложение продолжить живёт 15 минут.
         "handoff": d.handoff.as_ref().filter(|h| h.3.elapsed().as_secs() < 900).map(|(dev, url, title, _)| json!({
@@ -251,6 +303,7 @@ async fn notify(
     urgent: bool,
 ) -> u32 {
     let mut hints: HashMap<&str, zvariant::Value> = HashMap::new();
+    hints.insert("desktop-entry", zvariant::Value::from("dev.mostik"));
     if urgent {
         hints.insert("urgency", zvariant::Value::U8(2));
     }
@@ -270,6 +323,14 @@ async fn notify(
 }
 
 async fn on_event(app: &Arc<App>, source: String, e: Event) {
+    if let Event::Edge { packet } = &e {
+        if packet.starts_with("ready ") || packet.starts_with("off ") {
+            if let Ok(em) = SignalEmitter::new(&app.dbus, PATH) {
+                let _ = Daemon::edge_reply(&em, &source, packet).await;
+            }
+        }
+        return;
+    }
     let name_of = |fp: &str| {
         app.node
             .state()
@@ -338,6 +399,12 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
                         .iter()
                         .any(|dev| dev.id == t.source && dev.connected)
                 });
+                let before = d.edges.len();
+                d.edges.retain(|_, id| state.devices.iter().any(|x| x.paired && x.id == *id));
+                if before != d.edges.len() {
+                    d.edge_input = false;
+                    save_desktop(&d);
+                }
                 d.state = state;
                 (code_now, old)
             };
@@ -504,22 +571,8 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
                 }
             }
             if incoming && ok {
-                let nid = notify(
-                    app,
-                    0,
-                    "document-save-symbolic",
-                    &format!("Получено · {sender}"),
-                    path.as_deref().unwrap_or(&name),
-                    &["open", "Открыть", "folder", "Показать в папке"],
-                    false,
-                )
-                .await;
                 if let Some(p) = path {
-                    app.d
-                        .lock()
-                        .unwrap()
-                        .file_notifs
-                        .insert(nid, PathBuf::from(p));
+                    received(app, &source, &sender, PathBuf::from(p)).await;
                 }
             } else if ok {
                 notify(
@@ -549,7 +602,7 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
         Event::NotifAction { .. }
         | Event::NotifReply { .. }
         | Event::NotifDismiss { .. }
-        | Event::NeedIcon { .. } => {}
+        | Event::Edge { .. } | Event::NeedIcon { .. } => {}
     }
 }
 
@@ -650,13 +703,20 @@ async fn on_action(app: &Arc<App>, id: u32, key: String) {
         app.node.pair_respond(token, key == "accept");
         return;
     }
-    if let Some(path) = file {
-        let target = if key == "folder" {
-            path.parent().map(Path::to_path_buf).unwrap_or(path)
+    if let Some(paths) = file {
+        // A click on the body ("default") opens a single file; for a batch it shows them in the folder.
+        if key == "open" || (key == "default" && paths.len() == 1) {
+            if let Some(p) = paths.first() {
+                spawn_detached("xdg-open", &[p.to_string_lossy().as_ref()]);
+            }
         } else {
-            path
-        };
-        spawn_detached("xdg-open", &[target.to_string_lossy().as_ref()]);
+            show_in_folder(app, &paths).await;
+        }
+        let mut d = app.d.lock().unwrap();
+        d.file_notifs.remove(&id);
+        if d.recv_batch.as_ref().is_some_and(|b| b.0 == id) {
+            d.recv_batch = None;
+        }
         return;
     }
     let Some((phone_key, reply)) = phone else {
@@ -695,10 +755,89 @@ async fn on_action(app: &Arc<App>, id: u32, key: String) {
     }
 }
 
+/// Принятый файл: одно уведомление на пачку от отправителя, остаётся на экране до действия.
+/// Фото умных папок попадают в ту же пачку, но без всплывающего окна.
+async fn received(app: &App, source: &str, sender: &str, path: PathBuf) {
+    let (replaces, paths, quiet) = {
+        let mut d = app.d.lock().unwrap();
+        let quiet = !d.albums.as_os_str().is_empty() && path.starts_with(&d.albums);
+        let current = d
+            .recv_batch
+            .take()
+            .filter(|(nid, src, at)| src == source && at.elapsed().as_secs() < 30 && d.file_notifs.contains_key(nid));
+        let (replaces, mut paths) = match current {
+            Some((nid, ..)) => (nid, d.file_notifs.remove(&nid).unwrap_or_default()),
+            None => (0, Vec::new()),
+        };
+        paths.push(path);
+        (replaces, paths, quiet)
+    };
+    let name = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir = paths[0].parent().map(|d| d.display().to_string()).unwrap_or_default();
+    let (title, body, actions): (String, String, &[&str]) = if paths.len() == 1 {
+        (format!("Получен файл · {sender}"), format!("{}\nПапка: {dir}", name(&paths[0])),
+            &["default", "Открыть", "open", "Открыть", "folder", "Показать в папке"])
+    } else {
+        let mut list: Vec<String> = paths.iter().rev().take(4).map(name).collect();
+        if paths.len() > 4 {
+            list.push(format!("и ещё {}", paths.len() - 4));
+        }
+        (format!("Получено файлов: {} · {sender}", paths.len()), format!("{}\nПапка: {dir}", list.join(", ")),
+            &["default", "Показать", "folder", "Показать в папке"])
+    };
+    let nid = notify(app, replaces, "document-save-symbolic", &title, &body, actions, !quiet).await;
+    let mut d = app.d.lock().unwrap();
+    d.file_notifs.insert(nid, paths);
+    d.recv_batch = Some((nid, source.to_owned(), std::time::Instant::now()));
+}
+
+/// Nautilus с выделенными файлами; без FileManager1 — просто папка.
+async fn show_in_folder(app: &App, paths: &[PathBuf]) {
+    let uris: Vec<String> = paths.iter().map(|p| file_uri(p)).collect();
+    let shown = app
+        .dbus
+        .call_method(
+            Some("org.freedesktop.FileManager1"),
+            "/org/freedesktop/FileManager1",
+            Some("org.freedesktop.FileManager1"),
+            "ShowItems",
+            &(uris, ""),
+        )
+        .await
+        .is_ok();
+    if !shown {
+        if let Some(dir) = paths.first().and_then(|p| p.parent()) {
+            spawn_detached("xdg-open", &[dir.to_string_lossy().as_ref()]);
+        }
+    }
+}
+
+/// file:// URI with percent-encoding (Cyrillic and spaces in «Загрузки/Мостик/…»).
+fn file_uri(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[test]
+fn file_uri_encodes_spaces_and_cyrillic() {
+    assert_eq!(file_uri(Path::new("/home/a/Мы b.pdf")), "file:///home/a/%D0%9C%D1%8B%20b.pdf");
+}
+
 fn on_closed(app: &App, id: u32, reason: u32) {
     let key = {
         let mut d = app.d.lock().unwrap();
         d.file_notifs.remove(&id);
+        if d.recv_batch.as_ref().is_some_and(|b| b.0 == id) {
+            d.recv_batch = None;
+        }
         match d.notifs_rev.remove(&id) {
             Some((k, _)) => {
                 d.notifs.remove(&k);
@@ -787,6 +926,11 @@ async fn main() -> Result<()> {
         d: Mutex::new(Desk {
             state: node.state(),
             handoff_off: load_desktop(),
+            albums: xdg_dir(&home, "XDG_PICTURES_DIR", "Pictures").join("Мостик"),
+            edges: load_edges(&node.state()),
+            edge_input: std::fs::read(desktop_path()).ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .is_some_and(|v| v["edge_input"] == true),
             ..Default::default()
         }),
         shares: tokio::sync::Mutex::new(HashMap::new()),
@@ -802,8 +946,12 @@ async fn main() -> Result<()> {
             eprintln!("уведомления: {e:#}");
         }
     });
-    eprintln!("mostikd 0.3: отпечаток {}…", &node.fingerprint()[..12]);
+    eprintln!("mostikd 0.9: отпечаток {}…", &node.fingerprint()[..12]);
     if let Ok(exe) = std::env::current_exe() {
+        let edges = exe.with_file_name("mostik-edges");
+        if edges.is_file() {
+            spawn_detached(&edges.to_string_lossy(), &[]);
+        }
         let helper = exe.with_file_name("mostik");
         if helper.exists() {
             spawn_detached(&helper.to_string_lossy(), &["--bridge"]);
@@ -842,10 +990,7 @@ async fn open_mode(app: Arc<App>, id: String, mode: screen::Mode) {
         }
         return;
     }
-    let title = match mode {
-        screen::Mode::Input => format!("Клавиатура и мышь → {}", d.name),
-        _ => format!("{} · Мостик", d.name),
-    };
+    let title = format!("{} · Мостик", d.name);
     let res = async {
         let serial = screen::find(&d.addr, &d.model).await?;
         let mut child = screen::launch(&serial, &title, mode)?;
@@ -882,10 +1027,6 @@ async fn open_mode(app: Arc<App>, id: String, mode: screen::Mode) {
                 screen::Mode::Camera { .. } => {
                     notify(&app, 0, "camera-web-symbolic", &format!("Камера «{}» включена", d.name),
                         "В Zoom, Telegram, браузере выберите камеру «Мостик камера». Выключить — тем же пунктом меню.", &[], false).await;
-                }
-                screen::Mode::Input => {
-                    notify(&app, 0, "input-keyboard-symbolic", &format!("Клавиатура и мышь → {}", d.name),
-                        "Пока окно активно, ввод идёт на устройство. Alt — вернуть мышь компьютеру. Раскладка: на устройстве «Физическая клавиатура».", &[], false).await;
                 }
                 screen::Mode::Screen => {}
             }
@@ -1007,7 +1148,43 @@ fn load_desktop() -> std::collections::BTreeSet<String> {
 }
 
 fn save_desktop(d: &Desk) -> bool {
-    let v = json!({ "handoff_off": d.handoff_off });
+    let v = json!({ "handoff_off": d.handoff_off, "edges": d.edges, "edge_input":d.edge_input });
     let tmp = desktop_path().with_extension("tmp");
     std::fs::write(&tmp, v.to_string()).and_then(|_| std::fs::rename(&tmp, desktop_path())).is_ok()
+}
+
+fn place(edges: &mut HashMap<String, String>, id: String, edge: String) {
+    let old = edges.iter().find(|(_, v)| **v == id).map(|(k, _)| k.clone());
+    edges.retain(|_, v| *v != id);
+    if !edge.is_empty() {
+        if let (Some(displaced), Some(prev)) = (edges.insert(edge, id), old) {
+            edges.insert(prev, displaced);
+        }
+    }
+}
+
+fn load_edges(state: &StateInfo) -> HashMap<String, String> {
+    let value = std::fs::read(desktop_path()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_default();
+    let mut edges = HashMap::new();
+    for edge in ["left", "right", "top", "bottom"] {
+        if let Some(id) = value["edges"][edge].as_str().filter(|id| state.devices.iter().any(|x| x.paired && x.id == *id)) {
+            place(&mut edges, id.into(), edge.into());
+        }
+    }
+    edges
+}
+
+#[test]
+fn layout_moves_swaps_and_detaches() {
+    let mut edges = HashMap::new();
+    place(&mut edges, "tablet".into(), "left".into());
+    place(&mut edges, "phone".into(), "right".into());
+    place(&mut edges, "phone".into(), "left".into());
+    assert_eq!(edges["right"], "tablet");
+    assert_eq!(edges["left"], "phone");
+    place(&mut edges, "phone".into(), "".into());
+    assert_eq!(edges.len(), 1);
+    place(&mut edges, "tablet".into(), "top".into());
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges["top"], "tablet");
 }

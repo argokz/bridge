@@ -54,23 +54,28 @@ private fun edit(op: String, id: String = "") {
     val c = LocalContext.current
     val scope = rememberCoroutineScope()
     val raw by Core.shelf.collectAsStateWithLifecycle()
-    var history by rememberSaveable { mutableStateOf(false) }
+    var mode by rememberSaveable { mutableIntStateOf(0) }
+    val history = mode == 1
+    val timeline = mode == 2
     var search by remember { mutableStateOf("") }
     var draft by remember { mutableStateOf("") }
     var recipient by rememberSaveable { mutableStateOf(devices.firstOrNull { it.connected }?.id ?: devices.firstOrNull()?.id.orEmpty()) }
     val target = devices.find { it.id == recipient }
     var busy by remember { mutableStateOf(false) }
     var clearing by remember { mutableStateOf(false) }
-    val items = remember(raw,history) {
+    val items = remember(raw,mode) {
         val a = if (raw.isEmpty()) null else JSONObject(raw).getJSONArray("items")
         List(a?.length() ?: 0) { a!!.getJSONObject(it) }
-            .filter { (it.getString("kind") in listOf("clip", "image")) == history }.sortedByDescending { it.getBoolean("pinned") }
+            .filter { timeline || (it.getString("kind") in listOf("clip", "image")) == history }
+            .sortedByDescending { !timeline && it.getBoolean("pinned") }
     }
-    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        FilterChip(!history, { history = false; search = "" }, { Text("Общая полка") })
-        FilterChip(history, { history = true; search = "" }, { Text("История буфера") })
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        listOf("Общая полка", "История буфера", "Лента").forEachIndexed { index, label ->
+            FilterChip(mode == index, { mode = index; search = ""; clearing = false }, { Text(label) })
+        }
     }
-    if (history) Panel { HistoryControl() }
+    if (timeline) Muted("Последние передачи, заметки и ссылки. Буфер виден только при включённой истории.")
+    else if (history) Panel { HistoryControl() }
     else Panel {
         Heading("Добавить на полку")
         if (devices.isEmpty()) Muted("Сначала подключите устройство на вкладке «Устройства».")
@@ -107,7 +112,7 @@ private fun edit(op: String, id: String = "") {
             }
         }
     }
-    if (!history) Muted("Заметки и переданные файлы · до 40 записей за сутки. Закрепите важное. Удаление с полки не затрагивает сами файлы.")
+    if (!history && !timeline) Muted("Заметки и переданные файлы · до 40 записей за сутки. Закрепите важное. Удаление с полки не затрагивает сами файлы.")
     if (items.isNotEmpty()) {
         OutlinedTextField(search,{search=it},Modifier.fillMaxWidth(),singleLine=true,label={ Text("Поиск по тексту, файлу или устройству") },
             trailingIcon = { if (search.isNotEmpty()) TextButton({search=""}) { Text("Сброс") } })
@@ -120,7 +125,7 @@ private fun edit(op: String, id: String = "") {
         val peer = devices.find { it.id == i.getString("peer") }
         ShelfCard(i, peer)
     } }
-    if (items.isNotEmpty()) TextButton({ clearing = true }) { Text(if (history) "Очистить историю буфера" else "Очистить незакреплённые") }
+    if (!timeline && items.isNotEmpty()) TextButton({ clearing = true }) { Text(if (history) "Очистить историю буфера" else "Очистить незакреплённые") }
     if (clearing) Confirm(if (history) "Удалить всю историю буфера, включая закреплённые?" else "Очистить полку? Закреплённые и очередь останутся.",
         { clearing = false }) { edit(if (history) "clear-history" else "clear") }
 }

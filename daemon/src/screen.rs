@@ -1,6 +1,7 @@
 //! «Экран устройства»: окно scrcpy с управлением мышью и клавиатурой.
 //! Подключение — отладка Android по Wi-Fi (adb tcpip). Если её ещё нет, но устройство
 //! подключено кабелем, включаем её один раз через USB (до перезагрузки устройства).
+//! Доступ получают только ПК, чей ключ ADB устройство уже разрешило.
 use std::{
     path::PathBuf,
     process::Stdio,
@@ -79,9 +80,9 @@ pub async fn find(addr: &str, model: &str) -> Result<String> {
     if !addr.is_empty() {
         // Wi-Fi-отладка живёт до перезагрузки устройства; доступ всё равно только для доверенных ключей adb.
         let _ = run(&["-s", &usb, "tcpip", &ADB_PORT.to_string()], 8).await;
+        let serial = format!("{addr}:{ADB_PORT}");
         for _ in 0..6 {
             tokio::time::sleep(Duration::from_millis(700)).await;
-            let serial = format!("{addr}:{ADB_PORT}");
             let _ = run(&["connect", &serial], 4).await;
             if ready(&serial).await {
                 return Ok(serial);
@@ -97,8 +98,6 @@ pub async fn find(addr: &str, model: &str) -> Result<String> {
 pub enum Mode {
     /// Экран в окне с управлением мышью и клавиатурой.
     Screen,
-    /// Клавиатура и мышь ПК как физические у устройства (без видео; маленькое окно ловит ввод).
-    Input,
     /// Камера устройства → виртуальная веб-камера ПК (без окна).
     Camera { front: bool },
 }
@@ -107,7 +106,6 @@ impl Mode {
     pub fn key(self) -> &'static str {
         match self {
             Mode::Screen => "screen",
-            Mode::Input => "input",
             Mode::Camera { .. } => "camera",
         }
     }
@@ -127,11 +125,6 @@ pub fn launch(serial: &str, title: &str, mode: Mode) -> Result<tokio::process::C
         // Звук остаётся на устройстве; экран не гаснет, пока окно открыто.
         Mode::Screen => args.extend(
             ["--window-title", title, "--stay-awake", "--max-size=2400", "--video-bit-rate=12M", "--max-fps=60"].map(String::from),
-        ),
-        // UHID: устройство видит настоящие клавиатуру и мышь (свой курсор, раскладка — в настройках устройства).
-        Mode::Input => args.extend(
-            ["--window-title", title, "--no-video", "--keyboard=uhid", "--mouse=uhid", "--window-width=420", "--window-height=120"]
-                .map(String::from),
         ),
         Mode::Camera { front } => {
             let sink = camera_sink().context("Нет виртуальной камеры: выполните один раз sudo bash camera-root.sh")?;

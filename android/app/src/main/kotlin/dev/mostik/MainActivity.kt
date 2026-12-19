@@ -12,6 +12,11 @@ import androidx.activity.compose.*
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts.*
 import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.*
 import androidx.compose.material3.*
@@ -35,9 +40,15 @@ class MainActivity : ComponentActivity() {
         LinkService.start(this)
         enableEdgeToEdge()
         setContent { MostikTheme { Home() } }
+        openTab(intent)
     }
+    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); openTab(intent) }
+    private fun openTab(i: Intent?) { i?.getIntExtra("tab", -1)?.takeIf { it >= 0 }?.let { requestedTab.value = it } }
     override fun onResume() { super.onResume(); Core.node?.refresh() }
 }
+
+/** Tab asked for by a notification («Файлы» = 2). */
+internal val requestedTab = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
 
 @Composable fun MostikTheme(content: @Composable () -> Unit) {
     val colors = if (isSystemInDarkTheme()) darkColorScheme(
@@ -95,6 +106,8 @@ class MainActivity : ComponentActivity() {
     val transfers by Core.transfers.collectAsStateWithLifecycle()
     val error by Core.error.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    val requested by requestedTab.collectAsStateWithLifecycle()
+    LaunchedEffect(requested) { requested?.let { tab = it; requestedTab.value = null } }
     var target by rememberSaveable { mutableStateOf("") }
     var forget by remember { mutableStateOf<Device?>(null) }
     val scope = rememberCoroutineScope()
@@ -170,6 +183,7 @@ class MainActivity : ComponentActivity() {
                                         OutlinedButton({ DeskActivity.start(c, d.id, 0) }, Modifier.weight(1f)) { Text("Второй экран") }
                                         OutlinedButton({ DeskActivity.start(c, d.id, 1) }, Modifier.weight(1f)) { Text("Управлять ПК") }
                                     }
+                                    if (d.model == "Linux") EdgeControl(d)
                                     AutoClipRow(d)
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                         TextButton({ more = !more }) { Text(if (more) "Свернуть" else "Папка и доступ") }
@@ -224,7 +238,7 @@ class MainActivity : ComponentActivity() {
             if (Core.node?.unpair(d.id) == true) {
                 Storage.choose(c, d.id, null)
                 c.prefs().edit().apply {
-                    listOf("notices","clip","ring","handoff").forEach { remove("$it:${d.id}") }
+                    listOf("notices","clip","ring","handoff","edge").forEach { remove("$it:${d.id}") }
                 AutoSync.forget(c, d.id)
                 }.apply()
             }
@@ -253,7 +267,7 @@ class MainActivity : ComponentActivity() {
         }) { Text("Сбросить") }
     }
 }
-@Composable private fun Toggle(title: String, key: String, default: Boolean, onChange: () -> Unit = {}) {
+@Composable internal fun Toggle(title: String, key: String, default: Boolean, onChange: () -> Unit = {}) {
     val c = LocalContext.current
     var checked by remember(key) { mutableStateOf(c.prefs().getBoolean(key, default)) }
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -264,11 +278,44 @@ class MainActivity : ComponentActivity() {
 @Composable private fun Inbox() {
     val c = LocalContext.current
     val list by Core.history.collectAsStateWithLifecycle()
+    val edge by edgePeer.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
+    val root = LocalView.current.rootView
+    val direction = when (edge?.side) { 'R' -> "влево ←"; 'L' -> "вправо →"; 'T' -> "вниз ↓"; else -> "вверх ↑" }
+    if (edge != null) Muted("Нажмите и удерживайте имя файла, затем перетащите его к краю экрана " + direction + " для отправки на " + Core.device(edge!!.id)?.name.orEmpty())
     Panel { Folder() }
+    FileDrops()
     Heading("Последние файлы")
     if (list.isEmpty()) Muted("Здесь появятся полученные файлы. У каждого отправителя своя подпапка.")
-    list.forEach { r -> Panel {
-        Text(r.name, fontWeight = FontWeight.SemiBold)
+    list.forEach { r -> key(r.uri) { Panel {
+        var origin by remember(r.uri) { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+        var dragging by remember(r.uri, edge) { mutableStateOf(false) }
+        var ready by remember(r.uri, edge) { mutableStateOf(false) }
+        val peer = edge
+        val drag = if (peer == null) Modifier else Modifier.onGloballyPositioned { origin = it.positionInWindow() }
+            .pointerInput(peer,r.uri) {
+                val margin = 56.dp.toPx()
+                detectDragGesturesAfterLongPress(
+                    onDragStart = { dragging = true; ready = false },
+                    onDragCancel = { dragging = false; ready = false },
+                    onDragEnd = {
+                        if (ready && edgePeer.value == peer) scope.launch { Core.send(c,peer.id,listOf(Uri.parse(r.uri)),null) }
+                        dragging = false; ready = false
+                    }
+                ) { change, _ ->
+                    val pos = origin + change.position
+                    ready = when(peer.side) {
+                        'R' -> pos.x < margin
+                        'L' -> pos.x > root.width - margin
+                        'T' -> pos.y > root.height - margin
+                        else -> pos.y < margin
+                    }
+                    change.consume()
+                }
+            }
+        Text(if (ready) "Отпустите для отправки" else if (dragging) "К краю " + direction else r.name,
+            modifier = drag.fillMaxWidth().background(if (dragging) MaterialTheme.colorScheme.primaryContainer else Color.Transparent).padding(vertical=8.dp),
+            fontWeight = FontWeight.SemiBold)
         Muted("От ${r.device} · ${android.text.format.DateFormat.format("dd.MM HH:mm", r.time)}")
         Muted(r.where)
         val uri = Uri.parse(r.uri)
@@ -281,7 +328,8 @@ class MainActivity : ComponentActivity() {
                 c.startActivity(Intent.createChooser(send, "Переслать"))
             }.onFailure { c.toast("Файл недоступен") } }) { Text("Переслать") }
         }
-    } }
+        ExportFile(r)
+    } } }
     if (list.isNotEmpty()) TextButton({ Core.rememberFile(c, null) }) { Text("Очистить историю без удаления файлов") }
 }
 @Composable private fun SettingsPage() {
@@ -320,7 +368,7 @@ class MainActivity : ComponentActivity() {
             .onFailure { c.startActivity(Intent(Settings.ACTION_BATTERY_SAVER_SETTINGS)) } }) { Text("Настроить батарею") }
         Muted("Huawei · Батарея → Запуск приложений → Мостик. Включите ручное управление и разрешите работу в фоне.")
     }
-    Muted("Мостик 0.4.0 · QUIC / TLS 1.3")
+    Muted("Мостик ${c.packageManager.getPackageInfo(c.packageName, 0).versionName} · QUIC / TLS 1.3")
 }
 
 /** Автобуфер для устройства: флаг хранит ядро (переживает перезапуск, общий для всех платформ). */
