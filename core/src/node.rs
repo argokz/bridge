@@ -130,6 +130,7 @@ fn label(name: &str) -> String {
 pub(crate) struct Peer {
     pub conn_id: u64,
     shelf: bool,
+    edge: bool,
     pub conn: Connection,
     pub tx: mpsc::Sender<Msg>,
     battery: i32,
@@ -144,6 +145,7 @@ pub(crate) struct St {
 }
 pub(crate) struct Inner {
     pub fp: String,
+    pub outbox: PathBuf,
     pub dir: RwLock<PathBuf>,
     /// Корень альбомов умных папок для этого отправителя (если задан в Config).
     pub albums: Option<PathBuf>,
@@ -160,6 +162,7 @@ impl Inner {
         let albums = h.cfg.album_dir.as_ref().and_then(|a| dir.file_name().map(|n| Path::new(a).join(n)));
         Arc::new(Self {
             fp: r.fp.clone(),
+            outbox: Path::new(&h.cfg.data_dir).join("outbox").join(&r.fp),
             albums,
             dir: RwLock::new(dir),
             st: Mutex::default(),
@@ -378,6 +381,7 @@ impl Hub {
         }
         st.revoked = true;
         let jobs = st.files.cancel();
+        files::purge(&link);
         let peer = st.peer.take();
         drop(st);
         drop(g);
@@ -471,6 +475,10 @@ impl Node {
             }
             g.book = book;
         }
+        let links: Vec<_> = h.registry.lock().unwrap().links.values().cloned().collect();
+        for link in links {
+            files::restore(&link);
+        }
         handle.spawn(accept(h.clone()));
         if let Some(sock) = disco {
             handle.spawn(responder(h.clone(), sock));
@@ -563,6 +571,7 @@ impl Node {
         );
         Ok(Self::start(Role::Client, cfg, events, None)?)
     }
+    pub fn local_id(&self) -> String { self.fingerprint() }
     pub fn state(&self) -> StateInfo {
         self.h.state()
     }
@@ -912,6 +921,14 @@ impl Node {
             .filter(|fp| self.send(fp, Msg::Activity { url: url.clone(), title: title.chars().take(200).collect() }))
             .count() as u32
     }
+    /// Control packets are ephemeral and never enter the durable file queue.
+    pub fn send_edge(&self, fp: String, packet: String) -> bool {
+        if packet.is_empty() || packet.len() > 256 || !packet.is_ascii() { return false; }
+        self.h.link(&fp).is_some_and(|l| {
+            l.st.lock().unwrap().peer.as_ref().is_some_and(|p|
+                p.edge && p.tx.try_send(Msg::Edge { packet }).is_ok())
+        })
+    }
     /// Трекпад: сдвиг курсора в пикселях экрана ПК.
     pub fn desk_pointer(&self, fp: String, dx: f32, dy: f32) -> bool {
         self.send(&fp, Msg::DeskPointer { dx, dy })
@@ -953,7 +970,7 @@ impl Node {
         let f = unsafe { fs::File::from_raw_fd(fd) };
         self.h
             .link(&fp)
-            .map_or(0, |l| files::enqueue(&l, f, name, location))
+            .map_or(0, |l| files::enqueue_fd(&l, f, name, location))
     }
     pub fn shutdown(&self) {
         self.h.stop.store(true, Ordering::Release);
@@ -1235,11 +1252,12 @@ async fn session(
             st.files.on_disconnect();
             st.desk.on_disconnect();
         }
+        let negotiated = c.handshake_data()
+            .and_then(|v| v.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
+        let protocol = negotiated.as_ref().and_then(|d| d.protocol.as_deref());
         st.peer = Some(Peer {
-            shelf: c
-                .handshake_data()
-                .and_then(|v| v.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
-                .is_some_and(|d| d.protocol.as_deref() == Some(tls::SHELF)),
+            shelf: matches!(protocol, Some(tls::SHELF | tls::EDGE)),
+            edge: protocol == Some(tls::EDGE),
             conn_id: cid,
             conn: c.clone(),
             tx,
@@ -1304,6 +1322,11 @@ async fn session(
 }
 fn dispatch(h: &Hub, l: &Arc<Inner>, cid: u64, m: Msg) {
     match m {
+        Msg::Edge { packet } if !packet.is_empty() && packet.len() <= 256 && packet.is_ascii() => {
+            if l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.edge && p.conn_id == cid) {
+                l.emit(Event::Edge { packet });
+            }
+        }
         Msg::Battery { level, charging } => {
             if let Some(p) = l.st.lock().unwrap().peer.as_mut() {
                 p.battery = level as i32;

@@ -72,6 +72,7 @@ pub struct NotifData {
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
 pub enum Event {
+    Edge { packet: String },
     ShelfChanged,
     State {
         state: StateInfo,

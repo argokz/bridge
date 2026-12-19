@@ -616,3 +616,70 @@ async fn handoff_activity_reaches_peers_and_rejects_non_web_links() {
     assert_eq!(acts()[0], ("https://example.org/a?t=42s".to_string(), "Статья".to_string()));
     assert_eq!(acts()[1].0, "");
 }
+
+#[tokio::test]
+async fn restart_restores_desktop_and_expired_android_grant_without_cross_delivery() {
+    use std::os::fd::IntoRawFd;
+    let mut sender = TestNode::new("sender");
+    let mut receiver = TestNode::new("receiver");
+    let other = TestNode::new("other");
+    pair(&receiver, &sender).await;
+    pair(&other, &sender).await;
+    receiver.node.shutdown();
+    wait(|| !sender.connected(&receiver)).await;
+    let path = sender.file("persistent", 63);
+    assert_ne!(sender.node.send_file_path(receiver.id(), path.clone()), 0);
+    let uri = sender.file("temporary", 71);
+    let fd = fs::File::open(&uri).unwrap().into_raw_fd();
+    assert_ne!(sender.node.send_file_fd(receiver.id(), fd, "grant.bin".into(), "content://test/file".into()), 0);
+    fs::remove_file(uri).unwrap();
+    let changed = sender.file("changed", 6);
+    assert_ne!(sender.node.send_file_path(receiver.id(), changed.clone()), 0);
+    fs::write(changed, vec![77; 524288]).unwrap();
+    sender.node.shutdown();
+    wait(|| !other.connected(&sender)).await;
+    sender.node = launch(&sender.dir, "sender", "127.0.0.1:0", sender.log.clone()).unwrap();
+    // The isolated test has no LAN discovery. Point the receiver at the new ephemeral port.
+    let book = receiver.dir.path().join("data/paired.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&book).unwrap()).unwrap();
+    config["records"][sender.id()]["addr"] = sender.node.local_addr().unwrap().to_string().into();
+    fs::write(book, serde_json::to_vec(&config).unwrap()).unwrap();
+    receiver.node = launch(&receiver.dir, "receiver", "127.0.0.1:0", receiver.log.clone()).unwrap();
+    wait(|| receiver.incoming().len() >= 2).await;
+    let folder = sender.dir.path().join("data/outbox").join(receiver.id());
+    wait(|| fs::read_dir(&folder).unwrap().next().is_none()).await;
+    let mut files: Vec<_> = receiver.incoming().iter().map(|(_, p)| fs::read(p).unwrap()).collect();
+    files.sort();
+    assert_eq!(files, vec![vec![63; 524288], vec![71; 524288]]);
+    assert!(other.incoming().is_empty());
+    assert!(sender.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::Error {message} if message.contains("восстановить"))));
+}
+
+#[tokio::test]
+async fn edge_is_ordered_private_and_not_replayed() {
+    let a = TestNode::new("Linux");
+    let b = TestNode::new("Tablet");
+    let c = TestNode::new("Phone");
+    assert!(!a.node.send_edge(b.id(), "enter".into()));
+    pair(&a, &b).await;
+    pair(&a, &c).await;
+    assert!(!a.node.send_edge(b.id(), "x".repeat(257)));
+    let packets = ["enter", "move 30 40", "key 5 52 0", "leave"];
+    for packet in packets {
+        assert!(a.node.send_edge(b.id(), packet.into()));
+    }
+    let log = |n: &TestNode| {
+        n.log.0.lock().unwrap().iter().filter_map(|(fp,e)| match e {
+            Event::Edge {packet} if fp == &a.id() => Some(packet.clone()),
+            _ => None,
+        }).collect::<Vec<_>>()
+    };
+    wait(|| log(&b).len() == packets.len()).await;
+    assert_eq!(log(&b), packets);
+    assert!(log(&c).is_empty());
+    assert!(a.node.unpair(b.id()));
+    assert!(!a.node.send_edge(b.id(), "move 1 1".into()));
+    assert!(a.node.send_edge(c.id(), "enter".into()));
+    wait(|| !log(&c).is_empty()).await;
+    assert_eq!(log(&c), ["enter"]);
+}

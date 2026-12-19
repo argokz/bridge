@@ -15,6 +15,8 @@ impl Events for Output {
             Event::State { state } => json!({"state":state}),
             Event::Error { message } => json!({"error":message}),
             Event::Clip { text } => json!({"clip":text}),
+            Event::ClipImage { path, .. } => json!({"clip_image":path}),
+            Event::Activity { url, title } => json!({"handoff":url,"label":title}),
             Event::ClipReq => json!({"request":true}),
             Event::Url { url } => json!({"url":url}),
             Event::Notif { n } => {

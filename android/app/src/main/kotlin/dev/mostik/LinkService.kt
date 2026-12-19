@@ -59,6 +59,7 @@ class LinkService : Service() {
     private val events = Channel<Pair<String,Event>>(256)
     private lateinit var node: Node
     private lateinit var nm: NotificationManager
+    private val edgeCursor by lazy { EdgeSession(this) }
     private var prev: StateInfo = Core.state.value
     private var ringtone: Ringtone? = null
     private var ringStop: Job? = null
@@ -145,7 +146,9 @@ class LinkService : Service() {
         mediaObserver?.let { runCatching { contentResolver.unregisterContentObserver(it) } }
         runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(netCb) }
         stopRing()
+        edgeCursor.close()
         Core.node = null
+        AutoSync.reset()
         if (::node.isInitialized) node.shutdown()
         events.close()
         Core.state.value = StateInfo(emptyList(), null, null, null, false, "")
@@ -160,6 +163,7 @@ class LinkService : Service() {
         val sender = Core.device(id)?.label() ?: id.take(10)
         val notices = allowed(id, "notices")
         when (e) {
+            is Event.Edge -> withContext(Dispatchers.Main) { edgeCursor.receive(id,e.packet) }
             is Event.ShelfChanged -> Core.refreshShelf(this, node)
             is Event.State -> onState(node.state())
             is Event.Error -> Core.error.value = e.message

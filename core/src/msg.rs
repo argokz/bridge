@@ -156,6 +156,7 @@ pub enum Msg {
         url: String,
         title: String,
     },
+    Edge { packet: String },
 }
 
 impl Msg {

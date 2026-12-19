@@ -150,7 +150,7 @@ class Window(Adw.ApplicationWindow):
             self.pair_dialog(p)
         sig = json.dumps([
             [(x["id"], x["name"], x["paired"], x["connected"], x.get("autoclip"), x.get("favorite"), x.get("folder")) for x in s["devices"]],
-            s.get("cameras", []), s.get("handoff_off", []), s.get("folder"), bool(s["transfers"]),
+            s.get("edges"), s.get("edge_input"), s.get("cameras", []), s.get("handoff_off", []), s.get("folder"), bool(s["transfers"]),
         ])
         if sig != self.signature:
             names_changed = self.signature is None or json.loads(sig)[0] != json.loads(self.signature)[0]
@@ -225,27 +225,24 @@ class Window(Adw.ApplicationWindow):
         g = self.add(self.devices, self.groups, Adw.PreferencesGroup(
             title=("★ " if x.get("favorite") else "") + esc(x["name"]), description=self.status(x)))
         self.live[fp] = g
+        box = Gtk.Box(spacing=6)
+        box.append(button("Файлы" if on else "В очередь", "document-send-symbolic", "Выбрать файлы или перетащить на карточку", cb=lambda: self.pick_files(fp)))
         if on:
-            box = Gtk.Box(spacing=6)
-            box.append(button("Файлы", "document-send-symbolic", "Отправить файлы (или перетащите их сюда)", cb=lambda: self.pick_files(fp)))
             box.append(button("Буфер", "edit-paste-symbolic", "Отправить буфер обмена ПК", cb=lambda: self.send_clipboard(fp)))
-            g.set_header_suffix(box)
-            # Перетаскивание файлов на карточку — отправка на это устройство.
-            drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
-            drop.connect("drop", lambda _t, value, _x, _y, f=fp: self.send_paths(f, [i.get_path() for i in value.get_files() if i.get_path()]))
-            g.add_controller(drop)
-
-            r = row("Экран устройства", "Окно с управлением мышью и клавиатурой")
+        g.set_header_suffix(box)
+        self.file_target(g, fp)
+        if on:
+            r = row("Экран устройства", "Видеорежим scrcpy · требуется ADB")
             r.add_prefix(Gtk.Image(icon_name="video-display-symbolic"))
             r.add_suffix(button("Открыть", cb=lambda: self.d.call("ShowScreen", "s", fp)))
             g.add(r)
-            r = row("Клавиатура и мышь", "Клавиатура и мышь ПК работают на устройстве")
+            r = row("Клавиатура и мышь", "Переход через край экрана · без отладки")
             r.add_prefix(Gtk.Image(icon_name="input-keyboard-symbolic"))
-            r.add_suffix(button("Включить", cb=lambda: self.d.call("ShowInput", "s", fp)))
+            r.add_suffix(button("Настроить", cb=lambda: self.stack.set_visible_child_name("settings")))
             g.add(r)
             cam = fp in s.get("cameras", [])
             r = row("Веб-камера", "Включена: «Мостик камера» в Zoom, Telegram, браузере" if cam
-                    else ("Камера устройства как камера ПК" if s.get("camera_ready") else "Нужна разовая настройка: sudo bash camera-root.sh"))
+                    else ("Видеорежим scrcpy · требуется ADB" if s.get("camera_ready") else "Нужна разовая настройка: sudo bash camera-root.sh"))
             r.add_prefix(Gtk.Image(icon_name="camera-web-symbolic"))
             if cam:
                 r.add_suffix(button("Выключить", style="destructive-action", cb=lambda: self.d.call("ToggleCamera", "sb", fp, False)))
@@ -318,9 +315,19 @@ class Window(Adw.ApplicationWindow):
 
     def send_paths(self, fp, paths):
         paths = [p for p in paths if p]
-        if paths and self.d.call("SendFiles", "sas", fp, paths) is not None:
-            self.toast(f"Отправляю файлов: {len(paths)}")
+        if not paths:
+            return False
+        count = self.d.call("SendFiles", "sas", fp, paths)
+        if not count:
+            self.toast("Файлы недоступны или очередь заполнена")
+            return False
+        self.toast(f"Принято в очередь · {count} из {len(paths)}")
         return True
+
+    def file_target(self, widget, fp):
+        drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        drop.connect("drop", lambda _t, files, _x, _y: self.send_paths(fp, [f.get_path() for f in files.get_files()]))
+        widget.add_controller(drop)
 
     def pick_files(self, fp):
         dlg = Gtk.FileDialog(title="Отправить на устройство")
@@ -361,10 +368,79 @@ class Window(Adw.ApplicationWindow):
 
     # ───── настройки ─────
 
+    def workspace(self, s):
+        group = Adw.PreferencesGroup(title="Расположение устройств",
+            description="Перетащите устройство к краю экрана или выберите сторону в списке. Бросьте файлы на устройство для отправки.")
+        edges = s.get("edges", {})
+        peers = {x["id"]: x for x in s["devices"] if x["paired"]}
+        positions = [("top", "Сверху", 1, 0), ("left", "Слева", 0, 1),
+                     ("right", "Справа", 2, 1), ("bottom", "Снизу", 1, 2)]
+        grid = Gtk.Grid(column_spacing=8, row_spacing=8, column_homogeneous=True, row_homogeneous=True,
+                        margin_top=12, margin_bottom=16)
+        home = Gtk.Label(label="Этот ПК", height_request=66)
+        home.add_css_class("heading")
+        home.add_css_class("card")
+        grid.attach(home, 1, 1, 1, 1)
+
+        def move(fp, side):
+            if fp not in peers:
+                return False
+            if not self.d.call("PlaceDevice", "ss", fp, side):
+                self.toast("Не удалось сохранить расположение. Проверьте версию службы.")
+                self.rebuild_settings(self.state)
+                return False
+            return True
+
+        def draggable(widget, fp):
+            drag = Gtk.DragSource(actions=Gdk.DragAction.MOVE)
+            drag.connect("prepare", lambda *_: Gdk.ContentProvider.new_for_value(fp))
+            widget.add_controller(drag)
+            self.file_target(widget, fp)
+
+        for side, title, col, line in positions:
+            fp = edges.get(side)
+            dev = peers.get(fp)
+            tile = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, valign=Gtk.Align.FILL)
+            tile.add_css_class("card")
+            tile.append(Gtk.Label(label=title, margin_top=10, css_classes=["dim-label"]))
+            text = ("● " if dev["connected"] else "○ ") + dev["name"] if dev else "＋"
+            tile.append(Gtk.Label(label=text, ellipsize=3, max_width_chars=16, margin_bottom=10))
+            if dev:
+                draggable(tile, fp)
+                tile.set_tooltip_text(dev["name"] + " · " + fp[:6])
+            target = Gtk.DropTarget.new(str, Gdk.DragAction.MOVE)
+            target.connect("drop", lambda _, value, x, y, edge=side: move(value, edge))
+            tile.add_controller(target)
+            grid.attach(tile, col, line, 1, 1)
+        scheme = group
+        scheme.add(grid)
+        group = Adw.PreferencesGroup()
+        keys = [""] + [p[0] for p in positions]
+        labels = ["Не размещено"] + [p[1] for p in positions]
+        for fp, dev in peers.items():
+            side = next((k for k, v in edges.items() if v == fp), "")
+            pick = Adw.ComboRow(title=esc(dev["name"]), subtitle=fp[:6],
+                                model=Gtk.StringList.new(labels), selected=keys.index(side))
+            pick.connect("notify::selected", lambda w, _, f=fp: move(f, keys[w.get_selected()]))
+            draggable(pick, fp)
+            group.add(pick)
+        sw = Adw.SwitchRow(title="Общая мышь и клавиатура",
+            subtitle="Проведите мышью за край. Для возврата двигайтесь обратно или нажмите Esc. Перетащите файл на цветную полосу и отпустите.",
+            active=s.get("edge_input", False), sensitive=bool(edges))
+        sw.connect("notify::active", lambda w, _: self.d.call("EnableEdges", "b", w.get_active()))
+        group.add(sw)
+        group.add(Adw.ActionRow(title="Подключение планшета",
+            subtitle="Включите «Мостик · управление» в специальных возможностях Android и разрешите этот ПК в Мостике. Переход работает без отладки и восстанавливается после входа в GNOME и разблокировки планшета."))
+        return [scheme, group]
+
     def rebuild_settings(self, s):
         for g in getattr(self, "settings_groups", []):
             self.settings.remove(g)
         self.settings_groups = []
+        if any(x["paired"] for x in s["devices"]):
+            for group in self.workspace(s):
+                self.settings.add(group)
+                self.settings_groups.append(group)
         g = Adw.PreferencesGroup(title="Файлы")
         r = row("Папка для принятых файлов", esc(s.get("folder", "")) + " / имя устройства · ID")
         r.add_suffix(button("Изменить", cb=lambda: self.pick_folder("")))
@@ -393,6 +469,10 @@ class ShelfPage(Gtk.Box):
     def __init__(self, win, history):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.win, self.history = win, history
+        self.timeline = Gtk.CheckButton(label="Лента · также показывать файлы, ссылки и заметки",
+                                        margin_top=12, margin_start=24, visible=history)
+        self.timeline.connect("toggled", lambda *_: self.reload())
+        self.append(self.timeline)
         self.search = Gtk.SearchEntry(placeholder_text="Поиск по тексту, файлу или устройству", margin_top=12, margin_start=24, margin_end=24)
         self.search.connect("search-changed", lambda *_: self.reload())
         self.append(self.search)
@@ -420,16 +500,19 @@ class ShelfPage(Gtk.Box):
         else:
             self.composer()
         kinds = ("clip", "image") if self.history else ("text", "link", "file")
+        timeline = self.timeline.get_active()
+        if timeline:
+            kinds = ("clip", "image", "text", "link", "file")
         q = self.search.get_text().casefold()
         items = [i for i in data.get("items", []) if i["kind"] in kinds and q in (i["text"] + " " + names.get(i["peer"], "")).casefold()]
-        items.sort(key=lambda i: (not i["pinned"], -i["time"]))
+        items.sort(key=lambda i: (not timeline and not i["pinned"], -i["time"]))
         g = Adw.PreferencesGroup(title="Записи" if items else "")
         if not items:
             g.add(Adw.StatusPage(icon_name="edit-paste-symbolic" if self.history else "view-list-symbolic",
                                  title="Совпадений нет" if q else "Здесь пока пусто"))
         for i in items:
             g.add(self.item_row(i, names))
-        if items:
+        if items and not timeline:
             clear = Adw.ButtonRow(title="Очистить историю" if self.history else "Убрать незакреплённое")
             clear.add_css_class("destructive-action")
             clear.connect("activated", lambda *_: self.win.d.call("EditShelf", "ss", "clear-history" if self.history else "clear", ""))
@@ -481,6 +564,14 @@ class ShelfPage(Gtk.Box):
             r.add_suffix(button(icon="edit-copy-symbolic", tooltip="Копировать картинку", style="flat", cb=lambda: self.copy_image(i["path"])))
         elif i["kind"] != "file":
             r.add_suffix(button(icon="edit-copy-symbolic", tooltip="Копировать", style="flat", cb=lambda: (self.win.get_clipboard().set(i["text"]), self.win.toast("Скопировано"))))
+        if i["kind"] in ("file","image") and os.path.isfile(i["path"]):
+            source = Gio.File.new_for_path(i["path"])
+            drag = Gtk.DragSource(actions=Gdk.DragAction.COPY)
+            drag.connect("prepare", lambda *_: Gdk.ContentProvider.new_for_value(Gdk.FileList.new_from_list([source])))
+            r.add_controller(drag)
+            r.set_tooltip_text("Перетащите в папку или другое приложение")
+            r.add_suffix(button(icon="document-save-as-symbolic", tooltip="Сохранить копию в другой папке", style="flat",
+                                cb=lambda: self.save_copy(source)))
         if i["kind"] in ("link", "file", "image"):
             uri = i["text"] if i["kind"] == "link" else Gio.File.new_for_path(i["path"]).get_uri()
             r.add_suffix(button(icon="external-link-symbolic" if i["kind"] == "link" else "document-open-symbolic", tooltip="Открыть", style="flat",
@@ -490,6 +581,24 @@ class ShelfPage(Gtk.Box):
                                 cb=lambda: d.call("EditShelf", "ss", "pin", i["id"])))
         r.add_suffix(button(icon="user-trash-symbolic", tooltip="Убрать запись", style="flat", cb=lambda: d.call("EditShelf", "ss", "remove", i["id"])))
         return r
+
+    def save_copy(self, source):
+        def copied(src, res):
+            try:
+                src.copy_finish(res)
+                self.win.toast("Копия сохранена")
+            except GLib.Error as e:
+                self.win.toast("Не удалось сохранить копию · " + e.message)
+        def selected(dialog, result):
+            try:
+                dest = dialog.save_finish(result)
+            except GLib.Error:
+                return
+            if source.equal(dest):
+                self.win.toast("Выберите другое имя или папку")
+                return
+            source.copy_async(dest, Gio.FileCopyFlags.OVERWRITE, GLib.PRIORITY_DEFAULT, None, None, copied)
+        Gtk.FileDialog(title="Сохранить копию", initial_name=source.get_basename()).save(self.win, None, selected)
 
     def copy_image(self, path):
         try:
@@ -512,12 +621,12 @@ class ShareWindow(Adw.ApplicationWindow):
         what = f"Файлов: {len(args.files)}" if args.files else "Текст или ссылка"
         g = Adw.PreferencesGroup(title="Кому отправить?", description=what)
         s = d.state() or {"devices": []}
-        online = [x for x in s["devices"] if x["paired"] and x["connected"]]
+        online = [x for x in s["devices"] if x["paired"] and (x["connected"] or args.files)]
         if not online:
             g.add(Adw.StatusPage(icon_name="network-offline-symbolic", title="Нет устройств на связи"))
         for x in online:
             r = row(("★ " if x.get("favorite") else "") + x["name"], "", markup=False)
-            r.add_suffix(button("Отправить", style="suggested-action", cb=lambda f=x["id"]: self.send(d, f)))
+            r.add_suffix(button("Отправить" if x["connected"] else "В очередь", style="suggested-action", cb=lambda f=x["id"]: self.send(d, f)))
             g.add(r)
         page.add(g)
         tv.set_content(page)
@@ -525,7 +634,13 @@ class ShareWindow(Adw.ApplicationWindow):
 
     def send(self, d, fp):
         if args.files:
-            d.call("SendFiles", "sas", fp, args.files)
+            accepted = d.call("SendFiles", "sas", fp, [os.path.abspath(f) for f in args.files])
+            if accepted != len(args.files):
+                dialog = Adw.AlertDialog(heading="Не все файлы приняты", body=f"В очереди {accepted or 0} из {len(args.files)}. Проверьте доступ к файлам.")
+                dialog.add_response("close", "Закрыть")
+                dialog.connect("response", lambda *_: self.close())
+                dialog.present(self)
+                return
         elif args.text:
             t = args.text.strip()
             if t.startswith(("https://", "http://")) and not any(c.isspace() for c in t):

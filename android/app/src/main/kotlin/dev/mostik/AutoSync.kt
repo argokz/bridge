@@ -84,9 +84,15 @@ object AutoSync {
         }
     }
 
+    @Synchronized fun reset() {
+        job?.cancel()
+        inflight.clear()
+        pending.clear()
+    }
+
     private data class Media(val id: Long, val name: String, val video: Boolean)
 
-    private fun pass(c: Context) {
+    @Synchronized private fun pass(c: Context) {
         val node = Core.node ?: return
         if (!permitted(c)) return
         var budget = BATCH - inflight.size
@@ -96,26 +102,27 @@ object AutoSync {
                 val since = c.prefs().getLong("sync:${s.key}:${d.id}", -1)
                 if (since < 0) continue
                 val done = c.prefs().getStringSet("synced:${s.key}:${d.id}", emptySet())!!
-                for (m in query(c, s, since)) {
-                    if (budget <= 0) return
+                if (budget <= 0) return
+                query(c, s, since, done, budget) { m ->
                     val tag = "${s.key}:${d.id}:${m.id}"
-                    if (m.id.toString() in done || !pending.add(tag)) continue
+                    if (!pending.add(tag)) return@query false
                     val uri = ContentUris.withAppendedId(
                         if (m.video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI, m.id)
                     val fd = runCatching { c.contentResolver.openFileDescriptor(uri, "r")?.detachFd() }.getOrNull()
                     val transfer = if (fd == null) 0uL else node.sendFileFdAlbum(d.id, fd, m.name, uri.toString(), s.album)
                     if (transfer == 0uL) {
                         pending.remove(tag)
-                        continue
+                        return@query false
                     }
                     inflight[transfer] = tag
                     budget--
+                    true
                 }
             }
         }
     }
 
-    private fun query(c: Context, s: Source, since: Long): List<Media> {
+    private fun query(c: Context, s: Source, since: Long, done: Set<String>, limit: Int, enqueue: (Media) -> Boolean) {
         val path = if (Build.VERSION.SDK_INT >= 29) MediaStore.MediaColumns.RELATIVE_PATH else MediaStore.MediaColumns.DATA
         val like = s.dirs.joinToString(" OR ") { "$path LIKE ?" }
         val args = s.dirs.map { if (Build.VERSION.SDK_INT >= 29) "$it%" else "%/$it%" }
@@ -126,21 +133,19 @@ object AutoSync {
             MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString(),
             since.toString(),
         ) + args
-        val out = mutableListOf<Media>()
         c.contentResolver.query(
             MediaStore.Files.getContentUri("external"),
             arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.Files.FileColumns.MEDIA_TYPE),
-            sel, selArgs, "${MediaStore.MediaColumns.DATE_ADDED} ASC",
+            sel, selArgs, "${MediaStore.MediaColumns.DATE_ADDED} ASC, ${MediaStore.MediaColumns._ID} ASC",
         )?.use { cur ->
-            while (cur.moveToNext() && out.size < 200) {
-                out += Media(cur.getLong(0), cur.getString(1) ?: "media", cur.getInt(2) == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO)
+            fillBatch(limit, done, { if (cur.moveToNext()) cur.getLong(0) else null }) { id ->
+                enqueue(Media(id, cur.getString(1) ?: "media", cur.getInt(2) == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO))
             }
         }
-        return out
     }
 
     /** Итог передачи. true — это была передача умной папки (обычное уведомление не нужно). */
-    fun onDone(c: Context, scope: CoroutineScope, transfer: ULong, ok: Boolean): Boolean {
+    @Synchronized fun onDone(c: Context, scope: CoroutineScope, transfer: ULong, ok: Boolean): Boolean {
         val tag = inflight.remove(transfer) ?: return false
         pending.remove(tag)
         if (ok) {
@@ -153,7 +158,7 @@ object AutoSync {
             }
             sent.value++
         }
-        if (inflight.isEmpty()) kick(c, scope, 500) // следующая пачка
+        if (inflight.isEmpty()) kick(c, scope, if (ok) 500 else 30_000) // следующая пачка
         return true
     }
 }
