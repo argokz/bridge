@@ -33,6 +33,9 @@
         <activity android:name=".ClipGrabActivity" android:exported="false"
             android:theme="@style/Mostik.Invisible" android:excludeFromRecents="true"
             android:noHistory="true" android:taskAffinity="" android:launchMode="singleInstance" />
+        <activity android:name=".DropActivity" android:exported="false"
+            android:theme="@style/Mostik.Invisible" android:excludeFromRecents="true"
+            android:taskAffinity="" />
         <activity android:name=".ShareActivity" android:exported="true"
             android:label="Мостик" android:theme="@style/Mostik"
             android:excludeFromRecents="true"

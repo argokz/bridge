@@ -22,10 +22,15 @@ class EdgeInput : AccessibilityService() {
     override fun onInterrupt() { cancel() }
     override fun onDestroy() {
         cancel()
+        keyboard(false)
         if (current.value === this) current.value = null
         super.onDestroy()
     }
     fun cancel() { press = null }
+    /** While the PC cursor is here, typing comes from the PC keyboard: keep the on-screen one hidden. */
+    fun keyboard(hidden: Boolean) {
+        runCatching { softKeyboardController.setShowMode(if (hidden) SHOW_MODE_HIDDEN else SHOW_MODE_AUTO) }
+    }
     fun down(x:Int,y:Int) { press = Triple(x,y,SystemClock.uptimeMillis()) }
     fun up(x:Int,y:Int) {
         val (a,b,t) = press ?: return

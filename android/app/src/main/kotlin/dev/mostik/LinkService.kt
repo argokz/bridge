@@ -25,6 +25,9 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
+import android.provider.DocumentsContract
+import android.provider.MediaStore
+import android.os.Environment
 import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -50,6 +53,7 @@ class LinkService : Service() {
         private const val CH_LINK = "link"
         private const val CH_ALERT = "alert"
         private const val CH_FILES = "files"
+        private const val CH_RECEIVED = "files_received"
         private const val ACT_STOP_RING = "dev.mostik.STOP_RING"
         fun start(c: Context) = c.startForegroundService(Intent(c, LinkService::class.java))
 
@@ -78,6 +82,10 @@ class LinkService : Service() {
         nm.createNotificationChannel(NotificationChannel(CH_LINK, "Состояние связи", NotificationManager.IMPORTANCE_MIN))
         nm.createNotificationChannel(NotificationChannel(CH_ALERT, "Поиск телефона, ссылки, сопряжение", NotificationManager.IMPORTANCE_HIGH))
         nm.createNotificationChannel(NotificationChannel(CH_FILES, "Файлы", NotificationManager.IMPORTANCE_LOW))
+        // Received files pop up as a banner (no sound) with «Открыть» / «Показать в папке».
+        nm.createNotificationChannel(NotificationChannel(CH_RECEIVED, "Принятые файлы", NotificationManager.IMPORTANCE_HIGH).apply {
+            setSound(null, null); enableVibration(false)
+        })
         // Короткий баннер без звука и вибрации: заметно, но не навязчиво.
         runCatching { nm.deleteNotificationChannel("handoff") }
         nm.createNotificationChannel(NotificationChannel("handoff_banner", "Продолжить с компьютера", NotificationManager.IMPORTANCE_HIGH).apply {
@@ -353,12 +361,37 @@ class LinkService : Service() {
                 node.rememberItem(id, r.name, r.uri, true)
                 val view = Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse(r.uri), mime(r.name))
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                nm.notify(notificationId, Notification.Builder(this@LinkService, CH_FILES).setSmallIcon(R.drawable.ic)
-                    .setContentTitle("Получено · $sender").setContentText(r.name)
+                val open = PendingIntent.getActivity(this@LinkService, notificationId * 2, Intent.createChooser(view, r.name)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE)
+                val folder = PendingIntent.getActivity(this@LinkService, notificationId * 2 + 1,
+                    folderIntent(r.uri, File(path).parentFile?.name.orEmpty()), PendingIntent.FLAG_IMMUTABLE)
+                val icon = android.graphics.drawable.Icon.createWithResource(this@LinkService, R.drawable.ic)
+                nm.notify(notificationId, Notification.Builder(this@LinkService, CH_RECEIVED).setSmallIcon(R.drawable.ic)
+                    .setContentTitle("Получен файл · $sender").setContentText(r.name)
                     .setStyle(Notification.BigTextStyle().bigText("${r.name}\n${r.where}")).setAutoCancel(true)
-                    .setContentIntent(PendingIntent.getActivity(this@LinkService, notificationId, view, PendingIntent.FLAG_IMMUTABLE)).build())
+                    .setContentIntent(open)
+                    .addAction(Notification.Action.Builder(icon, "Открыть", open).build())
+                    .addAction(Notification.Action.Builder(icon, "Показать в папке", folder).build()).build())
             }.onFailure { Core.error.value = "Файл получен, но недоступен · ${it.message}" }
         }
+    }
+
+    /** Folder of a received file in the system file manager, or the app's «Файлы» list as a fallback. */
+    private fun folderIntent(uri: String, folder: String): Intent {
+        val u = Uri.parse(uri)
+        val docs = "com.android.externalstorage.documents"
+        val dir = when {
+            u.authority == docs && DocumentsContract.isDocumentUri(this, u) ->
+                DocumentsContract.getDocumentId(u).substringBeforeLast('/', "").takeIf { it.isNotEmpty() }
+            u.authority == MediaStore.AUTHORITY && folder.isNotEmpty() ->
+                "primary:${Environment.DIRECTORY_DOWNLOADS}/Мостик/$folder"
+            else -> null
+        }
+        val app = Intent(this, MainActivity::class.java).putExtra("tab", 2).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        if (dir == null) return app
+        val view = Intent(Intent.ACTION_VIEW).setDataAndType(DocumentsContract.buildDocumentUri(docs, dir), DocumentsContract.Document.MIME_TYPE_DIR)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return if (view.resolveActivity(packageManager) != null) view else app
     }
 
     private fun deviceName(): String =

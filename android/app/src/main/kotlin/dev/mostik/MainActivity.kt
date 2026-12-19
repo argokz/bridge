@@ -40,9 +40,15 @@ class MainActivity : ComponentActivity() {
         LinkService.start(this)
         enableEdgeToEdge()
         setContent { MostikTheme { Home() } }
+        openTab(intent)
     }
+    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); openTab(intent) }
+    private fun openTab(i: Intent?) { i?.getIntExtra("tab", -1)?.takeIf { it >= 0 }?.let { requestedTab.value = it } }
     override fun onResume() { super.onResume(); Core.node?.refresh() }
 }
+
+/** Tab asked for by a notification («Файлы» = 2). */
+internal val requestedTab = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
 
 @Composable fun MostikTheme(content: @Composable () -> Unit) {
     val colors = if (isSystemInDarkTheme()) darkColorScheme(
@@ -100,6 +106,8 @@ class MainActivity : ComponentActivity() {
     val transfers by Core.transfers.collectAsStateWithLifecycle()
     val error by Core.error.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    val requested by requestedTab.collectAsStateWithLifecycle()
+    LaunchedEffect(requested) { requested?.let { tab = it; requestedTab.value = null } }
     var target by rememberSaveable { mutableStateOf("") }
     var forget by remember { mutableStateOf<Device?>(null) }
     val scope = rememberCoroutineScope()

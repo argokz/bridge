@@ -569,8 +569,11 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
                     app,
                     0,
                     "document-save-symbolic",
-                    &format!("Получено · {sender}"),
-                    path.as_deref().unwrap_or(&name),
+                    &format!("Получен файл · {sender}"),
+                    &path.as_deref().map_or_else(|| name.clone(), |p| {
+                        let dir = Path::new(p).parent().map(|d| d.display().to_string()).unwrap_or_default();
+                        format!("{name}\nПапка: {dir}")
+                    }),
                     &["open", "Открыть", "folder", "Показать в папке"],
                     false,
                 )
@@ -712,12 +715,26 @@ async fn on_action(app: &Arc<App>, id: u32, key: String) {
         return;
     }
     if let Some(path) = file {
-        let target = if key == "folder" {
-            path.parent().map(Path::to_path_buf).unwrap_or(path)
+        if key == "folder" {
+            // Nautilus opens the folder with the file selected; plain xdg-open only shows the folder.
+            let shown = app
+                .dbus
+                .call_method(
+                    Some("org.freedesktop.FileManager1"),
+                    "/org/freedesktop/FileManager1",
+                    Some("org.freedesktop.FileManager1"),
+                    "ShowItems",
+                    &(vec![file_uri(&path)], ""),
+                )
+                .await
+                .is_ok();
+            if !shown {
+                let dir = path.parent().map(Path::to_path_buf).unwrap_or(path);
+                spawn_detached("xdg-open", &[dir.to_string_lossy().as_ref()]);
+            }
         } else {
-            path
-        };
-        spawn_detached("xdg-open", &[target.to_string_lossy().as_ref()]);
+            spawn_detached("xdg-open", &[path.to_string_lossy().as_ref()]);
+        }
         return;
     }
     let Some((phone_key, reply)) = phone else {
@@ -754,6 +771,25 @@ async fn on_action(app: &Arc<App>, id: u32, key: String) {
     } else if key.starts_with('a') {
         app.node.notif_action(source, phone_key, idx);
     }
+}
+
+/// file:// URI with percent-encoding (Cyrillic and spaces in «Загрузки/Мостик/…»).
+fn file_uri(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[test]
+fn file_uri_encodes_spaces_and_cyrillic() {
+    assert_eq!(file_uri(Path::new("/home/a/Мы b.pdf")), "file:///home/a/%D0%9C%D1%8B%20b.pdf");
 }
 
 fn on_closed(app: &App, id: u32, reason: u32) {

@@ -92,6 +92,7 @@ internal class EdgeSession(private val c: Context) {
     private val lock = c.getSystemService(KeyguardManager::class.java)
     private val power = c.getSystemService(PowerManager::class.java)
     private var cursor: EdgeCursor? = null
+    private var drop: EdgeDrop? = null
     private var input: EdgeInput? = null
     private var token = ""
     private var last = 0L
@@ -129,7 +130,7 @@ internal class EdgeSession(private val c: Context) {
             service.getSystemService(WindowManager::class.java).defaultDisplay.getRealSize(size)
             if (token!=nonce || service!==input || size!=bounds || peer?.side!=side) {
                 close()
-                token=nonce; bounds=size; input=service; cursor=EdgeCursor(service)
+                token=nonce; bounds=size; input=service; cursor=EdgeCursor(service); drop=EdgeDrop(service,id,side)
                 edgePeer.value=EdgePeer(id,side)
                 main.postDelayed(expiry,300)
             }
@@ -141,8 +142,8 @@ internal class EdgeSession(private val c: Context) {
         fun num(i:Int) = a.getOrNull(i)?.toIntOrNull()
         when(a[0]) {
             "bye" -> close()
-            "leave" -> { active=false; service.cancel(); cursor?.draw(-1,-1) }
-            "enter" -> active=true
+            "leave" -> { active=false; service.cancel(); service.keyboard(false); cursor?.draw(-1,-1) }
+            "enter" -> { active=true; service.keyboard(true) }
             "key" -> if (active) service.key(num(2)?:return,num(3)?:return,num(4)==1)
             else -> {
                 if (!active) return
@@ -161,7 +162,8 @@ internal class EdgeSession(private val c: Context) {
     }
     fun close() {
         main.removeCallbacks(expiry)
-        cursor?.close(); cursor=null; input?.cancel(); input=null
+        cursor?.close(); cursor=null; drop?.close(); drop=null
+        input?.cancel(); input?.keyboard(false); input=null
         edgePeer.value=null; token=""; active=false
     }
 }
