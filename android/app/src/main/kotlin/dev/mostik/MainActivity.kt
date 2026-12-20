@@ -183,6 +183,9 @@ internal val requestedTab = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
                                         OutlinedButton({ DeskActivity.start(c, d.id, 0) }, Modifier.weight(1f)) { Text("Второй экран") }
                                         OutlinedButton({ DeskActivity.start(c, d.id, 1) }, Modifier.weight(1f)) { Text("Управлять ПК") }
                                     }
+                                    if (d.connected && d.scan) OutlinedButton({ c.startActivity(ScanActivity.intent(c, d.id)) }, Modifier.fillMaxWidth()) {
+                                        Text("Отсканировать документ на «${d.name}»")
+                                    }
                                     if (d.model == "Linux") EdgeControl(d)
                                     AutoClipRow(d)
                                     PcFolders(d)

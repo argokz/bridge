@@ -155,7 +155,7 @@ class Window(Adw.ApplicationWindow):
             self.pending_token = p.get("token")
             self.pair_dialog(p)
         sig = json.dumps([
-            [(x["id"], x["name"], x["paired"], x["connected"], x.get("autoclip"), x.get("favorite"), x.get("folder"), x.get("remote_files"), x.get("files"), x.get("audio")) for x in s["devices"]],
+            [(x["id"], x["name"], x["paired"], x["connected"], x.get("autoclip"), x.get("favorite"), x.get("folder"), x.get("remote_files"), x.get("files"), x.get("audio"), x.get("scan")) for x in s["devices"]],
             s.get("edges"), s.get("edge_input"), s.get("shared_folders"), s.get("audio"), s.get("cameras", []), s.get("handoff_off", []), s.get("folder"), bool(s["transfers"]),
         ])
         if sig != self.signature:
@@ -254,6 +254,11 @@ class Window(Adw.ApplicationWindow):
                 else:
                     r.add_suffix(button("Включить", cb=lambda: self.set_audio(fp)))
                 g.add(r)
+            if x.get("scan"):
+                r = row("Сканер", "Снимите документ устройством — PDF откроется здесь")
+                r.add_prefix(Gtk.Image(icon_name="scanner-symbolic"))
+                r.add_suffix(button("Отсканировать", cb=lambda: self.scan(fp)))
+                g.add(r)
             r = row("Экран устройства", "Видеорежим scrcpy · требуется ADB")
             r.add_prefix(Gtk.Image(icon_name="video-display-symbolic"))
             r.add_suffix(button("Открыть", cb=lambda: self.d.call("ShowScreen", "s", fp)))
@@ -310,6 +315,12 @@ class Window(Adw.ApplicationWindow):
         forget.add_css_class("destructive-action")
         forget.connect("activated", lambda *_: self.confirm_forget(x))
         g.add(forget)
+
+    def scan(self, fp):
+        if self.d.call("Scan", "s", fp):
+            self.toast("Нажмите уведомление на устройстве и снимите страницы")
+        else:
+            self.toast("Устройство не на связи или не обновлено")
 
     def set_audio(self, fp):
         if not self.d.call("SetAudio", "sb", fp, True):

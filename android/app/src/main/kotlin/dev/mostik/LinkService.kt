@@ -211,6 +211,13 @@ class LinkService : Service() {
             is Event.ContinueTaken -> {}
             is Event.AudioStart -> playSound(id, sender, e.rate.toInt(), e.channels.toInt())
             is Event.AudioStopped -> if (sound?.fp == id) stopSound()
+            is Event.ScanRequest -> {
+                val open = PendingIntent.getActivity(this, 11, ScanActivity.intent(this, id), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                nm.notify(11, Notification.Builder(this, CH_ALERT).setSmallIcon(R.drawable.ic)
+                    .setContentTitle("«$sender» просит отсканировать документ")
+                    .setContentText("Нажмите, чтобы снять страницы. PDF сам откроется на компьютере")
+                    .setContentIntent(open).setAutoCancel(true).setTimeoutAfter(15 * 60 * 1000L).build())
+            }
             is Event.NotifAction -> if (notices) NotifService.action(e.key, e.index.toInt())
             is Event.NotifReply -> if (notices) NotifService.reply(e.key, e.index.toInt(), e.text)
             is Event.NotifDismiss -> if (notices) NotifService.dismiss(e.key)

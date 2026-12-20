@@ -17,6 +17,7 @@ const proxyFactory = Gio.DBusProxy.makeProxyWrapper(`<node><interface name="dev.
   <method name="ShowScreen"><arg type="s" direction="in"/></method>
   <method name="OpenFiles"><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
   <method name="OpenHandoff"/>
+  <method name="Scan"><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
   <method name="SetAudio"><arg type="s" direction="in"/><arg type="b" direction="in"/><arg type="b" direction="out"/></method>
   <method name="SetHandoff"><arg type="s" direction="in"/><arg type="b" direction="in"/><arg type="b" direction="out"/></method>
   <method name="ShowInput"><arg type="s" direction="in"/></method>
@@ -93,6 +94,11 @@ const Indicator = GObject.registerClass(class MostikIndicator extends PanelMenu.
                 sep(m);
                 if (d.remote_files > 0)
                     m.addAction('Файлы устройства', () => proxy.OpenFilesRemote(d.id), 'folder-remote-symbolic');
+                if (d.scan)
+                    m.addAction('Отсканировать документ', () => {
+                        proxy.ScanRemote(d.id);
+                        Main.notify('Мостик', `Нажмите уведомление на «${d.name}» и снимите страницы`);
+                    }, 'scanner-symbolic');
                 if (s.audio === d.id)
                     m.addAction('Вернуть звук на ПК', () => proxy.SetAudioRemote(d.id, false), 'audio-speakers-symbolic');
                 else if (d.audio)
