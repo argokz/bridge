@@ -12,7 +12,7 @@ if [[ "$(uname -m)" != arm64 || ! -x "$host" ]]; then
 fi
 app="$HOME/Applications/Мостик.app"
 mkdir -p "$app/Contents/MacOS"
-xcrun swiftc -swift-version 5 -O -framework AppKit -framework UserNotifications macos/main.swift -o "$app/Contents/MacOS/Mostik"
+xcrun swiftc -swift-version 5 -O -target "$(uname -m)-apple-macos$MACOSX_DEPLOYMENT_TARGET" -framework AppKit -framework UserNotifications macos/main.swift -o "$app/Contents/MacOS/Mostik"
 install -m755 "$host" "$app/Contents/MacOS/mostik-host"
 install -m644 macos/Info.plist "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
