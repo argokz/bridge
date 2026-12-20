@@ -157,6 +157,8 @@ pub enum Msg {
         title: String,
     },
     Edge { packet: String },
+    /// Какой доступ к своим файлам отправитель даёт получателю (fs::OFF/READ/WRITE).
+    FilesOffer { mode: u8 },
 }
 
 impl Msg {

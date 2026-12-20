@@ -149,8 +149,8 @@ class Window(Adw.ApplicationWindow):
             self.pending_token = p.get("token")
             self.pair_dialog(p)
         sig = json.dumps([
-            [(x["id"], x["name"], x["paired"], x["connected"], x.get("autoclip"), x.get("favorite"), x.get("folder")) for x in s["devices"]],
-            s.get("edges"), s.get("edge_input"), s.get("cameras", []), s.get("handoff_off", []), s.get("folder"), bool(s["transfers"]),
+            [(x["id"], x["name"], x["paired"], x["connected"], x.get("autoclip"), x.get("favorite"), x.get("folder"), x.get("remote_files"), x.get("files")) for x in s["devices"]],
+            s.get("edges"), s.get("edge_input"), s.get("shared_folders"), s.get("cameras", []), s.get("handoff_off", []), s.get("folder"), bool(s["transfers"]),
         ])
         if sig != self.signature:
             names_changed = self.signature is None or json.loads(sig)[0] != json.loads(self.signature)[0]
@@ -232,6 +232,13 @@ class Window(Adw.ApplicationWindow):
         g.set_header_suffix(box)
         self.file_target(g, fp)
         if on:
+            shared = x.get("remote_files", 0)
+            r = row("Файлы устройства", ("Память устройства в «Файлах» · " + ("просмотр и изменение" if shared == 2 else "только просмотр")) if shared
+                    else "Включите на устройстве: Мостик → Устройства → «Показывать файлы на этом ПК»")
+            r.add_prefix(Gtk.Image(icon_name="folder-remote-symbolic"))
+            if shared:
+                r.add_suffix(button("Открыть", cb=lambda: self.d.call("OpenFiles", "s", fp)))
+            g.add(r)
             r = row("Экран устройства", "Видеорежим scrcpy · требуется ADB")
             r.add_prefix(Gtk.Image(icon_name="video-display-symbolic"))
             r.add_suffix(button("Открыть", cb=lambda: self.d.call("ShowScreen", "s", fp)))
@@ -266,6 +273,17 @@ class Window(Adw.ApplicationWindow):
                            active=fp not in s.get("handoff_off", []))
         sw.connect("notify::active", lambda w, _p: self.d.call("SetHandoff", "sb", fp, w.get_active()))
         g.add(sw)
+        mine = x.get("files", 0)
+        folders = ", ".join(f["name"] for f in s.get("shared_folders", [])) or "ничего (добавьте в «Настройках»)"
+        sw = Adw.SwitchRow(title="Папки ПК на устройстве", active=bool(mine),
+                           subtitle=f"Устройство увидит: {folders}. Оно откроет их в «Файлах» Android и в окнах выбора файлов.")
+        sw.connect("notify::active", lambda w, _p: self.d.call("SetFileShare", "sy", fp, 1 if w.get_active() else 0))
+        g.add(sw)
+        if mine:
+            sw = Adw.SwitchRow(title="Разрешить изменения", subtitle="Устройство сможет сохранять, переименовывать и удалять файлы в этих папках",
+                               active=mine == 2)
+            sw.connect("notify::active", lambda w, _p: self.d.call("SetFileShare", "sy", fp, 2 if w.get_active() else 1))
+            g.add(sw)
         sw = Adw.SwitchRow(title="Избранное", subtitle="Первым в списках и в меню «Поделиться»", active=bool(x.get("favorite")))
         sw.connect("notify::active", lambda w, _p: self.d.call("SetFavorite", "sb", fp, w.get_active()))
         g.add(sw)
@@ -339,6 +357,46 @@ class Window(Adw.ApplicationWindow):
                 return
             self.send_paths(fp, [files.get_item(i).get_path() for i in range(files.get_n_items())])
         dlg.open_multiple(self, None, done)
+
+    # ───── папки ПК для устройств ─────
+
+    def shared_group(self, s):
+        folders = s.get("shared_folders", [])
+        g = Adw.PreferencesGroup(title="Папки ПК для устройств",
+            description="Что увидят устройства, которым вы открыли папки ПК (переключатель в карточке устройства).")
+        for f in folders:
+            r = row(esc(f["name"]), esc(f["path"]))
+            r.add_prefix(Gtk.Image(icon_name="folder-symbolic"))
+            r.add_suffix(button(icon="list-remove-symbolic", tooltip="Не показывать устройствам", style="flat",
+                                cb=lambda f=f: self.save_shared([x for x in folders if x["path"] != f["path"]])))
+            g.add(r)
+        known = {f["path"] for f in folders}
+        # Подключённые диски: флешки, второй диск, разделы (кроме уже открытых).
+        for m in Gio.VolumeMonitor.get().get_mounts():
+            root = m.get_root().get_path()
+            if root and root not in known and os.path.isdir(root) and not m.is_shadowed():
+                r = row(esc(m.get_name()), esc(root) + " · диск")
+                r.add_prefix(Gtk.Image(gicon=m.get_symbolic_icon()))
+                r.add_suffix(button("Добавить", cb=lambda n=m.get_name(), p=root: self.save_shared(folders + [{"name": n, "path": p}])))
+                g.add(r)
+        add = Adw.ButtonRow(title="Добавить папку…", start_icon_name="list-add-symbolic")
+        add.connect("activated", lambda *_: self.add_shared(folders))
+        g.add(add)
+        return g
+
+    def save_shared(self, folders):
+        if not self.d.call("SetSharedFolders", "s", json.dumps(folders, ensure_ascii=False)):
+            self.toast("Не удалось сохранить список папок")
+
+    def add_shared(self, folders):
+        def done(d, res):
+            try:
+                path = d.select_folder_finish(res).get_path()
+            except GLib.Error:
+                return
+            if path and path not in {f["path"] for f in folders}:
+                self.save_shared(folders + [{"name": os.path.basename(path.rstrip("/")) or path, "path": path}])
+        Gtk.FileDialog(title="Папка для устройств").select_folder(self, None, done)
 
     def pick_folder(self, fp):
         dlg = Gtk.FileDialog(title="Папка приёма")
@@ -446,6 +504,9 @@ class Window(Adw.ApplicationWindow):
         r.add_suffix(button("Изменить", cb=lambda: self.pick_folder("")))
         g.add(r)
         g.add(row("Фото и скриншоты (умные папки)", "«Изображения/Мостик/устройство/альбом» — включается на телефоне"))
+        self.settings.add(g)
+        self.settings_groups.append(g)
+        g = self.shared_group(s)
         self.settings.add(g)
         self.settings_groups.append(g)
         g = Adw.PreferencesGroup(title="Служба")

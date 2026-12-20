@@ -35,6 +35,17 @@ pub struct Device {
     pub charging: bool,
     pub rtt_ms: u32,
     pub folder: String,
+    /// Доступ к моим файлам, который я дал этому устройству: 0 — нет, 1 — просмотр, 2 — изменение.
+    pub files: u8,
+    /// Доступ к файлам этого устройства, который оно дало мне.
+    pub remote_files: u8,
+}
+/// Папка, открытая соседям: имя, которое они увидят, и путь здесь.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct SharedFolder {
+    pub name: String,
+    pub path: String,
 }
 #[derive(Clone, Debug, Default, serde::Serialize)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
@@ -73,6 +84,8 @@ pub struct NotifData {
 #[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
 pub enum Event {
     Edge { packet: String },
+    /// Сосед изменил файл в открытой ему папке (путь на этом устройстве).
+    FsChanged { path: String },
     ShelfChanged,
     State {
         state: StateInfo,

@@ -16,6 +16,9 @@
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <uses-permission android:name="android.permission.READ_LOGS" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- Файлы устройства на ПК: только после явного разрешения пользователя и включения для пары. -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
 
     <application android:name=".App" android:label="Мостик" android:icon="@drawable/ic"
         android:allowBackup="false" android:theme="@style/Mostik">
@@ -55,6 +58,12 @@
             android:authorities="dev.mostik.files" android:exported="false"
             android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/paths"/>
+        </provider>
+        <!-- Папки ПК в «Файлах» Android и в окнах выбора файлов. Доступ только через систему (MANAGE_DOCUMENTS). -->
+        <provider android:name=".MostikDocuments" android:authorities="dev.mostik.documents"
+            android:exported="true" android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter><action android:name="android.content.action.DOCUMENTS_PROVIDER" /></intent-filter>
         </provider>
         <service android:name=".EdgeInput" android:exported="true" android:label="Мостик · управление"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">

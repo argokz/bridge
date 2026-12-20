@@ -37,6 +37,8 @@ struct Desk {
     handoff_off: std::collections::BTreeSet<String>,
     edges: HashMap<String, String>,
     edge_input: bool,
+    /// Папки ПК, открытые устройствам (доступ включается для каждого отдельно).
+    shared_folders: Vec<mostik_core::SharedFolder>,
     /// ключ уведомления телефона → (id на рабочем столе, хеш содержимого)
     notifs: HashMap<String, (u32, u64)>,
     notifs_rev: HashMap<u32, (String, Vec<usize>)>,
@@ -62,6 +64,8 @@ struct App {
     d: Mutex<Desk>,
     /// «Экран компьютера» на устройствах: id устройства → сеанс GNOME.
     shares: tokio::sync::Mutex<HashMap<String, share::Session>>,
+    /// Локальный WebDAV-шлюз: файлы устройств в Nautilus.
+    dav: Option<mostik_core::dav::Gateway>,
 }
 
 struct Fwd(mpsc::Sender<(String, Event)>);
@@ -121,6 +125,14 @@ impl Daemon {
     }
     async fn send_clip_image(&self, id: String, mime: String, data: Vec<u8>) -> bool {
         self.app.node.send_clip_image(id, mime, data)
+    }
+    /// Открыть файлы устройства в Nautilus (WebDAV через gvfs).
+    async fn open_files(&self, id: String) -> bool {
+        let Some(uri) = files_uri(&self.app, &id) else {
+            return false;
+        };
+        spawn_detached("gio", &["open", &uri]);
+        true
     }
     /// Открыть экран устройства в окне (scrcpy). Ошибки показываются уведомлением.
     async fn show_screen(&self, id: String) {
@@ -185,6 +197,27 @@ impl Daemon {
     async fn edge_reply(emitter: &SignalEmitter<'_>, id: &str, packet: &str) -> zbus::Result<()>;
     // Kept for pre-0.6 GNOME extensions. The dedicated InputCapture helper owns the boundary.
     async fn cross_edge(&self, _edge: String, _id: String) {}
+    /// Доступ устройства к папкам ПК: 0 — нет, 1 — просмотр, 2 — просмотр и изменение.
+    async fn set_file_share(&self, id: String, mode: u8) -> bool {
+        let ok = self.app.node.set_file_share(id, mode);
+        emit_state(&self.app).await;
+        ok
+    }
+    /// Какие папки ПК видят устройства: JSON [{"name","path"}].
+    async fn set_shared_folders(&self, folders: String) -> bool {
+        let Ok(list) = serde_json::from_str::<Vec<mostik_core::SharedFolder>>(&folders) else {
+            return false;
+        };
+        let list: Vec<_> = list.into_iter().filter(|f| Path::new(&f.path).is_absolute() && Path::new(&f.path).is_dir()).take(32).collect();
+        self.app.node.set_shared_folders(list.clone());
+        let saved = {
+            let mut d = self.app.d.lock().unwrap();
+            d.shared_folders = list;
+            save_desktop(&d)
+        };
+        emit_state(&self.app).await;
+        saved
+    }
     /// Предлагать ли на ПК «Продолжить с …» для ссылок с этого устройства.
     async fn set_handoff(&self, id: String, on: bool) -> bool {
         let saved = {
@@ -266,12 +299,13 @@ fn state_json(app: &App) -> Value {
     let d = app.d.lock().unwrap();
     let s = &d.state;
     json!({
-        "local_id":app.node.fingerprint(), "devices":s.devices,"searching":s.searching,"folder":s.download_dir,
+        "local_id":app.node.fingerprint(), "devices":s.devices,
+        "files": s.devices.iter().filter(|x| x.remote_files > 0).filter_map(|x| files_uri(app, &x.id).map(|u| (x.id.clone(), u))).collect::<HashMap<_, _>>(),"searching":s.searching,"folder":s.download_dir,
         "pending":s.pairing_code.as_ref().map(|c|json!({"name":s.pairing_name,"code":c,"token":s.request_id})),
         "cameras": d.screens.iter().filter(|(k, p)| k.starts_with("camera:") && alive(**p)).map(|(k, _)| &k[7..]).collect::<Vec<_>>(),
         "camera_ready": screen::camera_sink().is_some(),
         "desk_rects": d.desk_rects.iter().map(|r| [r.0, r.1, r.2, r.3]).collect::<Vec<_>>(),
-        "edges": d.edges, "edge_input": d.edge_input,
+        "edges": d.edges, "edge_input": d.edge_input, "shared_folders": d.shared_folders,
         "handoff_off": d.handoff_off.iter().collect::<Vec<_>>(),
         // Предложение продолжить живёт 15 минут.
         "handoff": d.handoff.as_ref().filter(|h| h.3.elapsed().as_secs() < 900).map(|(dev, url, title, _)| json!({
@@ -408,6 +442,7 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
                 d.state = state;
                 (code_now, old)
             };
+            sync_bookmarks(app);
             if old_notif != 0 {
                 let _ = app.notif.close_notification(old_notif).await;
             }
@@ -602,7 +637,7 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
         Event::NotifAction { .. }
         | Event::NotifReply { .. }
         | Event::NotifDismiss { .. }
-        | Event::Edge { .. } | Event::NeedIcon { .. } => {}
+        | Event::Edge { .. } | Event::FsChanged { .. } | Event::NeedIcon { .. } => {}
     }
 }
 
@@ -812,6 +847,66 @@ async fn show_in_folder(app: &App, paths: &[PathBuf]) {
     }
 }
 
+const DAV_PORT: u16 = 47822;
+
+/// Секретный префикс путей шлюза. Хранится, чтобы закладки Nautilus жили между перезапусками.
+fn dav_token() -> anyhow::Result<String> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let path = desktop_path().with_file_name("dav-token");
+    if let Ok(t) = std::fs::read_to_string(&path) {
+        let t = t.trim().to_owned();
+        if t.len() >= 32 && t.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Ok(t);
+        }
+    }
+    let mut raw = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut raw)?;
+    let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
+    std::io::Write::write_all(&mut f, token.as_bytes())?;
+    Ok(token)
+}
+
+/// dav://127.0.0.1:порт/префикс/устройство/ — если устройство открыло мне файлы.
+fn files_uri(app: &App, id: &str) -> Option<String> {
+    let dav = app.dav.as_ref()?;
+    app.node.state().devices.iter().find(|d| d.id == id && d.paired && d.remote_files > 0)?;
+    Some(dav.device_uri(id, "dav"))
+}
+
+/// Закладки Nautilus «Мостик · имя» для устройств, открывших файлы.
+/// Отключённое устройство сохраняет закладку; закрывшее доступ или отвязанное — теряет.
+fn sync_bookmarks(app: &App) {
+    let Some(dav) = app.dav.as_ref() else { return };
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return };
+    let path = home.join(".config/gtk-3.0/bookmarks");
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let marker = format!("/{}/", dav.token);
+    let had: std::collections::HashSet<String> = old
+        .lines()
+        .filter_map(|l| l.split_once(&marker).map(|(_, rest)| rest.chars().take(16).collect()))
+        .collect();
+    let mut lines: Vec<String> = old.lines().filter(|l| !l.contains(&marker)).map(str::to_owned).collect();
+    for d in app.node.state().devices.iter().filter(|d| d.paired) {
+        let short: String = d.id.chars().take(16).collect();
+        let keep = if d.connected { d.remote_files > 0 } else { had.contains(&short) };
+        if keep {
+            lines.push(format!("{} Мостик · {}", dav.device_uri(&d.id, "dav"), d.name.replace('\n', " ")));
+        }
+    }
+    let mut new = lines.join("\n");
+    if !new.is_empty() {
+        new.push('\n');
+    }
+    if new != old {
+        let _ = std::fs::create_dir_all(path.parent().unwrap());
+        let tmp = path.with_extension("mostik-tmp");
+        if std::fs::write(&tmp, &new).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
+            eprintln!("закладки Nautilus не обновлены");
+        }
+    }
+}
+
 /// file:// URI with percent-encoding (Cyrillic and spaces in «Загрузки/Мостик/…»).
 fn file_uri(path: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
@@ -926,6 +1021,7 @@ async fn main() -> Result<()> {
         d: Mutex::new(Desk {
             state: node.state(),
             handoff_off: load_desktop(),
+            shared_folders: load_shared_folders(&home),
             albums: xdg_dir(&home, "XDG_PICTURES_DIR", "Pictures").join("Мостик"),
             edges: load_edges(&node.state()),
             edge_input: std::fs::read(desktop_path()).ok()
@@ -934,7 +1030,14 @@ async fn main() -> Result<()> {
             ..Default::default()
         }),
         shares: tokio::sync::Mutex::new(HashMap::new()),
+        dav: dav_token()
+            .and_then(|t| mostik_core::dav::start(node.clone(), DAV_PORT, t))
+            .map_err(|e| eprintln!("файлы устройств: {e:#}"))
+            .ok(),
     });
+    sync_bookmarks(&app);
+    let folders = app.d.lock().unwrap().shared_folders.clone();
+    node.set_shared_folders(folders);
     let a = app.clone();
     tokio::spawn(async move { share_watch(a).await });
     dbus.object_server()
@@ -1147,8 +1250,17 @@ fn load_desktop() -> std::collections::BTreeSet<String> {
         .unwrap_or_default()
 }
 
+/// Открытые устройствам папки ПК. По умолчанию — домашняя (доступ всё равно выключен у каждого устройства).
+fn load_shared_folders(home: &Path) -> Vec<mostik_core::SharedFolder> {
+    std::fs::read(desktop_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| serde_json::from_value(v["shared_folders"].clone()).ok())
+        .unwrap_or_else(|| vec![mostik_core::SharedFolder { name: "Домашняя папка".into(), path: home.to_string_lossy().into() }])
+}
+
 fn save_desktop(d: &Desk) -> bool {
-    let v = json!({ "handoff_off": d.handoff_off, "edges": d.edges, "edge_input":d.edge_input });
+    let v = json!({ "handoff_off": d.handoff_off, "edges": d.edges, "edge_input":d.edge_input, "shared_folders": d.shared_folders });
     let tmp = desktop_path().with_extension("tmp");
     std::fs::write(&tmp, v.to_string()).and_then(|_| std::fs::rename(&tmp, desktop_path())).is_ok()
 }

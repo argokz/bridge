@@ -10,7 +10,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         Arc, Mutex, RwLock,
     },
     time::Duration,
@@ -53,6 +53,9 @@ struct Record {
     /// Автобуфер: всё, что копируется здесь, сразу уходит этому устройству.
     #[serde(default)]
     autoclip: bool,
+    /// Доступ этого устройства к моим файлам (fs::OFF/READ/WRITE).
+    #[serde(default)]
+    files: u8,
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Book {
@@ -131,6 +134,10 @@ pub(crate) struct Peer {
     pub conn_id: u64,
     shelf: bool,
     edge: bool,
+    /// Сосед понимает запросы к файлам (протокол mostik/8).
+    pub files: bool,
+    /// Доступ к файлам соседа, который он дал нам.
+    pub remote_files: u8,
     pub conn: Connection,
     pub tx: mpsc::Sender<Msg>,
     battery: i32,
@@ -149,6 +156,9 @@ pub(crate) struct Inner {
     pub dir: RwLock<PathBuf>,
     /// Корень альбомов умных папок для этого отправителя (если задан в Config).
     pub albums: Option<PathBuf>,
+    /// Доступ соседа к моим файлам и открытая папка (общая для всех пар).
+    pub share: AtomicU8,
+    pub share_root: Arc<RwLock<crate::fs::Roots>>,
     pub st: Mutex<St>,
     events: Arc<dyn Events>,
     ids: Arc<AtomicU64>,
@@ -164,6 +174,8 @@ impl Inner {
             fp: r.fp.clone(),
             outbox: Path::new(&h.cfg.data_dir).join("outbox").join(&r.fp),
             albums,
+            share: AtomicU8::new(r.files.min(crate::fs::WRITE)),
+            share_root: h.share_root.clone(),
             dir: RwLock::new(dir),
             st: Mutex::default(),
             events: h.events.clone(),
@@ -187,6 +199,14 @@ impl Inner {
             .peer
             .as_ref()
             .is_some_and(|p| p.tx.try_send(m).is_ok())
+    }
+    /// Сообщить соседу, какой доступ к моим файлам у него сейчас есть.
+    pub fn offer_files(&self) {
+        let mode = if !self.share_root.read().unwrap().is_empty() { self.share.load(Ordering::Acquire) } else { crate::fs::OFF };
+        let st = self.st.lock().unwrap();
+        if let Some(p) = st.peer.as_ref().filter(|p| p.files) {
+            let _ = p.tx.try_send(Msg::FilesOffer { mode });
+        }
     }
     pub fn send_on(&self, cid: u64, m: Msg) -> bool {
         self.st
@@ -230,6 +250,10 @@ struct Hub {
     ids: Arc<AtomicU64>,
     send_slots: Arc<Semaphore>,
     receive_slots: Arc<Semaphore>,
+    /// Папка, которую это устройство открывает соседям (на Android — память устройства).
+    share_root: Arc<RwLock<crate::fs::Roots>>,
+    /// Открытые на чтение файлы соседей (Android: файл по сети без копирования).
+    opened: Mutex<std::collections::HashMap<u64, crate::fs::Open>>,
     kick: Notify,
     stop: AtomicBool,
     scan: AtomicBool,
@@ -320,6 +344,8 @@ impl Hub {
                 paired: true,
                 favorite: r.favorite,
                 autoclip: r.autoclip,
+                files: r.files,
+                remote_files: p.filter(|p| p.files).map_or(0, |p| p.remote_files),
                 shelf: p.is_some_and(|p| p.shelf),
                 battery: p.map_or(-1, |p| p.battery),
                 charging: p.is_some_and(|p| p.charging),
@@ -415,6 +441,21 @@ pub struct Node {
     rt: Mutex<Option<Runtime>>,
 }
 impl Node {
+    /// Рантайм узла (для служб рядом с ним, например WebDAV-шлюза).
+    pub fn runtime_handle(&self) -> Handle {
+        self.h.handle.clone()
+    }
+    fn remote_or_fail(&self, fp: &str) -> Result<crate::fs::Remote, CoreError> {
+        self.remote_files(fp).ok_or(CoreError::Failed("Устройство не найдено".into()))
+    }
+    /// Файлы сопряжённого устройства (для WebDAV-шлюза и тестов).
+    pub fn remote_files(&self, fp: &str) -> Option<crate::fs::Remote> {
+        self.h.link(fp).map(|l| crate::fs::Remote { l })
+    }
+    /// Сопряжённые устройства, открывшие мне файлы: (отпечаток, имя).
+    pub fn file_peers(&self) -> Vec<(String, String)> {
+        self.h.state().devices.into_iter().filter(|d| d.paired && d.remote_files > 0).map(|d| (d.id, d.name)).collect()
+    }
     pub fn start(
         role: Role,
         cfg: Config,
@@ -462,6 +503,8 @@ impl Node {
             ids: Arc::new(AtomicU64::new(1)),
             send_slots: Arc::new(Semaphore::new(4)),
             receive_slots: Arc::new(Semaphore::new(4)),
+            share_root: Arc::default(),
+            opened: Mutex::default(),
             kick: Notify::new(),
             stop: AtomicBool::new(false),
             scan: AtomicBool::new(true),
@@ -675,6 +718,61 @@ impl Node {
         drop(g);
         self.h.emit();
         true
+    }
+    /// Доступ устройства к моим файлам: 0 — нет, 1 — просмотр, 2 — просмотр и изменение.
+    pub fn set_file_share(&self, fp: String, mode: u8) -> bool {
+        let mode = mode.min(crate::fs::WRITE);
+        let mut g = self.h.registry.lock().unwrap();
+        let Some(r) = g.book.records.get_mut(&fp) else {
+            return false;
+        };
+        let old = r.files;
+        r.files = mode;
+        if g.book.save(&self.h.cfg).is_err() {
+            g.book.records.get_mut(&fp).unwrap().files = old;
+            return false;
+        }
+        let link = g.links.get(&fp).cloned();
+        drop(g);
+        if let Some(l) = link {
+            l.share.store(mode, Ordering::Release);
+            l.offer_files();
+        }
+        self.h.emit();
+        true
+    }
+    /// Папка, которую это устройство открывает соседям ("" — ничего не открывать).
+    /// На Android — общая память после разрешения «Доступ ко всем файлам».
+    pub fn set_share_root(&self, path: String) {
+        let folders = if path.is_empty() { vec![] } else { vec![SharedFolder { name: String::new(), path }] };
+        self.set_shared_folders(folders);
+    }
+    /// Несколько открытых папок (ПК: «Домашняя», диски). Сосед видит их списком по именам.
+    pub fn set_shared_folders(&self, folders: Vec<SharedFolder>) {
+        let mut roots: crate::fs::Roots = Vec::new();
+        for f in folders {
+            let path = PathBuf::from(&f.path);
+            if !path.is_dir() || roots.iter().any(|(_, p)| *p == path) {
+                continue;
+            }
+            let base = Some(f.name.trim().replace('/', "∕"))
+                .filter(|n| !n.is_empty() && n != "." && n != "..")
+                .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| "Корень".into());
+            let mut name = base.clone();
+            let mut k = 2;
+            while roots.iter().any(|(n, _)| *n == name) {
+                name = format!("{base} ({k})");
+                k += 1;
+            }
+            roots.push((name, path));
+        }
+        *self.h.share_root.write().unwrap() = roots;
+        let links: Vec<_> = self.h.registry.lock().unwrap().links.values().cloned().collect();
+        for l in links {
+            l.offer_files();
+        }
+        self.h.emit();
     }
     pub fn set_autoclip(&self, fp: String, value: bool) -> bool {
         let mut g = self.h.registry.lock().unwrap();
@@ -972,6 +1070,75 @@ impl Node {
             .link(&fp)
             .map_or(0, |l| files::enqueue_fd(&l, f, name, location))
     }
+    // ───── файлы соседа (блокирующие: вызывать не из потоков рантайма) ─────
+
+    /// Содержимое папки соседа.
+    pub fn fs_list(&self, fp: String, path: String) -> Result<Vec<crate::fs::Entry>, CoreError> {
+        let r = self.remote_or_fail(&fp)?;
+        Ok(self.h.handle.block_on(r.list(&path))?)
+    }
+    pub fn fs_stat(&self, fp: String, path: String) -> Result<crate::fs::Entry, CoreError> {
+        let r = self.remote_or_fail(&fp)?;
+        Ok(self.h.handle.block_on(r.stat(&path))?)
+    }
+    /// Открыть файл соседа на чтение. Возвращает номер для fs_read_at / fs_close.
+    pub fn fs_open(&self, fp: String, path: String) -> Result<u64, CoreError> {
+        let r = self.remote_or_fail(&fp)?;
+        let open = self.h.handle.block_on(crate::fs::Open::new(r, path))?;
+        let id = self.h.ids.fetch_add(1, Ordering::Relaxed);
+        let mut opened = self.h.opened.lock().unwrap();
+        if opened.len() >= 64 {
+            return Err(CoreError::Failed("Открыто слишком много файлов".into()));
+        }
+        opened.insert(id, open);
+        Ok(id)
+    }
+    pub fn fs_size(&self, handle: u64) -> u64 {
+        self.h.opened.lock().unwrap().get(&handle).map_or(0, |o| o.size())
+    }
+    /// Кусок открытого файла (до 4 МиБ). Подряд идущие чтения продолжают один поток.
+    pub fn fs_read_at(&self, handle: u64, offset: u64, len: u32) -> Result<Vec<u8>, CoreError> {
+        let mut open = self.h.opened.lock().unwrap().remove(&handle).ok_or(CoreError::Failed("Файл закрыт".into()))?;
+        let res = self.h.handle.block_on(open.read_at(offset, (len as usize).min(4 << 20)));
+        self.h.opened.lock().unwrap().insert(handle, open);
+        Ok(res?)
+    }
+    pub fn fs_close(&self, handle: u64) {
+        self.h.opened.lock().unwrap().remove(&handle);
+    }
+    /// Записать соседу файл из дескриптора (читается до конца, дескриптор закрывается).
+    pub fn fs_upload(&self, fp: String, path: String, fd: i32, create_new: bool) -> Result<crate::fs::Entry, CoreError> {
+        use std::{io::Read, os::fd::FromRawFd};
+        if fd < 0 {
+            return Err(CoreError::Failed("Нет данных".into()));
+        }
+        let mut src = unsafe { fs::File::from_raw_fd(fd) };
+        let r = self.remote_or_fail(&fp)?;
+        Ok(self.h.handle.block_on(async move {
+            let mut w = r.write(&path, create_new).await?;
+            let mut buf = vec![0u8; 256 << 10];
+            loop {
+                let n = src.read(&mut buf).map_err(|_| crate::fs::Fail::Other)?;
+                if n == 0 {
+                    break;
+                }
+                w.write(&buf[..n]).await?;
+            }
+            w.finish().await
+        })?)
+    }
+    pub fn fs_mkdir(&self, fp: String, path: String) -> Result<(), CoreError> {
+        let r = self.remote_or_fail(&fp)?;
+        Ok(self.h.handle.block_on(r.mkdir(&path))?)
+    }
+    pub fn fs_remove(&self, fp: String, path: String) -> Result<(), CoreError> {
+        let r = self.remote_or_fail(&fp)?;
+        Ok(self.h.handle.block_on(r.remove(&path))?)
+    }
+    pub fn fs_rename(&self, fp: String, from: String, to: String) -> Result<(), CoreError> {
+        let r = self.remote_or_fail(&fp)?;
+        Ok(self.h.handle.block_on(r.rename(&from, &to))?)
+    }
     pub fn shutdown(&self) {
         self.h.stop.store(true, Ordering::Release);
         self.h.kick.notify_one();
@@ -1185,6 +1352,7 @@ fn dial(h: &Arc<Hub>, fp: String, name: String, addr: SocketAddr, pair: bool) ->
                 dial: true,
                 favorite: false,
                 autoclip: false,
+                files: 0,
                 folder: String::new(),
             };
             session(h.clone(), c, s, r, record, pair).await
@@ -1226,6 +1394,7 @@ async fn session(
             rec.folder = old.folder.clone();
             rec.favorite = old.favorite;
             rec.autoclip = old.autoclip;
+            rec.files = old.files;
             rec.name = old.name.clone();
             if pair && g.links[&fp].st.lock().unwrap().peer.is_some() {
                 bail!("Уже подключено")
@@ -1256,8 +1425,10 @@ async fn session(
             .and_then(|v| v.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
         let protocol = negotiated.as_ref().and_then(|d| d.protocol.as_deref());
         st.peer = Some(Peer {
-            shelf: matches!(protocol, Some(tls::SHELF | tls::EDGE)),
-            edge: protocol == Some(tls::EDGE),
+            shelf: matches!(protocol, Some(tls::SHELF | tls::EDGE | tls::FILES)),
+            edge: matches!(protocol, Some(tls::EDGE | tls::FILES)),
+            files: protocol == Some(tls::FILES),
+            remote_files: 0,
             conn_id: cid,
             conn: c.clone(),
             tx,
@@ -1280,6 +1451,8 @@ async fn session(
         let _ = s.finish();
     });
     let uni = tokio::spawn(files::accept_loop(l.clone(), c.clone(), cid));
+    let fs_serve = tokio::spawn(crate::fs::serve_loop(l.clone(), c.clone(), cid));
+    l.offer_files();
     h.emit();
     h.flush_notes(&l);
     files::resume_jobs(&l);
@@ -1306,6 +1479,7 @@ async fn session(
     }
     drain.abort();
     uni.abort();
+    fs_serve.abort();
     writer.abort();
     c.close(0u32.into(), b"done");
     {
@@ -1326,6 +1500,12 @@ fn dispatch(h: &Hub, l: &Arc<Inner>, cid: u64, m: Msg) {
             if l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.edge && p.conn_id == cid) {
                 l.emit(Event::Edge { packet });
             }
+        }
+        Msg::FilesOffer { mode } => {
+            if let Some(p) = l.st.lock().unwrap().peer.as_mut().filter(|p| p.conn_id == cid && p.files) {
+                p.remote_files = mode.min(crate::fs::WRITE);
+            }
+            h.emit();
         }
         Msg::Battery { level, charging } => {
             if let Some(p) = l.st.lock().unwrap().peer.as_mut() {

@@ -683,3 +683,239 @@ async fn edge_is_ordered_private_and_not_replayed() {
     wait(|| !log(&c).is_empty()).await;
     assert_eq!(log(&c), ["enter"]);
 }
+
+#[tokio::test]
+async fn device_files_are_per_pair_read_only_until_allowed_and_never_escape() {
+    use mostik_core::fs::{Fail, READ, WRITE, OFF};
+    let owner = TestNode::new("Tablet");
+    let pc = TestNode::new("Linux");
+    let other = TestNode::new("Phone");
+    pair(&owner, &pc).await;
+    pair(&owner, &other).await;
+    let share = owner.dir.path().join("share");
+    fs::create_dir_all(share.join("DCIM")).unwrap();
+    let photo: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(share.join("DCIM/фото 1.jpg"), &photo).unwrap();
+    fs::write(owner.dir.path().join("secret.txt"), b"secret").unwrap();
+    std::os::unix::fs::symlink(owner.dir.path(), share.join("escape")).unwrap();
+
+    let remote = pc.node.remote_files(&owner.id()).unwrap();
+    assert_eq!(remote.mode(), OFF);
+    assert_eq!(remote.list("/").await.unwrap_err(), Fail::Off);
+
+    // A pair alone opens nothing without a shared folder.
+    assert!(owner.node.set_file_share(pc.id(), READ));
+    assert_eq!(remote.list("/").await.unwrap_err(), Fail::Off);
+    owner.node.set_share_root(share.to_string_lossy().into());
+    wait(|| remote.mode() == READ).await;
+    wait(|| pc.node.state().devices.iter().any(|d| d.id == owner.id() && d.remote_files == READ)).await;
+    assert_eq!(other.node.remote_files(&owner.id()).unwrap().mode(), OFF);
+    assert_eq!(other.node.remote_files(&owner.id()).unwrap().list("/").await.unwrap_err(), Fail::Off);
+
+    let names: Vec<_> = remote.list("/").await.unwrap().into_iter().map(|e| (e.name, e.dir)).collect();
+    assert_eq!(names, vec![("DCIM".to_string(), true)], "ссылка наружу скрыта");
+    let list = remote.list("/DCIM").await.unwrap();
+    assert_eq!((list[0].name.as_str(), list[0].size), ("фото 1.jpg", photo.len() as u64));
+
+    // Ranged read returns exactly the requested slice.
+    let mut reader = remote.read("/DCIM/фото 1.jpg", 1000, 300_000).await.unwrap();
+    assert_eq!(reader.entry.size, photo.len() as u64);
+    let mut got = Vec::new();
+    while let Some(c) = reader.chunk(64 << 10).await.unwrap() {
+        got.extend_from_slice(&c);
+    }
+    assert_eq!(got, photo[1000..301_000]);
+
+    for bad in ["/../secret.txt", "/DCIM/../../secret.txt", "/escape/secret.txt"] {
+        assert_eq!(remote.read(bad, 0, 10).await.err(), Some(Fail::Forbidden), "{bad}");
+    }
+    assert_eq!(remote.mkdir("/new").await.unwrap_err(), Fail::Forbidden);
+    assert_eq!(remote.write("/x.txt", false).await.unwrap().finish().await.unwrap_err(), Fail::Forbidden);
+    assert!(!share.join("x.txt").exists());
+
+    assert!(owner.node.set_file_share(pc.id(), WRITE));
+    wait(|| remote.mode() == WRITE).await;
+    remote.mkdir("/Документы").await.unwrap();
+    let mut w = remote.write("/Документы/отчёт.pdf", true).await.unwrap();
+    for part in photo.chunks(100_000) {
+        w.write(part).await.unwrap();
+    }
+    assert_eq!(w.finish().await.unwrap().size, photo.len() as u64);
+    assert_eq!(fs::read(share.join("Документы/отчёт.pdf")).unwrap(), photo);
+    assert!(fs::read_dir(share.join("Документы")).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains("mostik-part")));
+    assert_eq!(remote.write("/Документы/отчёт.pdf", true).await.unwrap().finish().await.unwrap_err(), Fail::Exists);
+    remote.copy("/Документы/отчёт.pdf", "/копия.pdf").await.unwrap();
+    remote.rename("/копия.pdf", "/Документы/копия.pdf").await.unwrap();
+    assert_eq!(remote.stat("/Документы/копия.pdf").await.unwrap().size, photo.len() as u64);
+    assert_eq!(remote.remove("/Документы").await.unwrap_err(), Fail::Exists, "непустая папка не удаляется разом");
+    remote.remove("/Документы/копия.pdf").await.unwrap();
+    assert_eq!(remote.write("/escape/planted.txt", false).await.unwrap().finish().await.unwrap_err(), Fail::Forbidden);
+    assert!(!owner.dir.path().join("planted.txt").exists());
+    assert_eq!(remote.remove("/").await.unwrap_err(), Fail::Forbidden);
+    let changed = owner.log.0.lock().unwrap().iter().filter(|(_, e)| matches!(e, Event::FsChanged { .. })).count();
+    assert!(changed >= 5, "медиатека Android узнаёт об изменениях: {changed}");
+
+    assert!(owner.node.set_file_share(pc.id(), OFF));
+    wait(|| remote.mode() == OFF).await;
+    assert_eq!(remote.list("/").await.unwrap_err(), Fail::Off);
+}
+
+/// Сырой HTTP/1.1-запрос к шлюзу: (код, заголовки, тело).
+#[cfg(feature = "dav")]
+async fn http(addr: std::net::SocketAddr, req: String, body: &[u8]) -> (u16, String, Vec<u8>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(req.as_bytes()).await.unwrap();
+    s.write_all(body).await.unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).await.unwrap();
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+    let mut rest = raw[split + 4..].to_vec();
+    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        let mut out = Vec::new();
+        loop {
+            let eol = rest.windows(2).position(|w| w == b"\r\n").unwrap();
+            let n = usize::from_str_radix(std::str::from_utf8(&rest[..eol]).unwrap().trim(), 16).unwrap();
+            if n == 0 { break; }
+            out.extend_from_slice(&rest[eol + 2..eol + 2 + n]);
+            rest.drain(..eol + 2 + n + 2);
+        }
+        rest = out;
+    }
+    (head[9..12].parse().unwrap(), head, rest)
+}
+
+#[cfg(feature = "dav")]
+#[tokio::test]
+async fn webdav_gateway_lists_reads_ranges_uploads_and_rejects_strangers() {
+    use mostik_core::fs::{READ, WRITE};
+    let owner = TestNode::new("Tablet");
+    let pc = TestNode::new("Linux");
+    pair(&owner, &pc).await;
+    let share = owner.dir.path().join("share");
+    fs::create_dir_all(share.join("DCIM")).unwrap();
+    let photo: Vec<u8> = (0..400_000u32).map(|i| (i % 253) as u8).collect();
+    fs::write(share.join("DCIM/снимок 1.jpg"), &photo).unwrap();
+    owner.node.set_share_root(share.to_string_lossy().into());
+    assert!(owner.node.set_file_share(pc.id(), READ));
+    wait(|| pc.node.file_peers().len() == 1).await;
+
+    let token = "test0123456789abcdef".to_string();
+    let gw = mostik_core::dav::start(pc.node.clone(), 0, token.clone()).unwrap();
+    let host = gw.addr.to_string();
+    let dev = &owner.id()[..16];
+    let req = |method: &str, path: &str, extra: &str| {
+        format!("{method} /{token}{path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{extra}\r\n")
+    };
+
+    let (code, _, body) = http(gw.addr, req("PROPFIND", "/", "Depth: 1\r\nContent-Length: 0\r\n"), b"").await;
+    assert_eq!(code, 207);
+    assert!(String::from_utf8_lossy(&body).contains(dev), "устройство в корне");
+
+    let (code, _, body) = http(gw.addr, req("PROPFIND", &format!("/{dev}/DCIM/"), "Depth: 1\r\nContent-Length: 0\r\n"), b"").await;
+    assert_eq!(code, 207);
+    let listing = String::from_utf8_lossy(&body).to_string();
+    assert!(listing.contains("%D1%81%D0%BD%D0%B8%D0%BC%D0%BE%D0%BA%201.jpg") || listing.contains("снимок 1.jpg"), "{listing}");
+    assert!(listing.contains("400000"));
+
+    let file = format!("/{dev}/DCIM/%D1%81%D0%BD%D0%B8%D0%BC%D0%BE%D0%BA%201.jpg");
+    let (code, _, body) = http(gw.addr, req("GET", &file, "Range: bytes=100000-100099\r\n"), b"").await;
+    assert_eq!(code, 206);
+    assert_eq!(body, photo[100_000..100_100]);
+    let (code, _, body) = http(gw.addr, req("GET", &file, ""), b"").await;
+    assert_eq!((code, body.len()), (200, photo.len()));
+    assert_eq!(body, photo);
+
+    let upload = b"hello from linux";
+    let put = |p: &str| req("PUT", p, &format!("Content-Length: {}\r\n", upload.len()));
+    let (code, ..) = http(gw.addr, put(&format!("/{dev}/new.txt")), upload).await;
+    assert!(code == 403 || code == 401, "только просмотр: {code}");
+    assert!(!share.join("new.txt").exists());
+    assert!(owner.node.set_file_share(pc.id(), WRITE));
+    wait(|| pc.node.remote_files(&owner.id()).unwrap().mode() == WRITE).await;
+    let (code, ..) = http(gw.addr, put(&format!("/{dev}/new.txt")), upload).await;
+    assert!(code == 201 || code == 204, "{code}");
+    assert_eq!(fs::read(share.join("new.txt")).unwrap(), upload);
+    let (code, ..) = http(gw.addr, req("MKCOL", &format!("/{dev}/%D0%9F%D0%B0%D0%BF%D0%BA%D0%B0"), ""), b"").await;
+    assert_eq!(code, 201);
+    assert!(share.join("Папка").is_dir());
+
+    // Чужой префикс, чужой Host (DNS rebinding) и обход через «..» не проходят.
+    let stranger = format!("GET /wrongtoken000000000/{dev}/new.txt HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    assert_eq!(http(gw.addr, stranger, b"").await.0, 404);
+    let rebinding = format!("GET /{token}/{dev}/new.txt HTTP/1.1\r\nHost: evil.example:80\r\nConnection: close\r\n\r\n");
+    assert_eq!(http(gw.addr, rebinding, b"").await.0, 404);
+    let (code, _, body) = http(gw.addr, req("GET", &format!("/{dev}/../../{dev}/new.txt"), ""), b"").await;
+    assert!(code != 200 || body == upload, "обход не выходит за папку устройства");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pc_folders_for_tablet_named_top_level_and_blocking_api() {
+    use mostik_core::fs::{READ, WRITE};
+    use std::os::fd::IntoRawFd;
+    let pc = TestNode::new("Linux");
+    let tab = TestNode::new("Tablet");
+    pair(&pc, &tab).await;
+    let home = pc.dir.path().join("home");
+    let disk = pc.dir.path().join("disk");
+    let other = pc.dir.path().join("other");
+    for d in [&home, &disk, &other] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let video: Vec<u8> = (0..3_000_000u32).map(|i| (i % 241) as u8).collect();
+    fs::write(disk.join("видео.mp4"), &video).unwrap();
+    fs::write(home.join("note.txt"), b"hi").unwrap();
+    pc.node.set_shared_folders(vec![
+        SharedFolder { name: "Домашняя".into(), path: home.to_string_lossy().into() },
+        SharedFolder { name: "".into(), path: disk.to_string_lossy().into() },
+        SharedFolder { name: "Домашняя".into(), path: other.to_string_lossy().into() },
+        SharedFolder { name: "нет".into(), path: pc.dir.path().join("missing").to_string_lossy().into() },
+    ]);
+    assert!(pc.node.set_file_share(tab.id(), READ));
+    wait(|| tab.node.remote_files(&pc.id()).unwrap().mode() == READ).await;
+
+    let (node, id, upload) = (tab.node.clone(), pc.id(), tab.file("up", 9));
+    tokio::task::spawn_blocking(move || {
+        let mut top: Vec<_> = node.fs_list(id.clone(), "/".into()).unwrap().into_iter().map(|e| (e.name, e.dir)).collect();
+        top.sort();
+        assert_eq!(top, vec![("disk".into(), true), ("Домашняя".into(), true), ("Домашняя (2)".into(), true)]);
+        assert!(node.fs_stat(id.clone(), "/".into()).unwrap().dir);
+        assert_eq!(node.fs_list(id.clone(), "/Домашняя".into()).unwrap()[0].name, "note.txt");
+        assert!(node.fs_list(id.clone(), "/Чужая".into()).is_err());
+
+        // Как proxy-дескриптор Android: подряд, затем прыжок назад, затем хвост.
+        let h = node.fs_open(id.clone(), "/disk/видео.mp4".into()).unwrap();
+        assert_eq!(node.fs_size(h), video.len() as u64);
+        assert_eq!(node.fs_read_at(h, 0, 131072).unwrap(), video[..131072]);
+        assert_eq!(node.fs_read_at(h, 131072, 131072).unwrap(), video[131072..262144]);
+        assert_eq!(node.fs_read_at(h, 1000, 10).unwrap(), video[1000..1010]);
+        assert_eq!(node.fs_read_at(h, video.len() as u64 - 5, 4096).unwrap(), video[video.len() - 5..]);
+        assert!(node.fs_read_at(h, video.len() as u64, 10).unwrap().is_empty());
+        node.fs_close(h);
+        assert!(node.fs_read_at(h, 0, 10).is_err());
+
+        let fd = fs::File::open(&upload).unwrap().into_raw_fd();
+        assert!(node.fs_upload(id.clone(), "/disk/up.bin".into(), fd, true).is_err(), "только просмотр");
+        assert!(node.fs_mkdir(id.clone(), "/новая".into()).is_err());
+    })
+    .await
+    .unwrap();
+    assert!(!disk.join("up.bin").exists());
+
+    assert!(pc.node.set_file_share(tab.id(), WRITE));
+    wait(|| tab.node.remote_files(&pc.id()).unwrap().mode() == WRITE).await;
+    let (node, id, upload) = (tab.node.clone(), pc.id(), tab.file("up", 9));
+    tokio::task::spawn_blocking(move || {
+        let fd = fs::File::open(&upload).unwrap().into_raw_fd();
+        assert_eq!(node.fs_upload(id.clone(), "/disk/up.bin".into(), fd, true).unwrap().size, 512 * 1024);
+        assert!(node.fs_mkdir(id.clone(), "/новая".into()).is_err(), "верх — список папок, не папка");
+        assert!(node.fs_remove(id.clone(), "/disk".into()).is_err(), "открытую папку не удалить");
+        node.fs_mkdir(id.clone(), "/disk/Папка".into()).unwrap();
+        node.fs_rename(id.clone(), "/disk/up.bin".into(), "/disk/Папка/up.bin".into()).unwrap();
+        assert!(node.fs_rename(id.clone(), "/disk/Папка/up.bin".into(), "/Домашняя/up.bin".into()).is_ok());
+    })
+    .await
+    .unwrap();
+    assert_eq!(fs::read(home.join("up.bin")).unwrap(), vec![9; 512 * 1024]);
+}

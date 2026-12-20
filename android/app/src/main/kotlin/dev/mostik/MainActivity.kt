@@ -185,6 +185,8 @@ internal val requestedTab = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
                                     }
                                     if (d.model == "Linux") EdgeControl(d)
                                     AutoClipRow(d)
+                                    PcFolders(d)
+                                    FilesRow(d)
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                         TextButton({ more = !more }) { Text(if (more) "Свернуть" else "Папка и доступ") }
                                         TextButton({ scope.launch(kotlinx.coroutines.Dispatchers.IO) {

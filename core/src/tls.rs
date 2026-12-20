@@ -16,6 +16,7 @@ use rustls::{
 
 use crate::ident::{fp, Identity};
 
+pub const FILES: &[u8] = b"mostik/8";
 pub const EDGE: &[u8] = b"mostik/7";
 pub const SHELF: &[u8] = b"mostik/4";
 pub const ALPN: &[u8] = b"mostik/3";
@@ -36,7 +37,8 @@ fn cert_key(id: &Identity) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'stat
 pub fn transport(client: bool) -> Arc<TransportConfig> {
     let mut t = TransportConfig::default();
     t.max_concurrent_uni_streams(VarInt::from_u32(8));
-    t.max_concurrent_bidi_streams(VarInt::from_u32(4));
+    // Управляющий канал и параллельные запросы к файлам (Nautilus читает папку с картинками разом).
+    t.max_concurrent_bidi_streams(VarInt::from_u32(32));
     t.stream_receive_window(VarInt::from_u32(8 << 20));
     t.receive_window(VarInt::from_u32(32 << 20));
     t.send_window(32 << 20);
@@ -96,7 +98,7 @@ pub fn server_config(id: &Identity) -> Result<quinn::ServerConfig> {
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key)?;
-    tls.alpn_protocols = vec![EDGE.to_vec(), SHELF.to_vec(), ALPN.to_vec()];
+    tls.alpn_protocols = vec![FILES.to_vec(), EDGE.to_vec(), SHELF.to_vec(), ALPN.to_vec()];
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     cfg.transport_config(transport(false));
     Ok(cfg)
@@ -159,7 +161,7 @@ pub fn client_config(id: &Identity, pin: String) -> Result<quinn::ClientConfig> 
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(certs, key)?;
-    tls.alpn_protocols = vec![EDGE.to_vec(), SHELF.to_vec(), ALPN.to_vec()];
+    tls.alpn_protocols = vec![FILES.to_vec(), EDGE.to_vec(), SHELF.to_vec(), ALPN.to_vec()];
     tls.resumption = rustls::client::Resumption::disabled();
     let mut cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     cfg.transport_config(transport(true));

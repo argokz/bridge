@@ -5,6 +5,9 @@ uniffi::setup_scaffolding!();
 pub mod api;
 mod desk;
 mod files;
+pub mod fs;
+#[cfg(feature = "dav")]
+pub mod dav;
 mod outbox;
 mod ident;
 mod msg;
