@@ -19,10 +19,12 @@ impl Events for Output {
             Event::Activity { url, title } => json!({"handoff":url,"label":title}),
             Event::ClipReq => json!({"request":true}),
             Event::Url { url } => json!({"url":url}),
-            Event::Notif { n } => {
-                json!({"title":format!("{} · {}",n.app,n.title),"text":n.text,"key":n.key})
-            }
+            Event::Notif { n } => json!({"notif":{
+                "key":n.key,"app":n.app,"title":n.title,"text":n.text,"icon":n.icon_path,
+                "actions":n.actions.iter().map(|a| json!({"title":a.title,"reply":a.reply})).collect::<Vec<_>>(),
+            }}),
             Event::NotifRm { key } => json!({"remove":key}),
+            Event::NotifSync { keys } => json!({"notif_sync":keys}),
             Event::FileDone {
                 name,
                 path,
@@ -82,6 +84,32 @@ fn command(node: &Node, v: Value) -> Result<bool> {
             true
         }
         "file" => node.send_file_path(id, value) != 0,
+        "autoclip" => node.set_autoclip(id, value == "yes"),
+        // Автобуфер: ядро само решает, кому отправить, и отсекает эхо и секреты.
+        "clip-changed" => {
+            node.clip_changed(value);
+            true
+        }
+        // Картинка из буфера: Swift кладёт её во временный файл, служба читает и удаляет.
+        "clip-image" => {
+            let data = std::fs::read(&value);
+            let _ = std::fs::remove_file(&value);
+            let data = data?;
+            let mime = field("mime");
+            if id.is_empty() {
+                node.clip_image_changed(mime, data);
+                true
+            } else {
+                node.send_clip_image(id, mime, data)
+            }
+        }
+        "notif-action" => node.notif_action(id, value, field("index").parse()?),
+        "notif-reply" => node.notif_reply(id, value, field("index").parse()?, field("text")),
+        "notif-dismiss" => node.notif_dismiss(id, value),
+        "active" => {
+            node.set_active(value == "yes");
+            true
+        }
         "shutdown" => return Ok(false),
         _ => anyhow::bail!("Неизвестная команда"),
     };
