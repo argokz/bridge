@@ -201,6 +201,9 @@ class LinkService : Service() {
             is Event.Ring -> if (allowed(id, "ring")) withContext(Dispatchers.Main) { ring() }
             is Event.Url -> openUrl(sender, e.url)
             is Event.Activity -> if (allowed(id, "handoff") || e.url.isEmpty()) handoff(sender, e.url, e.title)
+            is Event.Continue -> if (!e.back && e.token != ContinueActivity.showing &&
+                (allowed(id, "handoff") || e.kind.toInt() == 0)) offerContinue(id, sender, e)
+            is Event.ContinueTaken -> {}
             is Event.NotifAction -> if (notices) NotifService.action(e.key, e.index.toInt())
             is Event.NotifReply -> if (notices) NotifService.reply(e.key, e.index.toInt(), e.text)
             is Event.NotifDismiss -> if (notices) NotifService.dismiss(e.key)
@@ -325,6 +328,24 @@ class LinkService : Service() {
             .setAutoCancel(true).setOnlyAlertOnce(true).setShowWhen(false)
             .setTimeoutAfter(15 * 60 * 1000L)
             .setContentIntent(PendingIntent.getActivity(this, 8, view, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)).build())
+    }
+
+    /** «Продолжить с ПК»: PDF со страницы, видео с секунды. Обновляется тихо, пока на ПК листают. */
+    private fun offerContinue(id: String, sender: String, e: Event.Continue) {
+        val kind = e.kind.toInt()
+        if (kind == 0) { nm.cancel(9); return }
+        val name = e.name.ifBlank { e.title }
+        val where = when (kind) {
+            ContinueActivity.PDF -> "стр. ${e.position.toLong() + 1}"
+            else -> clock(e.position.toLong()) + if (e.playing) " · идёт" else " · пауза"
+        }
+        val open = ContinueActivity.intent(this, id, kind, e.token, name, e.position.toLong(), e.playing)
+        nm.notify(9, Notification.Builder(this, "handoff_banner").setSmallIcon(R.drawable.ic)
+            .setContentTitle("Продолжить с «$sender»")
+            .setContentText("$name · $where")
+            .setAutoCancel(true).setOnlyAlertOnce(true).setShowWhen(false)
+            .setTimeoutAfter(30 * 60 * 1000L)
+            .setContentIntent(PendingIntent.getActivity(this, 9, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)).build())
     }
 
     private fun openUrl(sender: String, url: String) {

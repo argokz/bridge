@@ -231,12 +231,37 @@ async fn serve(l: &Inner, cid: u64, mut s: SendStream, mut r: RecvStream) -> any
     let req: Req = timeout(HEAD_TIMEOUT, read_frame(&mut r)).await??;
     let current = l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.conn_id == cid);
     let mode = if current { l.share.load(Ordering::Acquire) } else { OFF };
+    // Разовый доступ «Продолжить»: только чтение одного файла, даже если папки не открыты.
+    if let Some(file) = grant(l, current, &req) {
+        let req = match req {
+            Req::Read { offset, len, .. } => Req::Read { path: "/".into(), offset, len },
+            _ => Req::Stat { path: "/".into() },
+        };
+        let res = handle(l, READ, &vec![(String::new(), file)], req, &mut s, &mut r).await;
+        return finish(s, res).await;
+    }
     let roots = l.share_root.read().unwrap().clone();
     let res = if mode != OFF && !roots.is_empty() {
         handle(l, mode, &roots, req, &mut s, &mut r).await
     } else {
         fail(Fail::Off, "Доступ к файлам на устройстве выключен")
     };
+    finish(s, res).await
+}
+
+/// Путь разового доступа: "/.mostik-continue/<token>".
+pub const GRANT_DIR: &str = "/.mostik-continue/";
+
+fn grant(l: &Inner, current: bool, req: &Req) -> Option<PathBuf> {
+    let path = match req {
+        Req::Read { path, .. } | Req::Stat { path } => path,
+        _ => return None,
+    };
+    let token = path.strip_prefix(GRANT_DIR)?;
+    current.then(|| l.granted(token)).flatten()
+}
+
+async fn finish(mut s: SendStream, res: Res<Option<Resp>>) -> anyhow::Result<()> {
     match res {
         Ok(Some(resp)) => write_frame(&mut s, &resp).await?,
         Ok(None) => {}
@@ -499,10 +524,12 @@ impl Remote {
     }
 
     async fn open(&self, req: &Req) -> Result<(SendStream, RecvStream), Fail> {
+        // Разовый доступ «Продолжить» не зависит от открытых папок.
+        let granted = matches!(req, Req::Read { path, .. } | Req::Stat { path } if path.starts_with(GRANT_DIR));
         let conn = {
             let st = self.l.st.lock().unwrap();
             match st.peer.as_ref() {
-                Some(p) if p.files && p.remote_files != OFF => p.conn.clone(),
+                Some(p) if p.files && (p.remote_files != OFF || (granted && p.cont)) => p.conn.clone(),
                 Some(_) => return Err(Fail::Off),
                 None => return Err(Fail::Other),
             }

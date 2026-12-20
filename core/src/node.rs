@@ -136,6 +136,8 @@ pub(crate) struct Peer {
     edge: bool,
     /// Сосед понимает запросы к файлам (протокол mostik/8).
     pub files: bool,
+    /// Сосед понимает «Продолжить здесь» (протокол mostik/9).
+    pub cont: bool,
     /// Доступ к файлам соседа, который он дал нам.
     pub remote_files: u8,
     pub conn: Connection,
@@ -159,6 +161,8 @@ pub(crate) struct Inner {
     /// Доступ соседа к моим файлам и открытая папка (общая для всех пар).
     pub share: AtomicU8,
     pub share_root: Arc<RwLock<crate::fs::Roots>>,
+    /// Разовые доступы «Продолжить»: токен → файл, когда выдан.
+    grants: Mutex<Vec<(String, PathBuf, std::time::Instant)>>,
     pub st: Mutex<St>,
     events: Arc<dyn Events>,
     ids: Arc<AtomicU64>,
@@ -176,6 +180,7 @@ impl Inner {
             albums,
             share: AtomicU8::new(r.files.min(crate::fs::WRITE)),
             share_root: h.share_root.clone(),
+            grants: Mutex::default(),
             dir: RwLock::new(dir),
             st: Mutex::default(),
             events: h.events.clone(),
@@ -199,6 +204,28 @@ impl Inner {
             .peer
             .as_ref()
             .is_some_and(|p| p.tx.try_send(m).is_ok())
+    }
+    /// Файл разового доступа «Продолжить» (живёт 12 часов).
+    pub fn granted(&self, token: &str) -> Option<PathBuf> {
+        let g = self.grants.lock().unwrap();
+        g.iter().find(|(t, _, at)| t == token && at.elapsed().as_secs() < 12 * 3600).map(|(_, p, _)| p.clone())
+    }
+    /// Токен разового доступа к файлу для этого соседа (тот же файл — тот же токен).
+    fn grant(&self, path: &Path) -> String {
+        let mut g = self.grants.lock().unwrap();
+        g.retain(|(_, _, at)| at.elapsed().as_secs() < 12 * 3600);
+        if let Some((t, _, at)) = g.iter_mut().find(|(_, p, _)| p == path) {
+            *at = std::time::Instant::now();
+            return t.clone();
+        }
+        let mut raw = [0u8; 16];
+        let _ = getrandom::fill(&mut raw);
+        let token = blake3::hash(&raw).to_hex()[..32].to_string();
+        if g.len() >= 16 {
+            g.remove(0);
+        }
+        g.push((token.clone(), path.to_path_buf(), std::time::Instant::now()));
+        token
     }
     /// Сообщить соседу, какой доступ к моим файлам у него сейчас есть.
     pub fn offer_files(&self) {
@@ -718,6 +745,45 @@ impl Node {
         drop(g);
         self.h.emit();
         true
+    }
+    /// Предложить соседям продолжить открытое здесь: kind 1 — PDF (position — страница с 0),
+    /// 2 — видео, 3 — звук (мс); 0 — снять предложение. Каждый сосед получает разовый доступ
+    /// только к этому файлу. Возвращает число адресатов.
+    pub fn continue_offer(&self, kind: u8, path: String, title: String, position: u64, playing: bool) -> u32 {
+        let file = PathBuf::from(&path);
+        let meta = fs::metadata(&file).ok().filter(|m| m.is_file());
+        if kind > 3 || (kind != 0 && meta.is_none()) {
+            return 0;
+        }
+        let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let links: Vec<_> = self.h.registry.lock().unwrap().links.values().cloned().collect();
+        links
+            .into_iter()
+            .filter(|l| l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.cont))
+            .filter(|l| {
+                let token = if kind == 0 { String::new() } else { l.grant(&file) };
+                l.send(Msg::Continue {
+                    kind,
+                    title: title.chars().take(200).collect(),
+                    name: name.clone(),
+                    token,
+                    size: meta.as_ref().map_or(0, |m| m.len()),
+                    position,
+                    playing,
+                })
+            })
+            .count() as u32
+    }
+    /// Вернуть соседу его файл с новой позиции (кнопка «На ПК»).
+    pub fn continue_back(&self, fp: String, kind: u8, token: String, position: u64, playing: bool) -> bool {
+        self.h.link(&fp).is_some_and(|l| {
+            l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.cont)
+                && l.send(Msg::Continue { kind, title: String::new(), name: String::new(), token, size: 0, position, playing })
+        })
+    }
+    /// Сообщить соседу, что его предложение открыто здесь (он может поставить видео на паузу).
+    pub fn continue_taken(&self, fp: String, token: String) -> bool {
+        self.h.link(&fp).is_some_and(|l| l.send(Msg::ContinueTaken { token }))
     }
     /// Доступ устройства к моим файлам: 0 — нет, 1 — просмотр, 2 — просмотр и изменение.
     pub fn set_file_share(&self, fp: String, mode: u8) -> bool {
@@ -1425,9 +1491,10 @@ async fn session(
             .and_then(|v| v.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
         let protocol = negotiated.as_ref().and_then(|d| d.protocol.as_deref());
         st.peer = Some(Peer {
-            shelf: matches!(protocol, Some(tls::SHELF | tls::EDGE | tls::FILES)),
-            edge: matches!(protocol, Some(tls::EDGE | tls::FILES)),
-            files: protocol == Some(tls::FILES),
+            shelf: matches!(protocol, Some(tls::SHELF | tls::EDGE | tls::FILES | tls::CONTINUE)),
+            edge: matches!(protocol, Some(tls::EDGE | tls::FILES | tls::CONTINUE)),
+            files: matches!(protocol, Some(tls::FILES | tls::CONTINUE)),
+            cont: protocol == Some(tls::CONTINUE),
             remote_files: 0,
             conn_id: cid,
             conn: c.clone(),
@@ -1499,6 +1566,29 @@ fn dispatch(h: &Hub, l: &Arc<Inner>, cid: u64, m: Msg) {
         Msg::Edge { packet } if !packet.is_empty() && packet.len() <= 256 && packet.is_ascii() => {
             if l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.edge && p.conn_id == cid) {
                 l.emit(Event::Edge { packet });
+            }
+        }
+        Msg::Continue { kind, title, name, token, size, position, playing } => {
+            if !l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.conn_id == cid && p.cont) || kind > 3 || token.len() > 64 {
+                return;
+            }
+            // Вернули мой же файл — путь здесь; иначе — предложение соседа.
+            let mine = l.granted(&token);
+            l.emit(Event::Continue {
+                kind,
+                title: label(&title),
+                name: label(&name),
+                back: mine.is_some(),
+                path: mine.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+                token,
+                size,
+                position,
+                playing,
+            });
+        }
+        Msg::ContinueTaken { token } => {
+            if l.granted(&token).is_some() {
+                l.emit(Event::ContinueTaken { token });
             }
         }
         Msg::FilesOffer { mode } => {

@@ -1,5 +1,6 @@
 //! mostikd — демон «Мостика» для Linux: ядро mostik-core в роли сервера + интеграция с рабочим столом
 //! (уведомления, D-Bus для панели GNOME, открытие ссылок и файлов).
+mod cont;
 mod desk;
 mod screen;
 mod share;
@@ -66,6 +67,8 @@ struct App {
     shares: tokio::sync::Mutex<HashMap<String, share::Session>>,
     /// Локальный WebDAV-шлюз: файлы устройств в Nautilus.
     dav: Option<mostik_core::dav::Gateway>,
+    /// Что сейчас предложено продолжить на устройствах (для паузы видео, когда его открыли там).
+    cont: Arc<Mutex<Option<PathBuf>>>,
 }
 
 struct Fwd(mpsc::Sender<(String, Event)>);
@@ -638,6 +641,19 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
         | Event::NotifReply { .. }
         | Event::NotifDismiss { .. }
         | Event::Edge { .. } | Event::FsChanged { .. } | Event::NeedIcon { .. } => {}
+        // Вернули мой файл с устройства — открыть здесь с той же страницы или секунды.
+        Event::Continue { back: true, kind, path, position, playing, .. } if kind != 0 => {
+            let dbus = app.dbus.clone();
+            tokio::spawn(async move { cont::open_back(&dbus, kind, Path::new(&path), position, playing).await });
+        }
+        Event::Continue { .. } => {}
+        Event::ContinueTaken { .. } => {
+            let path = app.cont.lock().unwrap().clone();
+            if let Some(path) = path {
+                let dbus = app.dbus.clone();
+                tokio::spawn(async move { cont::taken(&dbus, &path).await });
+            }
+        }
     }
 }
 
@@ -949,7 +965,7 @@ fn on_closed(app: &App, id: u32, reason: u32) {
     }
 }
 
-fn spawn_detached(cmd: &str, args: &[&str]) {
+pub(crate) fn spawn_detached(cmd: &str, args: &[&str]) {
     let mut command = tokio::process::Command::new(cmd);
     command.args(args);
     tokio::spawn(async move {
@@ -1034,7 +1050,9 @@ async fn main() -> Result<()> {
             .and_then(|t| mostik_core::dav::start(node.clone(), DAV_PORT, t))
             .map_err(|e| eprintln!("файлы устройств: {e:#}"))
             .ok(),
+        cont: Arc::default(),
     });
+    tokio::spawn(cont::watch(node.clone(), dbus.clone(), app.cont.clone()));
     sync_bookmarks(&app);
     let folders = app.d.lock().unwrap().shared_folders.clone();
     node.set_shared_folders(folders);

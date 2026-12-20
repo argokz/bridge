@@ -919,3 +919,99 @@ async fn pc_folders_for_tablet_named_top_level_and_blocking_api() {
     .unwrap();
     assert_eq!(fs::read(home.join("up.bin")).unwrap(), vec![9; 512 * 1024]);
 }
+
+#[tokio::test]
+async fn continue_offers_one_file_by_grant_and_comes_back_with_new_position() {
+    let pc = TestNode::new("Linux");
+    let tab = TestNode::new("Tablet");
+    let phone = TestNode::new("Phone");
+    pair(&pc, &tab).await;
+    pair(&pc, &phone).await;
+    let doc = pc.dir.path().join("private/отчёт.pdf");
+    fs::create_dir_all(doc.parent().unwrap()).unwrap();
+    let body: Vec<u8> = (0..200_000u32).map(|i| (i % 7) as u8).collect();
+    fs::write(&doc, &body).unwrap();
+    fs::write(pc.dir.path().join("private/secret.txt"), b"x").unwrap();
+
+    assert_eq!(pc.node.continue_offer(1, doc.to_string_lossy().into(), "Отчёт".into(), 11, false), 2);
+    assert_eq!(pc.node.continue_offer(1, pc.dir.path().join("нет.pdf").to_string_lossy().into(), "".into(), 0, false), 0);
+    let offer = |n: &TestNode| {
+        n.log.0.lock().unwrap().iter().rev().find_map(|(_, e)| match e {
+            Event::Continue { kind, name, token, size, position, back, .. } => Some((*kind, name.clone(), token.clone(), *size, *position, *back)),
+            _ => None,
+        })
+    };
+    wait(|| offer(&tab).is_some() && offer(&phone).is_some()).await;
+    let (kind, name, token, size, position, back) = offer(&tab).unwrap();
+    assert_eq!((kind, name.as_str(), size, position, back), (1, "отчёт.pdf", body.len() as u64, 11, false));
+    assert_ne!(offer(&phone).unwrap().2, token, "у каждого устройства свой токен");
+
+    // Только этот файл, только чтение, хотя папки ПК закрыты.
+    let remote = tab.node.remote_files(&pc.id()).unwrap();
+    let path = format!("{}{token}", mostik_core::fs::GRANT_DIR);
+    let mut r = remote.read(&path, 0, u64::MAX).await.unwrap();
+    let mut got = Vec::new();
+    while let Some(c) = r.chunk(1 << 16).await.unwrap() {
+        got.extend_from_slice(&c);
+    }
+    assert_eq!(got, body);
+    assert_eq!(remote.stat(&path).await.unwrap().name, "отчёт.pdf");
+    assert!(remote.list("/").await.is_err());
+    assert!(remote.read(&format!("{}{}", mostik_core::fs::GRANT_DIR, "0".repeat(32)), 0, 1).await.is_err());
+    assert!(remote.read(&format!("{path}/../secret.txt"), 0, 1).await.is_err());
+    assert!(match remote.write(&path, false).await { Ok(w) => w.finish().await.is_err(), Err(_) => true }, "только чтение");
+    let stolen = phone.node.remote_files(&pc.id()).unwrap();
+    assert!(stolen.read(&path, 0, 1).await.is_err(), "чужой токен не работает");
+
+    assert!(tab.node.continue_taken(pc.id(), token.clone()));
+    wait(|| pc.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::ContinueTaken { token: t } if *t == token))).await;
+    assert!(tab.node.continue_back(pc.id(), 1, token.clone(), 15, false));
+    wait(|| pc.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e,
+        Event::Continue { back: true, position: 15, path, .. } if *path == doc.to_string_lossy()))).await;
+
+    assert!(pc.node.continue_offer(0, String::new(), String::new(), 0, false) == 2);
+    wait(|| offer(&tab).is_some_and(|o| o.0 == 0)).await;
+}
+
+/// Плеер на планшете читает видео по разовому доступу вразнобой: подряд, прыжки, хвост, начало.
+/// Каждый байт должен совпасть, иначе декодер видит «битые» кадры.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_grant_survives_player_style_random_reads() {
+    let pc = TestNode::new("Linux");
+    let tab = TestNode::new("Tablet");
+    pair(&pc, &tab).await;
+    let video = pc.dir.path().join("фильм.mp4");
+    let mut x = 0x2545F491u32;
+    let body: Vec<u8> = (0..(8 << 20)).map(|_| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x as u8 }).collect();
+    fs::write(&video, &body).unwrap();
+    assert_eq!(pc.node.continue_offer(2, video.to_string_lossy().into(), "Фильм".into(), 15_000, false), 1);
+    let token = {
+        let tab = &tab;
+        wait(|| tab.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::Continue { kind: 2, .. }))).await;
+        tab.log.0.lock().unwrap().iter().rev().find_map(|(_, e)| match e { Event::Continue { token, .. } => Some(token.clone()), _ => None }).unwrap()
+    };
+    let (node, id) = (tab.node.clone(), pc.id());
+    tokio::task::spawn_blocking(move || {
+        let path = format!("{}{token}", mostik_core::fs::GRANT_DIR);
+        let h = node.fs_open(id.clone(), path.clone()).unwrap();
+        let h2 = node.fs_open(id.clone(), path).unwrap();
+        assert_eq!(node.fs_size(h), body.len() as u64);
+        let mut seed = 7u64;
+        let mut rnd = |n: u64| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) % n };
+        let mut at = 0u64;
+        for i in 0..800 {
+            if rnd(10) == 0 { at = rnd(body.len() as u64); }
+            let len = [4096u64, 65536, 131072, 7][rnd(4) as usize];
+            let which = if i % 13 == 0 { h2 } else { h };
+            let got = node.fs_read_at(which, at, len as u32).unwrap();
+            let end = (at + len).min(body.len() as u64) as usize;
+            assert_eq!(got.len(), end - at as usize, "чтение {i} с {at}");
+            assert!(got == body[at as usize..end], "байты разошлись: чтение {i} с {at}, {len}");
+            at = if end == body.len() { 0 } else { end as u64 };
+        }
+        node.fs_close(h);
+        node.fs_close(h2);
+    })
+    .await
+    .unwrap();
+}
