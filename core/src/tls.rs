@@ -16,6 +16,8 @@ use rustls::{
 
 use crate::ident::{fp, Identity};
 
+/// Где сейчас работает человек: уведомления идут туда.
+pub const PRESENCE: &[u8] = b"mostik/12";
 pub const SCAN: &[u8] = b"mostik/11";
 pub const AUDIO: &[u8] = b"mostik/10";
 pub const CONTINUE: &[u8] = b"mostik/9";
@@ -101,7 +103,7 @@ pub fn server_config(id: &Identity) -> Result<quinn::ServerConfig> {
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key)?;
-    tls.alpn_protocols = vec![SCAN.to_vec(), AUDIO.to_vec(), CONTINUE.to_vec(), FILES.to_vec(), EDGE.to_vec(), SHELF.to_vec(), ALPN.to_vec()];
+    tls.alpn_protocols = vec![PRESENCE.to_vec(), SCAN.to_vec(), AUDIO.to_vec(), CONTINUE.to_vec(), FILES.to_vec(), EDGE.to_vec(), SHELF.to_vec(), ALPN.to_vec()];
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     cfg.transport_config(transport(false));
     Ok(cfg)
@@ -164,7 +166,7 @@ pub fn client_config(id: &Identity, pin: String) -> Result<quinn::ClientConfig> 
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(certs, key)?;
-    tls.alpn_protocols = vec![SCAN.to_vec(), AUDIO.to_vec(), CONTINUE.to_vec(), FILES.to_vec(), EDGE.to_vec(), SHELF.to_vec(), ALPN.to_vec()];
+    tls.alpn_protocols = vec![PRESENCE.to_vec(), SCAN.to_vec(), AUDIO.to_vec(), CONTINUE.to_vec(), FILES.to_vec(), EDGE.to_vec(), SHELF.to_vec(), ALPN.to_vec()];
     tls.resumption = rustls::client::Resumption::disabled();
     let mut cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     cfg.transport_config(transport(true));

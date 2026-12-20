@@ -164,8 +164,8 @@ class Window(Adw.ApplicationWindow):
             self.pending_token = p.get("token")
             self.pair_dialog(p)
         sig = json.dumps([
-            [(x["id"], x["name"], x["paired"], x["connected"], x.get("autoclip"), x.get("favorite"), x.get("folder"), x.get("remote_files"), x.get("files"), x.get("audio"), x.get("scan")) for x in s["devices"]],
-            s.get("edges"), s.get("edge_input"), s.get("shared_folders"), s.get("audio"), s.get("cameras", []), s.get("handoff_off", []), s.get("folder"), bool(s["transfers"]),
+            [(x["id"], x["name"], x["paired"], x["connected"], x.get("autoclip"), x.get("favorite"), x.get("folder"), x.get("remote_files"), x.get("files"), x.get("audio"), x.get("scan"), x.get("presence"), x.get("active")) for x in s["devices"]],
+            s.get("edges"), s.get("edge_input"), s.get("shared_folders"), s.get("audio"), s.get("cameras", []), s.get("handoff_off", []), s.get("pc_notif_off", []), s.get("folder"), bool(s["transfers"]),
         ])
         if sig != self.signature:
             names_changed = self.signature is None or json.loads(sig)[0] != json.loads(self.signature)[0]
@@ -229,7 +229,7 @@ class Window(Adw.ApplicationWindow):
     def status(self, x):
         if not x["connected"]:
             return "Не в сети · подключится автоматически"
-        parts = ["На связи", x.get("addr", ""), f"{x.get('rtt_ms', 0)} мс"]
+        parts = ["На связи", "вы сейчас за ним" if x.get("active") else "", x.get("addr", ""), f"{x.get('rtt_ms', 0)} мс"]
         if x.get("battery", -1) >= 0:
             parts.append(f"{x['battery']}%" + (" · заряжается" if x.get("charging") else ""))
         return " · ".join(p for p in parts if p)
@@ -302,6 +302,13 @@ class Window(Adw.ApplicationWindow):
                            active=fp not in s.get("handoff_off", []))
         sw.connect("notify::active", lambda w, _p: self.d.call("SetHandoff", "sb", fp, w.get_active()))
         g.add(sw)
+        if x.get("presence"):
+            sw = Adw.SwitchRow(title="Уведомления там, где вы работаете",
+                               subtitle="Отошли от ПК (2 минуты без ввода или экран заблокирован) и пользуетесь устройством — "
+                                        "уведомления программ ПК придут на него. Пока вы за устройством, его уведомления на ПК не всплывают, а ждут в списке.",
+                               active=fp not in s.get("pc_notif_off", []))
+            sw.connect("notify::active", lambda w, _p: self.d.call("SetPcNotifs", "sb", fp, w.get_active()))
+            g.add(sw)
         mine = x.get("files", 0)
         folders = ", ".join(f["name"] for f in s.get("shared_folders", [])) or "ничего (добавьте в «Настройках»)"
         sw = Adw.SwitchRow(title="Папки ПК на устройстве", active=bool(mine),

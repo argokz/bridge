@@ -3,6 +3,7 @@
 mod audio;
 mod cont;
 mod desk;
+mod presence;
 mod screen;
 mod share;
 
@@ -63,6 +64,12 @@ struct Desk {
     audio: Option<String>,
     /// «Отсканировать»: какое устройство и когда попросили. Пришедший от него PDF откроется сам.
     scan: Option<(String, std::time::Instant)>,
+    /// Работают ли сейчас за ПК (ввод за последние 2 минуты, экран не заблокирован).
+    pc_active: bool,
+    /// Устройства, на которые не пересылать уведомления ПК.
+    pc_notif_off: std::collections::BTreeSet<String>,
+    /// Пересланные уведомления ПК: номер в GNOME → на какие устройства ушло.
+    forwarded: HashMap<u32, Vec<String>>,
 }
 
 struct App {
@@ -237,6 +244,23 @@ impl Daemon {
         saved
     }
     /// Предлагать ли на ПК «Продолжить с …» для ссылок с этого устройства.
+    /// Пересылать ли уведомления ПК на устройство, пока вы за ним, а ПК без дела.
+    async fn set_pc_notifs(&self, id: String, on: bool) -> bool {
+        let saved = {
+            let mut d = self.app.d.lock().unwrap();
+            if on {
+                d.pc_notif_off.remove(&id);
+            } else {
+                d.pc_notif_off.insert(id.clone());
+            }
+            save_desktop(&d)
+        };
+        if !on {
+            clear_forwarded(&self.app, Some(&id));
+        }
+        emit_state(&self.app).await;
+        saved
+    }
     async fn set_handoff(&self, id: String, on: bool) -> bool {
         let saved = {
             let mut d = self.app.d.lock().unwrap();
@@ -335,6 +359,8 @@ fn state_json(app: &App) -> Value {
         "handoff_off": d.handoff_off.iter().collect::<Vec<_>>(),
         "audio": d.audio,
         "albums": d.albums,
+        "pc_active": d.pc_active,
+        "pc_notif_off": d.pc_notif_off.iter().collect::<Vec<_>>(),
         // Предложение продолжить живёт 15 минут.
         "handoff": d.handoff.as_ref().filter(|h| h.3.elapsed().as_secs() < 900).map(|(dev, url, title, _)| json!({
             "device": s.devices.iter().find(|x| &x.id == dev).map(|x| x.name.clone()).unwrap_or_default(),
@@ -364,10 +390,10 @@ async fn notify(
     actions: &[&str],
     urgent: bool,
 ) -> u32 {
-    notify_image(app, replaces, icon, title, body, actions, urgent, None).await
+    notify_image(app, replaces, icon, title, body, actions, if urgent { 2 } else { 1 }, None).await
 }
 
-/// То же, с картинкой вместо значка (превью снимка).
+/// То же, с картинкой вместо значка (превью снимка) и выбором срочности.
 #[allow(clippy::too_many_arguments)]
 async fn notify_image(
     app: &App,
@@ -376,13 +402,14 @@ async fn notify_image(
     title: &str,
     body: &str,
     actions: &[&str],
-    urgent: bool,
+    // 0 — тихо, только в списке уведомлений; 1 — обычное; 2 — остаётся на экране.
+    urgency: u8,
     image: Option<&Path>,
 ) -> u32 {
     let mut hints: HashMap<&str, zvariant::Value> = HashMap::new();
     hints.insert("desktop-entry", zvariant::Value::from("dev.mostik"));
-    if urgent {
-        hints.insert("urgency", zvariant::Value::U8(2));
+    if urgency != 1 {
+        hints.insert("urgency", zvariant::Value::U8(urgency.min(2)));
     }
     if let Some(p) = image {
         hints.insert("image-path", zvariant::Value::from(file_uri(p)));
@@ -589,7 +616,12 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
         Event::Notif { mut n } => {
             n.key = format!("{prefix}{}", n.key);
             n.app = format!("{} · {sender}", n.app);
-            phone_notif(app, n).await;
+            // Вы сейчас за этим устройством, а не за ПК: уведомление уже перед глазами — на ПК тихо, в списке.
+            let quiet = {
+                let d = app.d.lock().unwrap();
+                !d.pc_active && !d.pc_notif_off.contains(&source)
+            } && app.node.state().devices.iter().any(|d| d.id == source && d.active);
+            phone_notif(app, n, quiet).await;
         }
         Event::NotifRm { key } => {
             let key = format!("{prefix}{key}");
@@ -728,7 +760,7 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
     }
 }
 
-async fn phone_notif(app: &Arc<App>, n: NotifData) {
+async fn phone_notif(app: &Arc<App>, n: NotifData, quiet: bool) {
     let hash = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -763,7 +795,7 @@ async fn phone_notif(app: &Arc<App>, n: NotifData) {
         keys.push(a.title.clone());
     }
     let actions: Vec<&str> = keys.iter().map(String::as_str).collect();
-    let id = notify(app, replaces, &icon, &summary, &n.text, &actions, false).await;
+    let id = notify_image(app, replaces, &icon, &summary, &n.text, &actions, if quiet { 0 } else { 1 }, None).await;
     if id != 0 {
         let mut d = app.d.lock().unwrap();
         if replaces != 0 && replaces != id {
@@ -986,7 +1018,7 @@ async fn photo_received(app: &App, source: &str, sender: &str, path: PathBuf) {
         (format!("{} с «{device}»", shots(paths.len())), format!("Последний: {name} · {album}"),
             &["default", "Все фото", "photos", "Все фото", "folder", "Показать в папке"])
     };
-    let nid = notify_image(app, replaces, "camera-photo-symbolic", &title, &body, actions, false, preview.as_deref()).await;
+    let nid = notify_image(app, replaces, "camera-photo-symbolic", &title, &body, actions, 1, preview.as_deref()).await;
     let mut d = app.d.lock().unwrap();
     d.file_notifs.insert(nid, paths);
     d.photo_batch = Some((nid, source.to_owned(), std::time::Instant::now()));
@@ -1237,7 +1269,9 @@ async fn main() -> Result<()> {
         notif,
         d: Mutex::new(Desk {
             state: node.state(),
-            handoff_off: load_desktop(),
+            handoff_off: load_desktop_set("handoff_off"),
+            pc_notif_off: load_desktop_set("pc_notif_off"),
+            pc_active: true,
             shared_folders: load_shared_folders(&home),
             albums: xdg_dir(&home, "XDG_PICTURES_DIR", "Pictures").join("Мостик"),
             edges: load_edges(&node.state()),
@@ -1271,7 +1305,22 @@ async fn main() -> Result<()> {
             eprintln!("уведомления: {e:#}");
         }
     });
-    eprintln!("mostikd 0.11: отпечаток {}…", &node.fingerprint()[..12]);
+    let a = app.clone();
+    tokio::spawn(async move { presence_loop(a).await });
+    let a = app.clone();
+    tokio::spawn(async move {
+        let (tx, mut seen) = tokio::sync::mpsc::channel(64);
+        let watcher = tokio::spawn(async move {
+            if let Err(e) = presence::watch(tx).await {
+                eprintln!("уведомления ПК: {e:#}");
+            }
+        });
+        while let Some(s) = seen.recv().await {
+            pc_notif_seen(&a, s);
+        }
+        let _ = watcher.await;
+    });
+    eprintln!("mostikd 0.12: отпечаток {}…", &node.fingerprint()[..12]);
     if let Ok(exe) = std::env::current_exe() {
         let edges = exe.with_file_name("mostik-edges");
         if edges.is_file() {
@@ -1495,16 +1544,116 @@ async fn offer_handoff(app: &Arc<App>, source: &str, url: String, title: String)
     app.d.lock().unwrap().handoff_notif = id;
 }
 
+/// Каждые 3 секунды: за ПК ли вы. Вернулись — пересланные на устройства уведомления ПК там убираются.
+async fn presence_loop(app: Arc<App>) {
+    let mut first = true;
+    loop {
+        let active = presence::pc_active(&app.dbus).await;
+        let changed = {
+            let mut d = app.d.lock().unwrap();
+            std::mem::replace(&mut d.pc_active, active) != active
+        };
+        if changed || first {
+            app.node.set_active(active);
+            if active {
+                clear_forwarded(&app, None);
+            }
+            emit_state(&app).await;
+        }
+        first = false;
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
+}
+
+fn pc_notif_key(id: u32) -> String {
+    format!("pc{id}")
+}
+
+/// Уведомление программы ПК: если вы не за ПК, а за устройством на связи — туда.
+fn pc_notif_seen(app: &App, s: presence::Seen) {
+    match s {
+        presence::Seen::Posted(n) => {
+            let targets: Vec<String> = {
+                let d = app.d.lock().unwrap();
+                if d.pc_active {
+                    return;
+                }
+                app.node
+                    .state()
+                    .devices
+                    .into_iter()
+                    .filter(|x| x.paired && x.connected && x.presence && x.active && !d.pc_notif_off.contains(&x.id))
+                    .map(|x| x.id)
+                    .collect()
+            };
+            let sent: Vec<String> = targets
+                .into_iter()
+                .filter(|fp| {
+                    app.node.notif_post(
+                        fp.clone(),
+                        NotifData {
+                            key: pc_notif_key(n.id),
+                            pkg: "pc".into(),
+                            app: n.app.clone(),
+                            title: n.title.chars().take(512).collect(),
+                            text: n.body.chars().take(4096).collect(),
+                            actions: vec![],
+                            icon_id: String::new(),
+                            icon_path: None,
+                        },
+                    )
+                })
+                .collect();
+            if !sent.is_empty() {
+                // Только программа и число устройств: текст уведомлений в журнал не пишем.
+                eprintln!("уведомление ПК ({}) → на устройство: {}", n.app, sent.len());
+                let mut d = app.d.lock().unwrap();
+                if d.forwarded.len() > 200 {
+                    d.forwarded.clear();
+                }
+                d.forwarded.insert(n.id, sent);
+            }
+        }
+        presence::Seen::Closed(id) => {
+            let Some(fps) = app.d.lock().unwrap().forwarded.remove(&id) else { return };
+            for fp in fps {
+                app.node.notif_remove(fp, pc_notif_key(id));
+            }
+        }
+    }
+}
+
+/// Убрать пересланные уведомления ПК с устройств (все или одного).
+fn clear_forwarded(app: &App, only: Option<&str>) {
+    let mut targets = std::collections::BTreeSet::new();
+    {
+        let mut d = app.d.lock().unwrap();
+        d.forwarded.retain(|_, fps| {
+            fps.retain(|fp| {
+                let hit = only.is_none_or(|o| o == fp);
+                if hit {
+                    targets.insert(fp.clone());
+                }
+                !hit
+            });
+            !fps.is_empty()
+        });
+    }
+    for fp in targets {
+        app.node.notif_sync(fp, vec![]);
+    }
+}
+
 /// Настройки рабочего стола (то, что не относится к ядру): ~/.config/mostik/desktop.json.
 fn desktop_path() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config/mostik/desktop.json")
 }
 
-fn load_desktop() -> std::collections::BTreeSet<String> {
+fn load_desktop_set(key: &str) -> std::collections::BTreeSet<String> {
     std::fs::read(desktop_path())
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| v["handoff_off"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()))
+        .and_then(|v| v[key].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()))
         .unwrap_or_default()
 }
 
@@ -1518,7 +1667,7 @@ fn load_shared_folders(home: &Path) -> Vec<mostik_core::SharedFolder> {
 }
 
 fn save_desktop(d: &Desk) -> bool {
-    let v = json!({ "handoff_off": d.handoff_off, "edges": d.edges, "edge_input":d.edge_input, "shared_folders": d.shared_folders });
+    let v = json!({ "handoff_off": d.handoff_off, "pc_notif_off": d.pc_notif_off, "edges": d.edges, "edge_input":d.edge_input, "shared_folders": d.shared_folders });
     let tmp = desktop_path().with_extension("tmp");
     std::fs::write(&tmp, v.to_string()).and_then(|_| std::fs::rename(&tmp, desktop_path())).is_ok()
 }
