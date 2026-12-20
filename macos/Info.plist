@@ -3,6 +3,7 @@
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>dev.mostik.mac</string>
 <key>CFBundleExecutable</key><string>Mostik</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundleName</key><string>Мостик</string>
 <key>CFBundleDisplayName</key><string>Мостик</string>
 <key>CFBundlePackageType</key><string>APPL</string>
