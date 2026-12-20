@@ -59,6 +59,12 @@
             android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/paths"/>
         </provider>
+        <!-- Папки ПК в «Файлах» Android и в окнах выбора файлов. Доступ только через систему (MANAGE_DOCUMENTS). -->
+        <provider android:name=".MostikDocuments" android:authorities="dev.mostik.documents"
+            android:exported="true" android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter><action android:name="android.content.action.DOCUMENTS_PROVIDER" /></intent-filter>
+        </provider>
         <service android:name=".EdgeInput" android:exported="true" android:label="Мостик · управление"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter><action android:name="android.accessibilityservice.AccessibilityService" /></intent-filter>

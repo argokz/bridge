@@ -45,6 +45,7 @@ pub enum Req {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct Entry {
     pub name: String,
     pub dir: bool,
@@ -160,8 +161,51 @@ pub(crate) fn resolve(root: &Path, path: &str) -> Res<PathBuf> {
     Ok(out)
 }
 
-fn is_root(root: &Path, p: &Path) -> bool {
-    p == root
+/// Открытые папки: (имя, путь). Одна папка — сама корень; несколько — сверху их список.
+pub(crate) type Roots = Vec<(String, PathBuf)>;
+
+/// Где путь соседа: виртуальный верх со списком папок или настоящий путь внутри одной из них.
+enum Loc {
+    Top,
+    Real(PathBuf, PathBuf),
+}
+
+fn locate(roots: &Roots, path: &str) -> Res<Loc> {
+    match roots.as_slice() {
+        [] => fail(Fail::Off, "Доступ к файлам на устройстве выключен"),
+        [(_, root)] => Ok(Loc::Real(root.clone(), resolve(root, path)?)),
+        many => {
+            let trimmed = path.trim_start_matches('/');
+            if trimmed.is_empty() {
+                return Ok(Loc::Top);
+            }
+            let (first, rest) = trimmed.split_once('/').unwrap_or((trimmed, ""));
+            let (_, root) = many.iter().find(|(n, _)| n == first).ok_or((Fail::NotFound, "Нет такой папки".to_owned()))?;
+            Ok(Loc::Real(root.clone(), resolve(root, rest)?))
+        }
+    }
+}
+
+/// Настоящий путь, который можно менять: не верх и не сама открытая папка.
+fn inner_path(roots: &Roots, path: &str) -> Res<PathBuf> {
+    match locate(roots, path)? {
+        Loc::Real(root, p) if p != root => Ok(p),
+        _ => fail(Fail::Forbidden, "Недопустимое имя"),
+    }
+}
+
+fn real_path(roots: &Roots, path: &str) -> Res<(PathBuf, PathBuf)> {
+    match locate(roots, path)? {
+        Loc::Real(root, p) => Ok((root, p)),
+        Loc::Top => fail(Fail::Forbidden, "Это список папок"),
+    }
+}
+
+fn top(roots: &Roots) -> Vec<Entry> {
+    roots
+        .iter()
+        .filter_map(|(n, p)| std::fs::metadata(p).ok().map(|m| entry(n.clone(), &m)))
+        .collect()
 }
 
 // ───── сервер: отвечает соседу ─────
@@ -187,10 +231,11 @@ async fn serve(l: &Inner, cid: u64, mut s: SendStream, mut r: RecvStream) -> any
     let req: Req = timeout(HEAD_TIMEOUT, read_frame(&mut r)).await??;
     let current = l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.conn_id == cid);
     let mode = if current { l.share.load(Ordering::Acquire) } else { OFF };
-    let root = l.share_root.read().unwrap().clone();
-    let res = match root {
-        Some(root) if mode != OFF => handle(l, mode, &root, req, &mut s, &mut r).await,
-        _ => fail(Fail::Off, "Доступ к файлам на устройстве выключен"),
+    let roots = l.share_root.read().unwrap().clone();
+    let res = if mode != OFF && !roots.is_empty() {
+        handle(l, mode, &roots, req, &mut s, &mut r).await
+    } else {
+        fail(Fail::Off, "Доступ к файлам на устройстве выключен")
     };
     match res {
         Ok(Some(resp)) => write_frame(&mut s, &resp).await?,
@@ -207,15 +252,18 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Res<T> + Send + 'static
     tokio::task::spawn_blocking(f).await.unwrap_or_else(|_| fail(Fail::Other, "Сбой чтения"))
 }
 
-async fn handle(l: &Inner, mode: u8, root: &Path, req: Req, s: &mut SendStream, r: &mut RecvStream) -> Res<Option<Resp>> {
+async fn handle(l: &Inner, mode: u8, roots: &Roots, req: Req, s: &mut SendStream, r: &mut RecvStream) -> Res<Option<Resp>> {
     let writes = !matches!(req, Req::List { .. } | Req::Stat { .. } | Req::Read { .. });
     if writes && mode < WRITE {
         return fail(Fail::Forbidden, "Устройство разрешило только просмотр");
     }
     match req {
         Req::List { path } => {
-            let dir = resolve(root, &path)?;
-            let real_root = std::fs::canonicalize(root).map_err(io)?;
+            let (root, dir) = match locate(roots, &path)? {
+                Loc::Top => return Ok(Some(Resp::Entries(top(roots)))),
+                Loc::Real(root, dir) => (root, dir),
+            };
+            let real_root = std::fs::canonicalize(&root).map_err(io)?;
             let list = blocking(move || {
                 let mut out = Vec::new();
                 for e in std::fs::read_dir(&dir).map_err(io)?.flatten() {
@@ -239,12 +287,15 @@ async fn handle(l: &Inner, mode: u8, root: &Path, req: Req, s: &mut SendStream, 
             Ok(Some(Resp::Entries(list)))
         }
         Req::Stat { path } => {
-            let p = resolve(root, &path)?;
+            let p = match locate(roots, &path)? {
+                Loc::Top => return Ok(Some(Resp::Entry(Entry { name: String::new(), dir: true, size: 0, mtime: 0 }))),
+                Loc::Real(_, p) => p,
+            };
             let m = tokio::fs::metadata(&p).await.map_err(io)?;
             Ok(Some(Resp::Entry(entry(name_of(&p), &m))))
         }
         Req::Read { path, offset, len } => {
-            let p = resolve(root, &path)?;
+            let (_, p) = real_path(roots, &path)?;
             let mut f = tokio::fs::File::open(&p).await.map_err(io)?;
             let m = f.metadata().await.map_err(io)?;
             if !m.is_file() {
@@ -268,10 +319,7 @@ async fn handle(l: &Inner, mode: u8, root: &Path, req: Req, s: &mut SendStream, 
             Ok(None)
         }
         Req::Write { path, create_new } => {
-            let p = resolve(root, &path)?;
-            if is_root(root, &p) {
-                return fail(Fail::Forbidden, "Недопустимое имя");
-            }
+            let p = inner_path(roots, &path)?;
             if create_new && tokio::fs::try_exists(&p).await.unwrap_or(false) {
                 return fail(Fail::Exists, "Файл уже есть");
             }
@@ -303,16 +351,13 @@ async fn handle(l: &Inner, mode: u8, root: &Path, req: Req, s: &mut SendStream, 
             Ok(Some(Resp::Entry(entry(name_of(&p), &m))))
         }
         Req::Mkdir { path } => {
-            let p = resolve(root, &path)?;
+            let p = inner_path(roots, &path)?;
             tokio::fs::create_dir(&p).await.map_err(io)?;
             changed(l, &p);
             Ok(Some(Resp::Ok))
         }
         Req::Remove { path } => {
-            let p = resolve(root, &path)?;
-            if is_root(root, &p) {
-                return fail(Fail::Forbidden, "Корень удалить нельзя");
-            }
+            let p = inner_path(roots, &path)?;
             // Папку — только пустую: обход и удаление по одному делает WebDAV-сторона.
             let m = tokio::fs::symlink_metadata(&p).await.map_err(io)?;
             if m.is_dir() { tokio::fs::remove_dir(&p).await } else { tokio::fs::remove_file(&p).await }.map_err(io)?;
@@ -320,20 +365,14 @@ async fn handle(l: &Inner, mode: u8, root: &Path, req: Req, s: &mut SendStream, 
             Ok(Some(Resp::Ok))
         }
         Req::Rename { from, to } => {
-            let (a, b) = (resolve(root, &from)?, resolve(root, &to)?);
-            if is_root(root, &a) || is_root(root, &b) {
-                return fail(Fail::Forbidden, "Недопустимое имя");
-            }
+            let (a, b) = (inner_path(roots, &from)?, inner_path(roots, &to)?);
             tokio::fs::rename(&a, &b).await.map_err(io)?;
             changed(l, &a);
             changed(l, &b);
             Ok(Some(Resp::Ok))
         }
         Req::Copy { from, to } => {
-            let (a, b) = (resolve(root, &from)?, resolve(root, &to)?);
-            if is_root(root, &b) {
-                return fail(Fail::Forbidden, "Недопустимое имя");
-            }
+            let (a, b) = (real_path(roots, &from)?.1, inner_path(roots, &to)?);
             let dest = b.clone();
             blocking(move || std::fs::copy(&a, &dest).map(|_| ()).map_err(io)).await?;
             changed(l, &b);
@@ -349,6 +388,64 @@ fn name_of(p: &Path) -> String {
 /// Сообщить приложению, что файл изменился (Android: медиатека должна увидеть новые снимки).
 fn changed(l: &Inner, p: &Path) {
     l.emit(Event::FsChanged { path: p.to_string_lossy().into_owned() });
+}
+
+impl Fail {
+    pub fn text(self) -> &'static str {
+        match self {
+            Fail::NotFound => "Файл не найден",
+            Fail::Forbidden => "Нет доступа",
+            Fail::Exists => "Уже существует",
+            Fail::Off => "Доступ к файлам выключен",
+            Fail::Other => "Нет связи с устройством",
+        }
+    }
+}
+
+impl From<Fail> for crate::api::CoreError {
+    fn from(f: Fail) -> Self {
+        crate::api::CoreError::Failed(f.text().into())
+    }
+}
+
+/// Открытый на чтение файл соседа: поток продолжается, пока чтение идёт подряд.
+pub(crate) struct Open {
+    remote: Remote,
+    path: String,
+    size: u64,
+    reader: Option<(u64, Reader)>,
+}
+
+impl Open {
+    pub(crate) async fn new(remote: Remote, path: String) -> Result<Self, Fail> {
+        let e = remote.stat(&path).await?;
+        if e.dir {
+            return Err(Fail::Forbidden);
+        }
+        Ok(Self { remote, path, size: e.size, reader: None })
+    }
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
+    pub(crate) async fn read_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>, Fail> {
+        if offset >= self.size || len == 0 {
+            return Ok(Vec::new());
+        }
+        if !self.reader.as_ref().is_some_and(|(at, _)| *at == offset) {
+            let r = self.remote.read(&self.path, offset, self.size - offset).await?;
+            self.reader = Some((offset, r));
+        }
+        let (at, r) = self.reader.as_mut().unwrap();
+        let mut out = Vec::with_capacity(len.min(4 << 20));
+        while out.len() < len {
+            match r.chunk(len - out.len()).await? {
+                Some(c) => out.extend_from_slice(&c),
+                None => break,
+            }
+        }
+        *at += out.len() as u64;
+        Ok(out)
+    }
 }
 
 // ───── клиент: файлы соседа ─────

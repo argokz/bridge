@@ -37,6 +37,8 @@ struct Desk {
     handoff_off: std::collections::BTreeSet<String>,
     edges: HashMap<String, String>,
     edge_input: bool,
+    /// Папки ПК, открытые устройствам (доступ включается для каждого отдельно).
+    shared_folders: Vec<mostik_core::SharedFolder>,
     /// ключ уведомления телефона → (id на рабочем столе, хеш содержимого)
     notifs: HashMap<String, (u32, u64)>,
     notifs_rev: HashMap<u32, (String, Vec<usize>)>,
@@ -195,6 +197,27 @@ impl Daemon {
     async fn edge_reply(emitter: &SignalEmitter<'_>, id: &str, packet: &str) -> zbus::Result<()>;
     // Kept for pre-0.6 GNOME extensions. The dedicated InputCapture helper owns the boundary.
     async fn cross_edge(&self, _edge: String, _id: String) {}
+    /// Доступ устройства к папкам ПК: 0 — нет, 1 — просмотр, 2 — просмотр и изменение.
+    async fn set_file_share(&self, id: String, mode: u8) -> bool {
+        let ok = self.app.node.set_file_share(id, mode);
+        emit_state(&self.app).await;
+        ok
+    }
+    /// Какие папки ПК видят устройства: JSON [{"name","path"}].
+    async fn set_shared_folders(&self, folders: String) -> bool {
+        let Ok(list) = serde_json::from_str::<Vec<mostik_core::SharedFolder>>(&folders) else {
+            return false;
+        };
+        let list: Vec<_> = list.into_iter().filter(|f| Path::new(&f.path).is_absolute() && Path::new(&f.path).is_dir()).take(32).collect();
+        self.app.node.set_shared_folders(list.clone());
+        let saved = {
+            let mut d = self.app.d.lock().unwrap();
+            d.shared_folders = list;
+            save_desktop(&d)
+        };
+        emit_state(&self.app).await;
+        saved
+    }
     /// Предлагать ли на ПК «Продолжить с …» для ссылок с этого устройства.
     async fn set_handoff(&self, id: String, on: bool) -> bool {
         let saved = {
@@ -282,7 +305,7 @@ fn state_json(app: &App) -> Value {
         "cameras": d.screens.iter().filter(|(k, p)| k.starts_with("camera:") && alive(**p)).map(|(k, _)| &k[7..]).collect::<Vec<_>>(),
         "camera_ready": screen::camera_sink().is_some(),
         "desk_rects": d.desk_rects.iter().map(|r| [r.0, r.1, r.2, r.3]).collect::<Vec<_>>(),
-        "edges": d.edges, "edge_input": d.edge_input,
+        "edges": d.edges, "edge_input": d.edge_input, "shared_folders": d.shared_folders,
         "handoff_off": d.handoff_off.iter().collect::<Vec<_>>(),
         // Предложение продолжить живёт 15 минут.
         "handoff": d.handoff.as_ref().filter(|h| h.3.elapsed().as_secs() < 900).map(|(dev, url, title, _)| json!({
@@ -998,6 +1021,7 @@ async fn main() -> Result<()> {
         d: Mutex::new(Desk {
             state: node.state(),
             handoff_off: load_desktop(),
+            shared_folders: load_shared_folders(&home),
             albums: xdg_dir(&home, "XDG_PICTURES_DIR", "Pictures").join("Мостик"),
             edges: load_edges(&node.state()),
             edge_input: std::fs::read(desktop_path()).ok()
@@ -1012,6 +1036,8 @@ async fn main() -> Result<()> {
             .ok(),
     });
     sync_bookmarks(&app);
+    let folders = app.d.lock().unwrap().shared_folders.clone();
+    node.set_shared_folders(folders);
     let a = app.clone();
     tokio::spawn(async move { share_watch(a).await });
     dbus.object_server()
@@ -1224,8 +1250,17 @@ fn load_desktop() -> std::collections::BTreeSet<String> {
         .unwrap_or_default()
 }
 
+/// Открытые устройствам папки ПК. По умолчанию — домашняя (доступ всё равно выключен у каждого устройства).
+fn load_shared_folders(home: &Path) -> Vec<mostik_core::SharedFolder> {
+    std::fs::read(desktop_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| serde_json::from_value(v["shared_folders"].clone()).ok())
+        .unwrap_or_else(|| vec![mostik_core::SharedFolder { name: "Домашняя папка".into(), path: home.to_string_lossy().into() }])
+}
+
 fn save_desktop(d: &Desk) -> bool {
-    let v = json!({ "handoff_off": d.handoff_off, "edges": d.edges, "edge_input":d.edge_input });
+    let v = json!({ "handoff_off": d.handoff_off, "edges": d.edges, "edge_input":d.edge_input, "shared_folders": d.shared_folders });
     let tmp = desktop_path().with_extension("tmp");
     std::fs::write(&tmp, v.to_string()).and_then(|_| std::fs::rename(&tmp, desktop_path())).is_ok()
 }

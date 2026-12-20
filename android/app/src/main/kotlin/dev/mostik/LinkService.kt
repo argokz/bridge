@@ -222,6 +222,7 @@ class LinkService : Service() {
 
     private fun onState(s: StateInfo) {
         Core.state.value = s
+        MostikDocuments.notifyRoots(this)
         Targets.publish(this, s)
         val connected = s.devices.filter { it.connected }
         val text = when {

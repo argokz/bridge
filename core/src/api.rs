@@ -40,6 +40,13 @@ pub struct Device {
     /// Доступ к файлам этого устройства, который оно дало мне.
     pub remote_files: u8,
 }
+/// Папка, открытая соседям: имя, которое они увидят, и путь здесь.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct SharedFolder {
+    pub name: String,
+    pub path: String,
+}
 #[derive(Clone, Debug, Default, serde::Serialize)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct StateInfo {

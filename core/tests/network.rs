@@ -849,3 +849,73 @@ async fn webdav_gateway_lists_reads_ranges_uploads_and_rejects_strangers() {
     let (code, _, body) = http(gw.addr, req("GET", &format!("/{dev}/../../{dev}/new.txt"), ""), b"").await;
     assert!(code != 200 || body == upload, "обход не выходит за папку устройства");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pc_folders_for_tablet_named_top_level_and_blocking_api() {
+    use mostik_core::fs::{READ, WRITE};
+    use std::os::fd::IntoRawFd;
+    let pc = TestNode::new("Linux");
+    let tab = TestNode::new("Tablet");
+    pair(&pc, &tab).await;
+    let home = pc.dir.path().join("home");
+    let disk = pc.dir.path().join("disk");
+    let other = pc.dir.path().join("other");
+    for d in [&home, &disk, &other] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let video: Vec<u8> = (0..3_000_000u32).map(|i| (i % 241) as u8).collect();
+    fs::write(disk.join("видео.mp4"), &video).unwrap();
+    fs::write(home.join("note.txt"), b"hi").unwrap();
+    pc.node.set_shared_folders(vec![
+        SharedFolder { name: "Домашняя".into(), path: home.to_string_lossy().into() },
+        SharedFolder { name: "".into(), path: disk.to_string_lossy().into() },
+        SharedFolder { name: "Домашняя".into(), path: other.to_string_lossy().into() },
+        SharedFolder { name: "нет".into(), path: pc.dir.path().join("missing").to_string_lossy().into() },
+    ]);
+    assert!(pc.node.set_file_share(tab.id(), READ));
+    wait(|| tab.node.remote_files(&pc.id()).unwrap().mode() == READ).await;
+
+    let (node, id, upload) = (tab.node.clone(), pc.id(), tab.file("up", 9));
+    tokio::task::spawn_blocking(move || {
+        let mut top: Vec<_> = node.fs_list(id.clone(), "/".into()).unwrap().into_iter().map(|e| (e.name, e.dir)).collect();
+        top.sort();
+        assert_eq!(top, vec![("disk".into(), true), ("Домашняя".into(), true), ("Домашняя (2)".into(), true)]);
+        assert!(node.fs_stat(id.clone(), "/".into()).unwrap().dir);
+        assert_eq!(node.fs_list(id.clone(), "/Домашняя".into()).unwrap()[0].name, "note.txt");
+        assert!(node.fs_list(id.clone(), "/Чужая".into()).is_err());
+
+        // Как proxy-дескриптор Android: подряд, затем прыжок назад, затем хвост.
+        let h = node.fs_open(id.clone(), "/disk/видео.mp4".into()).unwrap();
+        assert_eq!(node.fs_size(h), video.len() as u64);
+        assert_eq!(node.fs_read_at(h, 0, 131072).unwrap(), video[..131072]);
+        assert_eq!(node.fs_read_at(h, 131072, 131072).unwrap(), video[131072..262144]);
+        assert_eq!(node.fs_read_at(h, 1000, 10).unwrap(), video[1000..1010]);
+        assert_eq!(node.fs_read_at(h, video.len() as u64 - 5, 4096).unwrap(), video[video.len() - 5..]);
+        assert!(node.fs_read_at(h, video.len() as u64, 10).unwrap().is_empty());
+        node.fs_close(h);
+        assert!(node.fs_read_at(h, 0, 10).is_err());
+
+        let fd = fs::File::open(&upload).unwrap().into_raw_fd();
+        assert!(node.fs_upload(id.clone(), "/disk/up.bin".into(), fd, true).is_err(), "только просмотр");
+        assert!(node.fs_mkdir(id.clone(), "/новая".into()).is_err());
+    })
+    .await
+    .unwrap();
+    assert!(!disk.join("up.bin").exists());
+
+    assert!(pc.node.set_file_share(tab.id(), WRITE));
+    wait(|| tab.node.remote_files(&pc.id()).unwrap().mode() == WRITE).await;
+    let (node, id, upload) = (tab.node.clone(), pc.id(), tab.file("up", 9));
+    tokio::task::spawn_blocking(move || {
+        let fd = fs::File::open(&upload).unwrap().into_raw_fd();
+        assert_eq!(node.fs_upload(id.clone(), "/disk/up.bin".into(), fd, true).unwrap().size, 512 * 1024);
+        assert!(node.fs_mkdir(id.clone(), "/новая".into()).is_err(), "верх — список папок, не папка");
+        assert!(node.fs_remove(id.clone(), "/disk".into()).is_err(), "открытую папку не удалить");
+        node.fs_mkdir(id.clone(), "/disk/Папка".into()).unwrap();
+        node.fs_rename(id.clone(), "/disk/up.bin".into(), "/disk/Папка/up.bin".into()).unwrap();
+        assert!(node.fs_rename(id.clone(), "/disk/Папка/up.bin".into(), "/Домашняя/up.bin".into()).is_ok());
+    })
+    .await
+    .unwrap();
+    assert_eq!(fs::read(home.join("up.bin")).unwrap(), vec![9; 512 * 1024]);
+}

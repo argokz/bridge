@@ -51,6 +51,28 @@ object DeviceFiles {
     }
 }
 
+/** Папки ПК, открытые этому устройству: кнопка в системные «Файлы». */
+@Composable internal fun PcFolders(d: Device) {
+    if (d.remoteFiles == DeviceFiles.OFF || !d.connected) return
+    val c = LocalContext.current
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Папки «${d.name}»")
+            Muted("Также в «Файлах» и в окне «Открыть файл» любого приложения · " +
+                if (d.remoteFiles == DeviceFiles.WRITE) "просмотр и изменение" else "только просмотр")
+        }
+        TextButton({
+            val uri = android.provider.DocumentsContract.buildDocumentUri(MostikDocuments.AUTHORITY, "${d.id}:/")
+            val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, android.provider.DocumentsContract.Document.MIME_TYPE_DIR)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            runCatching { c.startActivity(view) }.onFailure {
+                runCatching { c.startActivity(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                    .putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI, uri)) }
+            }
+        }) { Text("Открыть") }
+    }
+}
+
 @Composable internal fun FilesRow(d: Device) {
     val c = LocalContext.current
     val scope = rememberCoroutineScope()
