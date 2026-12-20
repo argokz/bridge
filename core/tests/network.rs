@@ -972,3 +972,46 @@ async fn continue_offers_one_file_by_grant_and_comes_back_with_new_position() {
     assert!(pc.node.continue_offer(0, String::new(), String::new(), 0, false) == 2);
     wait(|| offer(&tab).is_some_and(|o| o.0 == 0)).await;
 }
+
+/// Плеер на планшете читает видео по разовому доступу вразнобой: подряд, прыжки, хвост, начало.
+/// Каждый байт должен совпасть, иначе декодер видит «битые» кадры.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_grant_survives_player_style_random_reads() {
+    let pc = TestNode::new("Linux");
+    let tab = TestNode::new("Tablet");
+    pair(&pc, &tab).await;
+    let video = pc.dir.path().join("фильм.mp4");
+    let mut x = 0x2545F491u32;
+    let body: Vec<u8> = (0..(8 << 20)).map(|_| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x as u8 }).collect();
+    fs::write(&video, &body).unwrap();
+    assert_eq!(pc.node.continue_offer(2, video.to_string_lossy().into(), "Фильм".into(), 15_000, false), 1);
+    let token = {
+        let tab = &tab;
+        wait(|| tab.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::Continue { kind: 2, .. }))).await;
+        tab.log.0.lock().unwrap().iter().rev().find_map(|(_, e)| match e { Event::Continue { token, .. } => Some(token.clone()), _ => None }).unwrap()
+    };
+    let (node, id) = (tab.node.clone(), pc.id());
+    tokio::task::spawn_blocking(move || {
+        let path = format!("{}{token}", mostik_core::fs::GRANT_DIR);
+        let h = node.fs_open(id.clone(), path.clone()).unwrap();
+        let h2 = node.fs_open(id.clone(), path).unwrap();
+        assert_eq!(node.fs_size(h), body.len() as u64);
+        let mut seed = 7u64;
+        let mut rnd = |n: u64| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) % n };
+        let mut at = 0u64;
+        for i in 0..800 {
+            if rnd(10) == 0 { at = rnd(body.len() as u64); }
+            let len = [4096u64, 65536, 131072, 7][rnd(4) as usize];
+            let which = if i % 13 == 0 { h2 } else { h };
+            let got = node.fs_read_at(which, at, len as u32).unwrap();
+            let end = (at + len).min(body.len() as u64) as usize;
+            assert_eq!(got.len(), end - at as usize, "чтение {i} с {at}");
+            assert!(got == body[at as usize..end], "байты разошлись: чтение {i} с {at}, {len}");
+            at = if end == body.len() { 0 } else { end as u64 };
+        }
+        node.fs_close(h);
+        node.fs_close(h2);
+    })
+    .await
+    .unwrap();
+}

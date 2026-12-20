@@ -50,6 +50,9 @@ class ContinueActivity : ComponentActivity() {
         const val VIDEO = 2
         const val AUDIO = 3
 
+        /** Что открыто здесь сейчас: повторно предлагать то же самое не нужно. */
+        @Volatile var showing: String? = null
+
         fun intent(c: Context, fp: String, kind: Int, token: String, name: String, position: Long, playing: Boolean) =
             Intent(c, ContinueActivity::class.java)
                 .putExtra("fp", fp).putExtra("kind", kind).putExtra("token", token).putExtra("name", name)
@@ -63,11 +66,24 @@ class ContinueActivity : ComponentActivity() {
     private val kind by lazy { intent.getIntExtra("kind", 0) }
     private val path get() = "/.mostik-continue/$token"
 
+    // Новое предложение, пока открыт этот экран: открыть заново уже с ним.
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        recreate()
+    }
+
+    override fun onDestroy() {
+        if (showing == token) showing = null
+        super.onDestroy()
+    }
+
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         enableEdgeToEdge()
         val node = Core.node
         if (node == null || fp.isEmpty() || token.isEmpty()) { toast("Мостик не на связи"); finish(); return }
+        showing = token
         getSystemService(NotificationManager::class.java).cancel(9)
         // ПК поставит видео на паузу: смотрим здесь.
         runCatching { node.continueTaken(fp, token) }
@@ -211,7 +227,11 @@ class ContinueActivity : ComponentActivity() {
             player.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(if (kind == VIDEO) AudioAttributes.CONTENT_TYPE_MOVIE else AudioAttributes.CONTENT_TYPE_MUSIC).build())
             player.setOnVideoSizeChangedListener { _, w, h -> if (w > 0 && h > 0) ratio = w.toFloat() / h }
-            player.setOnCompletionListener { playing = false }
+            player.setOnCompletionListener {
+                playing = false
+                // Декодер не справился: «доиграл» сразу, далеко от конца.
+                if (dur > 0 && pos < dur - 2000) error = "Этот формат не воспроизводится на устройстве"
+            }
             player.setOnErrorListener { _, _, _ -> error = "Этот формат не воспроизводится на устройстве"; true }
             player.setOnPreparedListener { mp ->
                 dur = mp.duration.toLong().coerceAtLeast(0)

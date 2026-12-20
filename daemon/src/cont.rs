@@ -54,27 +54,27 @@ fn kind_of(path: &Path) -> u8 {
     if AUDIO_EXT.contains(&ext.as_str()) { AUDIO } else { VIDEO }
 }
 
+/// Вызов D-Bus с пределом: зависший плеер не должен останавливать наблюдателя.
+const CALL: Duration = Duration::from_millis(1500);
+
 async fn prop<T: TryFrom<OwnedValue>>(c: &Connection, name: &str, prop: &str) -> Option<T> {
-    let reply = c
-        .call_method(
+    let body = ("org.mpris.MediaPlayer2.Player", prop);
+    let call = c.call_method(
             Some(name),
             "/org/mpris/MediaPlayer2",
             Some("org.freedesktop.DBus.Properties"),
             "Get",
-            &("org.mpris.MediaPlayer2.Player", prop),
-        )
-        .await
-        .ok()?;
+        &body,
+    );
+    let reply = tokio::time::timeout(CALL, call).await.ok()?.ok()?;
     let v: OwnedValue = reply.body().deserialize::<zbus::zvariant::Value>().ok()?.try_into().ok()?;
     T::try_from(v).ok()
 }
 
 /// Плееры (кроме браузеров), играющие локальный файл.
 pub async fn players(c: &Connection) -> Vec<Player> {
-    let Ok(reply) = c
-        .call_method(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", Some("org.freedesktop.DBus"), "ListNames", &())
-        .await
-    else {
+    let list = c.call_method(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", Some("org.freedesktop.DBus"), "ListNames", &());
+    let Ok(Ok(reply)) = tokio::time::timeout(CALL, list).await else {
         return vec![];
     };
     let names: Vec<String> = reply.body().deserialize().unwrap_or_default();
@@ -92,10 +92,11 @@ pub async fn players(c: &Connection) -> Vec<Player> {
             .get("mpris:trackid")
             .and_then(|v| zbus::zvariant::OwnedObjectPath::try_from(v.try_clone().ok()?).ok());
         let status: String = prop(c, &name, "PlaybackStatus").await.unwrap_or_default();
-        if status == "Stopped" {
+        let position: i64 = prop(c, &name, "Position").await.unwrap_or(0);
+        // Showtime после перемотки на паузе пишет «Stopped», хотя файл открыт на месте.
+        if status.is_empty() || (status == "Stopped" && position <= 0) {
             continue;
         }
-        let position: i64 = prop(c, &name, "Position").await.unwrap_or(0);
         out.push(Player { name, path, track, position_ms: (position.max(0) / 1000) as u64, playing: status == "Playing", title });
     }
     out
@@ -123,12 +124,8 @@ fn papers_documents() -> Vec<PathBuf> {
 
 /// Текущая страница документа в Papers (с 0); Papers сам пишет её в метаданные файла.
 async fn papers_page(path: &Path) -> Option<u64> {
-    let out = tokio::process::Command::new("gio")
-        .args(["info", "-a", "metadata::papers::page"])
-        .arg(path)
-        .output()
-        .await
-        .ok()?;
+    let run = tokio::process::Command::new("gio").args(["info", "-a", "metadata::papers::page"]).arg(path).kill_on_drop(true).output();
+    let out = tokio::time::timeout(Duration::from_secs(3), run).await.ok()?.ok()?;
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .find_map(|l| l.trim().strip_prefix("metadata::papers::page:"))
@@ -198,6 +195,9 @@ pub async fn watch(node: Arc<Node>, dbus: Connection, current: Arc<Mutex<Option<
                     }
                 };
                 if due {
+                    if sent.as_ref().is_none_or(|(s, _)| s.path != o.path) {
+                        eprintln!("handoff: предлагаю {}", o.path.display());
+                    }
                     node.continue_offer(o.kind, o.path.to_string_lossy().into(), o.title.clone(), o.position, o.playing);
                     *current.lock().unwrap() = Some(o.path.clone());
                     sent = Some((o, Instant::now()));
@@ -223,7 +223,8 @@ async fn player_for(c: &Connection, path: &Path) -> Option<Player> {
 }
 
 async fn player_call(c: &Connection, name: &str, method: &str, body: &(impl serde::Serialize + zbus::zvariant::DynamicType)) {
-    let _ = c.call_method(Some(name), "/org/mpris/MediaPlayer2", Some("org.mpris.MediaPlayer2.Player"), method, body).await;
+    let call = c.call_method(Some(name), "/org/mpris/MediaPlayer2", Some("org.mpris.MediaPlayer2.Player"), method, body);
+    let _ = tokio::time::timeout(CALL, call).await;
 }
 
 /// Сосед открыл предложенное: видео на ПК — на паузу.
