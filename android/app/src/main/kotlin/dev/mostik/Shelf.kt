@@ -66,15 +66,21 @@ private fun edit(op: String, id: String = "") {
     val items = remember(raw,mode) {
         val a = if (raw.isEmpty()) null else JSONObject(raw).getJSONArray("items")
         List(a?.length() ?: 0) { a!!.getJSONObject(it) }
-            .filter { timeline || (it.getString("kind") in listOf("clip", "image")) == history }
+            .filter { timeline || it.getString("kind") in if (history) listOf("clip", "image") else listOf("text", "link", "file") }
             .sortedByDescending { !timeline && it.getBoolean("pinned") }
     }
+    var feed by rememberSaveable { mutableIntStateOf(0) }
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         listOf("Общая полка", "История буфера", "Лента").forEachIndexed { index, label ->
             FilterChip(mode == index, { mode = index; search = ""; clearing = false }, { Text(label) })
         }
     }
-    if (timeline) Muted("Последние передачи, заметки и ссылки. Буфер виден только при включённой истории.")
+    if (timeline) {
+        Muted("Всё, что прошло между устройствами за сутки: файлы, фото, ссылки, буфер и открытое на других устройствах.")
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FEEDS.forEachIndexed { n, (label, _) -> FilterChip(feed == n, { feed = n }, { Text(label) }) }
+        }
+    }
     else if (history) Panel { HistoryControl() }
     else Panel {
         Heading("Добавить на полку")
@@ -117,7 +123,7 @@ private fun edit(op: String, id: String = "") {
         OutlinedTextField(search,{search=it},Modifier.fillMaxWidth(),singleLine=true,label={ Text("Поиск по тексту, файлу или устройству") },
             trailingIcon = { if (search.isNotEmpty()) TextButton({search=""}) { Text("Сброс") } })
     }
-    val shown = items.filter { i ->
+    val shown = items.filter { i -> !timeline || FEEDS[feed].second(i) }.filter { i ->
         i.getString("text").contains(search,true) || devices.find { it.id == i.getString("peer") }?.label()?.contains(search,true) == true
     }
     if (shown.isEmpty()) Muted(if (items.isEmpty()) "Здесь пока пусто" else "Совпадений нет")
@@ -130,6 +136,25 @@ private fun edit(op: String, id: String = "") {
         { clearing = false }) { edit(if (history) "clear-history" else "clear") }
 }
 
+private fun isPhoto(i: JSONObject) = i.getString("kind") == "image" ||
+    i.getString("kind") == "file" && mime(i.getString("text")).startsWith("image/")
+
+/** Фильтры «Ленты». */
+private val FEEDS: List<Pair<String, (JSONObject) -> Boolean>> = listOf(
+    "Все" to { _ -> true },
+    "Файлы" to { i -> i.getString("kind") == "file" && !isPhoto(i) },
+    "Фото" to { i -> isPhoto(i) },
+    "Ссылки" to { i -> i.getString("kind") in listOf("link", "page") },
+    "Заметки и буфер" to { i -> i.getString("kind") in listOf("clip", "text") },
+    "Открытое" to { i -> i.getString("kind") in listOf("open", "page") },
+)
+
+/** Запись «Открыто на ПК»: путь «вид:позиция:токен». */
+private data class Opened(val kind: Int, val position: Long, val token: String)
+private fun opened(path: String): Opened? = path.split(':', limit = 3).takeIf { it.size == 3 }?.let {
+    Opened(it[0].toIntOrNull() ?: return null, it[1].toLongOrNull() ?: 0, it[2])
+}
+
 @Composable private fun ShelfCard(i: JSONObject, peer: Device?) {
     val c = LocalContext.current
     val id = i.getString("id")
@@ -137,14 +162,17 @@ private fun edit(op: String, id: String = "") {
     val kind = i.getString("kind")
     val image = kind == "image"
     val file = kind == "file" || image
-    val uri = remember(id) { if (image) c.clipImageUri(i.getString("path")) else Uri.parse(if (file) i.getString("path") else text) }
+    val page = kind == "page"
+    val open = if (kind == "open") opened(i.getString("path")) else null
+    val uri = remember(id) { if (image) c.clipImageUri(i.getString("path")) else Uri.parse(if (file || page) i.getString("path") else text) }
     val pending = i.getBoolean("pending")
     val pin = i.getBoolean("pinned")
     var more by remember { mutableStateOf(false) }
     var remove by remember { mutableStateOf(false) }
     Panel {
-        val type = when (kind) { "file" -> "Файл"; "link" -> "Ссылка"; "clip" -> "Буфер"; "image" -> "Картинка"; else -> "Заметка" }
-        val direction = if (i.getBoolean("incoming")) "От" else "Для"
+        val type = when (kind) { "file" -> "Файл"; "link" -> "Ссылка"; "clip" -> "Буфер"; "image" -> "Картинка"
+            "page" -> "Страница"; "open" -> "Открыто"; else -> "Заметка" }
+        val direction = if (page || kind == "open") "на" else if (i.getBoolean("incoming")) "От" else "Для"
         val date = DateFormat.format("dd.MM HH:mm", i.getLong("time")*1000)
         Muted("${if (pin) "★ " else ""}$type · $date · $direction ${peer?.label().orEmpty()}")
         if (image) {
@@ -162,6 +190,8 @@ private fun edit(op: String, id: String = "") {
         }
         Text(text, maxLines = if (more) Int.MAX_VALUE else 4, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
         if (text.length > 60 || text.lines().size > 4) TextButton({ more = !more }) { Text(if (more) "Свернуть" else "Весь текст") }
+        if (page) Muted(uri.host.orEmpty().removePrefix("www."))
+        open?.let { o -> Muted(if (o.kind == ContinueActivity.PDF) "стр. ${o.position + 1}" else clock(o.position)) }
         if (pending) Muted("Ожидает подтверждения доставки")
         Row(Modifier.horizontalScroll(rememberScrollState())) {
             if (image) TextButton({
@@ -169,22 +199,26 @@ private fun edit(op: String, id: String = "") {
                 c.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newUri(c.contentResolver, "Мостик", uri))
                 c.toast("Картинка скопирована")
             }) { Text("Копировать") }
-            if (!file) TextButton({
-                c.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Мостик", text))
+            open?.let { o -> TextButton({
+                if (peer?.connected != true) c.toast("${peer?.label() ?: "Устройство"} не на связи")
+                else c.startActivity(ContinueActivity.intent(c, i.getString("peer"), o.kind, o.token, text, o.position, false))
+            }) { Text("Продолжить") } }
+            if (!file && open == null) TextButton({
+                c.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Мостик", if (page) uri.toString() else text))
                 c.toast("Скопировано")
             }) { Text("Копировать") }
-            if (file || kind == "link") TextButton({
+            if (file || kind == "link" || page) TextButton({
                 runCatching {
                     val view = Intent(Intent.ACTION_VIEW)
                     if (file) view.setDataAndType(uri, if (image) mime(i.getString("path")) else mime(text)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) else view.data = uri
                     c.startActivity(view)
                 }.onFailure { c.toast("Нет доступа к файлу или подходящего приложения") }
             }) { Text("Открыть") }
-            TextButton({
+            if (open == null) TextButton({
                 runCatching {
                     val send = Intent(Intent.ACTION_SEND)
                     if (file) send.setType(if (image) mime(i.getString("path")) else mime(text)).putExtra(Intent.EXTRA_STREAM,uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    else send.setType("text/plain").putExtra(Intent.EXTRA_TEXT,text)
+                    else send.setType("text/plain").putExtra(Intent.EXTRA_TEXT, if (page) uri.toString() else text)
                     c.startActivity(Intent.createChooser(send,"Переслать"))
                 }.onFailure { c.toast("Не удалось открыть меню отправки") }
             }) { Text("Переслать") }

@@ -1574,6 +1574,15 @@ fn dispatch(h: &Hub, l: &Arc<Inner>, cid: u64, m: Msg) {
             }
             // Вернули мой же файл — путь здесь; иначе — предложение соседа.
             let mine = l.granted(&token);
+            // В «Ленту»: что было открыто на соседе и с какого места (свои возвраты не пишем).
+            if mine.is_none() && kind != 0 && !token.is_empty() {
+                let shown = label(&name);
+                let shown = if shown.is_empty() { label(&title) } else { shown };
+                let saved = h.shelf.lock().unwrap().upsert(&l.fp, "open", &format!("{shown}\0{size}"), &shown, &format!("{kind}:{position}:{token}"));
+                if saved.unwrap_or(false) {
+                    h.changed()
+                }
+            }
             l.emit(Event::Continue {
                 kind,
                 title: label(&title),
@@ -1624,7 +1633,14 @@ fn dispatch(h: &Hub, l: &Arc<Inner>, cid: u64, m: Msg) {
             // Только веб-ссылки и без управляющих символов: открывать будем в браузере.
             let ok = url.is_empty() || (url.len() <= 4096 && (url.starts_with("https://") || url.starts_with("http://")));
             if ok && !url.chars().any(char::is_control) {
-                l.emit(Event::Activity { url, title: title.chars().filter(|c| !c.is_control()).take(200).collect() })
+                let title: String = title.chars().filter(|c| !c.is_control()).take(200).collect();
+                if !url.is_empty() {
+                    let shown = if title.trim().is_empty() { url.clone() } else { title.clone() };
+                    if h.shelf.lock().unwrap().upsert(&l.fp, "page", &url, &shown, &url).unwrap_or(false) {
+                        h.changed()
+                    }
+                }
+                l.emit(Event::Activity { url, title })
             }
         }
         Msg::DeskStop => {

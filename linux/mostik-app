@@ -1,12 +1,13 @@
 #!/usr/bin/python3
 """Мостик — окно для GNOME (GTK 4 + libadwaita). Клиент демона mostikd по D-Bus.
 
-mostik-app [--page devices|shelf|history|settings] [--device ID] [--action files|folder] [--text T] [файлы…]
+mostik-app [--page devices|shelf|history|feed|settings] [--device ID] [--action files|folder] [--text T] [файлы…]
 """
 import argparse
 import json
 import os
 import sys
+import urllib.parse
 from datetime import datetime
 
 import gi
@@ -107,19 +108,25 @@ class Window(Adw.ApplicationWindow):
 
         self.devices = Adw.PreferencesPage()
         self.stack.add_titled_with_icon(self.devices, "devices", "Устройства", "phone-symbolic")
-        self.shelf_page = ShelfPage(self, history=False)
+        self.shelf_page = ShelfPage(self, "shelf")
         self.stack.add_titled_with_icon(self.shelf_page, "shelf", "Полка", "view-list-symbolic")
-        self.history_page = ShelfPage(self, history=True)
+        self.history_page = ShelfPage(self, "history")
         self.stack.add_titled_with_icon(self.history_page, "history", "История", "edit-paste-symbolic")
+        self.feed_page = ShelfPage(self, "feed")
+        self.stack.add_titled_with_icon(self.feed_page, "feed", "Лента", "document-open-recent-symbolic")
         self.settings = Adw.PreferencesPage()
         self.stack.add_titled_with_icon(self.settings, "settings", "Настройки", "emblem-system-symbolic")
-        if args.page in ("devices", "shelf", "history", "settings"):
+        if args.page in ("devices", "shelf", "history", "feed", "settings"):
             self.stack.set_visible_child_name(args.page)
 
         d.proxy.connect("g-signal", self.on_signal)
         d.proxy.connect("notify::g-name-owner", lambda *_: self.render(d.state() if d.alive else None))
         self.render(d.state() if d.alive else None)
         self.refresh()
+
+    def reload_shelves(self):
+        for p in (self.shelf_page, self.history_page, self.feed_page):
+            p.reload()
 
     def toast(self, text):
         self.toasts.add_toast(Adw.Toast(title=esc(text), timeout=3))
@@ -131,8 +138,7 @@ class Window(Adw.ApplicationWindow):
         if name == "StateChanged":
             self.render(json.loads(params.unpack()[0]))
         elif name == "ShelfChanged":
-            self.shelf_page.reload()
-            self.history_page.reload()
+            self.reload_shelves()
 
     # ───── состояние ─────
 
@@ -159,8 +165,7 @@ class Window(Adw.ApplicationWindow):
             self.rebuild_settings(s)
             if names_changed:
                 # Имена устройств и список получателей полки берутся из состояния.
-                self.shelf_page.reload()
-                self.history_page.reload()
+                self.reload_shelves()
         self.update_live(s)
 
     def pair_dialog(self, p):
@@ -524,22 +529,51 @@ class Window(Adw.ApplicationWindow):
         self.settings_groups.append(g)
 
 
-class ShelfPage(Gtk.Box):
-    """Полка (заметки и файлы) или история буфера (текст и картинки)."""
+PHOTO = (".png", ".jpg", ".jpeg", ".webp", ".heic", ".gif")
 
-    def __init__(self, win, history):
+
+def is_photo(i):
+    return i["kind"] == "image" or (i["kind"] == "file" and i["text"].lower().endswith(PHOTO))
+
+
+# Фильтры «Ленты»: всё, что прошло между устройствами за сутки.
+FEEDS = [
+    ("Все", lambda i: True),
+    ("Файлы", lambda i: i["kind"] == "file" and not is_photo(i)),
+    ("Фото", is_photo),
+    ("Ссылки", lambda i: i["kind"] in ("link", "page")),
+    ("Заметки и буфер", lambda i: i["kind"] in ("clip", "text")),
+    ("Открытое", lambda i: i["kind"] in ("open", "page")),
+]
+
+
+class ShelfPage(Gtk.Box):
+    """Полка (заметки и файлы), история буфера (текст и картинки) или «Лента» (всё вместе)."""
+
+    def __init__(self, win, mode):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
-        self.win, self.history = win, history
-        self.timeline = Gtk.CheckButton(label="Лента · также показывать файлы, ссылки и заметки",
-                                        margin_top=12, margin_start=24, visible=history)
-        self.timeline.connect("toggled", lambda *_: self.reload())
-        self.append(self.timeline)
+        self.win, self.history, self.feed = win, mode == "history", mode == "feed"
+        self.filter = 0
+        if self.feed:
+            bar = Gtk.Box(spacing=6, margin_top=12, margin_start=24, margin_end=24)
+            first = None
+            for n, (label, _) in enumerate(FEEDS):
+                b = Gtk.ToggleButton(label=label, active=n == 0, group=first)
+                first = first or b
+                b.connect("toggled", lambda w, n=n: w.get_active() and self.set_filter(n))
+                bar.append(b)
+            sw = Gtk.ScrolledWindow(vscrollbar_policy=Gtk.PolicyType.NEVER, child=bar)
+            self.append(sw)
         self.search = Gtk.SearchEntry(placeholder_text="Поиск по тексту, файлу или устройству", margin_top=12, margin_start=24, margin_end=24)
         self.search.connect("search-changed", lambda *_: self.reload())
         self.append(self.search)
         self.page = Adw.PreferencesPage(vexpand=True)
         self.append(self.page)
         self.groups = []
+        self.reload()
+
+    def set_filter(self, n):
+        self.filter = n
         self.reload()
 
     def names(self):
@@ -552,7 +586,10 @@ class ShelfPage(Gtk.Box):
         self.groups = []
         data = self.win.d.shelf()
         names = self.names()
-        if self.history:
+        if self.feed:
+            self.add(Adw.PreferencesGroup(description="Файлы, фото, ссылки, заметки и открытое на других устройствах за сутки. "
+                                          "Буфер виден, если включена история на вкладке «История»."))
+        elif self.history:
             g = Adw.PreferencesGroup()
             sw = Adw.SwitchRow(title="Вести историю буфера", subtitle="Текст и картинки, полученные и отправленные. До 40 записей за сутки, закреплённые дольше.", active=bool(data.get("history")))
             sw.connect("notify::active", lambda w, _p: self.win.d.call("EditShelf", "ss", "history-on" if w.get_active() else "history-off", ""))
@@ -561,15 +598,16 @@ class ShelfPage(Gtk.Box):
         else:
             self.composer()
         kinds = ("clip", "image") if self.history else ("text", "link", "file")
-        timeline = self.timeline.get_active()
+        timeline = self.feed
         if timeline:
-            kinds = ("clip", "image", "text", "link", "file")
+            kinds = ("clip", "image", "text", "link", "file", "page", "open")
         q = self.search.get_text().casefold()
-        items = [i for i in data.get("items", []) if i["kind"] in kinds and q in (i["text"] + " " + names.get(i["peer"], "")).casefold()]
+        keep = FEEDS[self.filter][1] if timeline else (lambda i: True)
+        items = [i for i in data.get("items", []) if i["kind"] in kinds and keep(i) and q in (i["text"] + " " + i["path"] + " " + names.get(i["peer"], "")).casefold()]
         items.sort(key=lambda i: (not timeline and not i["pinned"], -i["time"]))
         g = Adw.PreferencesGroup(title="Записи" if items else "")
         if not items:
-            g.add(Adw.StatusPage(icon_name="edit-paste-symbolic" if self.history else "view-list-symbolic",
+            g.add(Adw.StatusPage(icon_name="edit-paste-symbolic" if self.history else "document-open-recent-symbolic" if timeline else "view-list-symbolic",
                                  title="Совпадений нет" if q else "Здесь пока пусто"))
         for i in items:
             g.add(self.item_row(i, names))
@@ -607,9 +645,13 @@ class ShelfPage(Gtk.Box):
         self.add(g)
 
     def item_row(self, i, names):
-        kind = {"link": "Ссылка", "text": "Заметка", "file": "Файл", "clip": "Буфер", "image": "Картинка"}.get(i["kind"], "Запись")
+        kind = {"link": "Ссылка", "text": "Заметка", "file": "Файл", "clip": "Буфер", "image": "Картинка",
+                "page": "Страница", "open": "Открыто"}.get(i["kind"], "Запись")
         when = datetime.fromtimestamp(i["time"]).strftime("%d.%m %H:%M")
-        who = ("от " if i["incoming"] else "для ") + names.get(i["peer"], i["peer"][:6] or "этого ПК")
+        elsewhere = i["kind"] in ("page", "open")
+        who = ("на " if elsewhere else "от " if i["incoming"] else "для ") + names.get(i["peer"], i["peer"][:6] or "этого ПК")
+        if i["kind"] == "page":
+            who += " · " + (urllib.parse.urlsplit(i["path"]).hostname or "").removeprefix("www.")
         first = (i["text"].strip().splitlines() or [""])[0][:160]
         r = Adw.ActionRow(title=esc(first), subtitle=esc(f"{'★ ' if i['pinned'] else ''}{kind} · {when} · {who}" + (" · ждёт доставки" if i["pending"] else "")))
         r.set_title_lines(2)
@@ -619,12 +661,14 @@ class ShelfPage(Gtk.Box):
             pic.set_content_fit(Gtk.ContentFit.COVER)
             r.add_prefix(pic)
         else:
-            r.add_prefix(Gtk.Image(icon_name={"link": "web-browser-symbolic", "file": "text-x-generic-symbolic"}.get(i["kind"], "edit-paste-symbolic")))
+            r.add_prefix(Gtk.Image(icon_name={"link": "web-browser-symbolic", "page": "web-browser-symbolic", "file": "text-x-generic-symbolic",
+                                              "open": "document-open-recent-symbolic"}.get(i["kind"], "edit-paste-symbolic")))
         d = self.win.d
         if i["kind"] == "image":
             r.add_suffix(button(icon="edit-copy-symbolic", tooltip="Копировать картинку", style="flat", cb=lambda: self.copy_image(i["path"])))
-        elif i["kind"] != "file":
-            r.add_suffix(button(icon="edit-copy-symbolic", tooltip="Копировать", style="flat", cb=lambda: (self.win.get_clipboard().set(i["text"]), self.win.toast("Скопировано"))))
+        elif i["kind"] not in ("file", "open"):
+            text = i["path"] if i["kind"] == "page" else i["text"]
+            r.add_suffix(button(icon="edit-copy-symbolic", tooltip="Копировать", style="flat", cb=lambda: (self.win.get_clipboard().set(text), self.win.toast("Скопировано"))))
         if i["kind"] in ("file","image") and os.path.isfile(i["path"]):
             source = Gio.File.new_for_path(i["path"])
             drag = Gtk.DragSource(actions=Gdk.DragAction.COPY)
@@ -633,9 +677,10 @@ class ShelfPage(Gtk.Box):
             r.set_tooltip_text("Перетащите в папку или другое приложение")
             r.add_suffix(button(icon="document-save-as-symbolic", tooltip="Сохранить копию в другой папке", style="flat",
                                 cb=lambda: self.save_copy(source)))
-        if i["kind"] in ("link", "file", "image"):
-            uri = i["text"] if i["kind"] == "link" else Gio.File.new_for_path(i["path"]).get_uri()
-            r.add_suffix(button(icon="external-link-symbolic" if i["kind"] == "link" else "document-open-symbolic", tooltip="Открыть", style="flat",
+        if i["kind"] in ("link", "page", "file", "image"):
+            web = i["kind"] in ("link", "page")
+            uri = (i["text"] if i["kind"] == "link" else i["path"]) if web else Gio.File.new_for_path(i["path"]).get_uri()
+            r.add_suffix(button(icon="external-link-symbolic" if web else "document-open-symbolic", tooltip="Открыть", style="flat",
                                 cb=lambda: Gio.AppInfo.launch_default_for_uri(uri, None)))
         if not i["pending"]:
             r.add_suffix(button(icon="view-pin-symbolic", tooltip="Открепить" if i["pinned"] else "Закрепить", style="flat",
