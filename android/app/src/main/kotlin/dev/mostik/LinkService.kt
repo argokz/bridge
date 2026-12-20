@@ -55,6 +55,8 @@ class LinkService : Service() {
         private const val CH_FILES = "files"
         private const val CH_RECEIVED = "files_received"
         private const val ACT_STOP_RING = "dev.mostik.STOP_RING"
+        private const val ACT_SOUND_BACK = "dev.mostik.SOUND_BACK"
+        private const val CH_SOUND = "pc_sound"
         fun start(c: Context) = c.startForegroundService(Intent(c, LinkService::class.java))
 
     }
@@ -87,6 +89,7 @@ class LinkService : Service() {
             setSound(null, null); enableVibration(false)
         })
         // Короткий баннер без звука и вибрации: заметно, но не навязчиво.
+        nm.createNotificationChannel(NotificationChannel(CH_SOUND, "Звук компьютера", NotificationManager.IMPORTANCE_LOW))
         runCatching { nm.deleteNotificationChannel("handoff") }
         nm.createNotificationChannel(NotificationChannel("handoff_banner", "Продолжить с компьютера", NotificationManager.IMPORTANCE_HIGH).apply {
             setSound(null, null)
@@ -147,6 +150,7 @@ class LinkService : Service() {
 
     override fun onStartCommand(i: Intent?, flags: Int, id: Int): Int {
         if (i?.action == ACT_STOP_RING) stopRing()
+        if (i?.action == ACT_SOUND_BACK) sound?.let { s -> runCatching { node.audioStop(s.fp) }; stopSound() }
         return START_STICKY
     }
 
@@ -155,6 +159,7 @@ class LinkService : Service() {
         mediaObserver?.let { runCatching { contentResolver.unregisterContentObserver(it) } }
         runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(netCb) }
         stopRing()
+        stopSound()
         edgeCursor.close()
         Core.node = null
         AutoSync.reset()
@@ -204,6 +209,8 @@ class LinkService : Service() {
             is Event.Continue -> if (!e.back && e.token != ContinueActivity.showing &&
                 (allowed(id, "handoff") || e.kind.toInt() == 0)) offerContinue(id, sender, e)
             is Event.ContinueTaken -> {}
+            is Event.AudioStart -> playSound(id, sender, e.rate.toInt(), e.channels.toInt())
+            is Event.AudioStopped -> if (sound?.fp == id) stopSound()
             is Event.NotifAction -> if (notices) NotifService.action(e.key, e.index.toInt())
             is Event.NotifReply -> if (notices) NotifService.reply(e.key, e.index.toInt(), e.text)
             is Event.NotifDismiss -> if (notices) NotifService.dismiss(e.key)
@@ -346,6 +353,35 @@ class LinkService : Service() {
             .setAutoCancel(true).setOnlyAlertOnce(true).setShowWhen(false)
             .setTimeoutAfter(30 * 60 * 1000L)
             .setContentIntent(PendingIntent.getActivity(this, 9, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)).build())
+    }
+
+    // ───── звук ПК ─────
+
+    @Volatile private var sound: PcSound? = null
+
+    /** ПК шлёт свой звук: играем его здесь, пока не вернут на ПК (кнопкой здесь или там). */
+    private fun playSound(id: String, sender: String, rate: Int, channels: Int) {
+        stopSound()
+        val s = runCatching { PcSound(id, rate, channels) { if (sound?.fp == id) stopSound() } }.getOrNull()
+        if (s == null || !node.audioPlay(id, s)) {
+            s?.release()
+            runCatching { node.audioStop(id) }
+            return
+        }
+        sound = s
+        val back = PendingIntent.getService(this, 10, Intent(this, LinkService::class.java).setAction(ACT_SOUND_BACK), PendingIntent.FLAG_IMMUTABLE)
+        nm.notify(10, Notification.Builder(this, CH_SOUND).setSmallIcon(R.drawable.ic)
+            .setContentTitle("Звук с «$sender»")
+            .setContentText("Колонки компьютера молчат · звук играет здесь")
+            .setOngoing(true).setShowWhen(false)
+            .addAction(Notification.Action.Builder(null, "Вернуть на компьютер", back).build())
+            .build())
+    }
+
+    private fun stopSound() {
+        sound?.release()
+        sound = null
+        nm.cancel(10)
     }
 
     private fun openUrl(sender: String, url: String) {

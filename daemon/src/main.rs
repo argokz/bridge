@@ -1,5 +1,6 @@
 //! mostikd — демон «Мостика» для Linux: ядро mostik-core в роли сервера + интеграция с рабочим столом
 //! (уведомления, D-Bus для панели GNOME, открытие ссылок и файлов).
+mod audio;
 mod cont;
 mod desk;
 mod screen;
@@ -56,6 +57,8 @@ struct Desk {
     desk_rects: Vec<(i32, i32, i32, i32)>,
     /// Handoff: что открыто на устройстве (устройство, ссылка, заголовок, когда).
     handoff: Option<(String, String, String, std::time::Instant)>,
+    /// Куда сейчас идёт звук ПК (id устройства).
+    audio: Option<String>,
 }
 
 struct App {
@@ -69,6 +72,8 @@ struct App {
     dav: Option<mostik_core::dav::Gateway>,
     /// Что сейчас предложено продолжить на устройствах (для паузы видео, когда его открыли там).
     cont: Arc<Mutex<Option<PathBuf>>>,
+    /// «Звук ПК на устройстве»: идущий сеанс.
+    audio: tokio::sync::Mutex<Option<audio::Session>>,
 }
 
 struct Fwd(mpsc::Sender<(String, Event)>);
@@ -200,6 +205,12 @@ impl Daemon {
     async fn edge_reply(emitter: &SignalEmitter<'_>, id: &str, packet: &str) -> zbus::Result<()>;
     // Kept for pre-0.6 GNOME extensions. The dedicated InputCapture helper owns the boundary.
     async fn cross_edge(&self, _edge: String, _id: String) {}
+    /// Звук ПК на устройстве: включить (колонки ПК молчат) или вернуть на ПК.
+    async fn set_audio(&self, id: String, on: bool) -> bool {
+        let ok = set_audio(&self.app, &id, on).await;
+        emit_state(&self.app).await;
+        ok
+    }
     /// Доступ устройства к папкам ПК: 0 — нет, 1 — просмотр, 2 — просмотр и изменение.
     async fn set_file_share(&self, id: String, mode: u8) -> bool {
         let ok = self.app.node.set_file_share(id, mode);
@@ -310,6 +321,7 @@ fn state_json(app: &App) -> Value {
         "desk_rects": d.desk_rects.iter().map(|r| [r.0, r.1, r.2, r.3]).collect::<Vec<_>>(),
         "edges": d.edges, "edge_input": d.edge_input, "shared_folders": d.shared_folders,
         "handoff_off": d.handoff_off.iter().collect::<Vec<_>>(),
+        "audio": d.audio,
         // Предложение продолжить живёт 15 минут.
         "handoff": d.handoff.as_ref().filter(|h| h.3.elapsed().as_secs() < 900).map(|(dev, url, title, _)| json!({
             "device": s.devices.iter().find(|x| &x.id == dev).map(|x| x.name.clone()).unwrap_or_default(),
@@ -392,6 +404,18 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
         Event::DeskButton { button, down } => {
             if let Some(s) = app.shares.lock().await.get(&source) {
                 s.button(button, down).await;
+            }
+        }
+        // Звук устройства на ПК пока не играем: ПК только отдаёт свой звук.
+        Event::AudioStart { .. } => {}
+        Event::AudioStopped => {
+            // Устройство вернуло звук или пропало со связи: звук снова на колонках ПК.
+            let mut cur = app.audio.lock().await;
+            if cur.as_ref().is_some_and(|s| s.fp == source) {
+                audio::stop(cur.take().unwrap()).await;
+                app.d.lock().unwrap().audio = None;
+                drop(cur);
+                emit_state(app).await;
             }
         }
         Event::DeskStopped => {
@@ -1051,7 +1075,10 @@ async fn main() -> Result<()> {
             .map_err(|e| eprintln!("файлы устройств: {e:#}"))
             .ok(),
         cont: Arc::default(),
+        audio: tokio::sync::Mutex::new(None),
     });
+    // После сбоя мог остаться виртуальный выход «Мостик».
+    audio::cleanup().await;
     tokio::spawn(cont::watch(node.clone(), dbus.clone(), app.cont.clone()));
     sync_bookmarks(&app);
     let folders = app.d.lock().unwrap().shared_folders.clone();
@@ -1067,7 +1094,7 @@ async fn main() -> Result<()> {
             eprintln!("уведомления: {e:#}");
         }
     });
-    eprintln!("mostikd 0.9: отпечаток {}…", &node.fingerprint()[..12]);
+    eprintln!("mostikd 0.10: отпечаток {}…", &node.fingerprint()[..12]);
     if let Ok(exe) = std::env::current_exe() {
         let edges = exe.with_file_name("mostik-edges");
         if edges.is_file() {
@@ -1086,9 +1113,45 @@ async fn main() -> Result<()> {
             Some((source,e)) = rx.recv() => on_event(&app,source,e).await,
         }
     }
+    // Звук — обратно на колонки ПК до выхода.
+    if let Some(s) = app.audio.lock().await.take() {
+        node.audio_stop(s.fp.clone());
+        audio::stop(s).await;
+    }
     node.shutdown();
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     Ok(())
+}
+
+/// Включить или выключить звук ПК на устройстве `id`.
+async fn set_audio(app: &Arc<App>, id: &str, on: bool) -> bool {
+    let mut cur = app.audio.lock().await;
+    if let Some(s) = cur.take() {
+        app.node.audio_stop(s.fp.clone());
+        audio::stop(s).await;
+    }
+    app.d.lock().unwrap().audio = None;
+    if !on {
+        return true;
+    }
+    let Some(dev) = app.node.state().devices.into_iter().find(|d| d.id == id && d.paired && d.connected && d.audio) else {
+        return false;
+    };
+    if !app.node.audio_start(id.to_owned(), audio::RATE, audio::CHANNELS) {
+        return false;
+    }
+    match audio::start(app.node.clone(), id.to_owned(), &dev.name).await {
+        Ok(s) => {
+            *cur = Some(s);
+            app.d.lock().unwrap().audio = Some(id.to_owned());
+            true
+        }
+        Err(e) => {
+            eprintln!("звук на устройстве: {e:#}");
+            app.node.audio_stop(id.to_owned());
+            false
+        }
+    }
 }
 
 fn alive(pid: u32) -> bool {

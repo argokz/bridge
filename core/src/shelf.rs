@@ -318,16 +318,16 @@ mod tests {
     fn opened_elsewhere_is_one_entry_per_document() {
         let d = tempfile::tempdir().unwrap();
         let mut s = Shelf::load(d.path().to_str().unwrap()).unwrap();
-        assert!(s.upsert("pc", "open", "отчёт.pdf\01000", "отчёт.pdf", "1:2:tok").unwrap());
+        assert!(s.upsert("pc", "open", "отчёт.pdf\x001000", "отчёт.pdf", "1:2:tok").unwrap());
         assert!(s.add("pc", "file", "фото.jpg", "/x", true, None).unwrap());
         assert!(!s.upsert("bob", "file", "k", "t", "").is_ok_and(|v| v));
         // Новая страница того же документа: та же запись, наверху, закрепление сохраняется.
         let id = s.items[1].id.clone();
         s.edit("pin", &id).unwrap();
-        assert!(s.upsert("pc", "open", "отчёт.pdf\01000", "отчёт.pdf", "1:7:tok").unwrap());
+        assert!(s.upsert("pc", "open", "отчёт.pdf\x001000", "отчёт.pdf", "1:7:tok").unwrap());
         assert_eq!(s.items.len(), 2);
         assert_eq!((s.items[0].id.as_str(), s.items[0].path.as_str(), s.items[0].pinned), (id.as_str(), "1:7:tok", true));
-        assert!(!s.upsert("pc", "open", "отчёт.pdf\01000", "отчёт.pdf", "1:7:tok").unwrap(), "без изменений не пишем");
+        assert!(!s.upsert("pc", "open", "отчёт.pdf\x001000", "отчёт.pdf", "1:7:tok").unwrap(), "без изменений не пишем");
         assert!(s.upsert("pc", "page", "https://a.org/", "Статья", "https://a.org/").unwrap());
         assert_eq!(s.items.len(), 3);
         assert!(Shelf::load(d.path().to_str().unwrap()).unwrap().items[0].kind == "page");
