@@ -615,6 +615,13 @@ async fn handoff_activity_reaches_peers_and_rejects_non_web_links() {
     wait(|| acts().len() == 2).await;
     assert_eq!(acts()[0], ("https://example.org/a?t=42s".to_string(), "Статья".to_string()));
     assert_eq!(acts()[1].0, "");
+    // В «Ленте» планшета — одна страница; пустая активность записей не добавляет.
+    let feed: serde_json::Value = serde_json::from_str(&tab.node.shelf_json()).unwrap();
+    let items = feed["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!((items[0]["kind"].as_str(), items[0]["text"].as_str(), items[0]["path"].as_str()),
+        (Some("page"), Some("Статья"), Some("https://example.org/a?t=42s")));
+    assert!(pc.node.shelf_json().contains("\"items\":[]"), "у отправителя ничего не пишется");
 }
 
 #[tokio::test]
@@ -945,6 +952,15 @@ async fn continue_offers_one_file_by_grant_and_comes_back_with_new_position() {
     let (kind, name, token, size, position, back) = offer(&tab).unwrap();
     assert_eq!((kind, name.as_str(), size, position, back), (1, "отчёт.pdf", body.len() as u64, 11, false));
     assert_ne!(offer(&phone).unwrap().2, token, "у каждого устройства свой токен");
+    // «Лента»: одна запись на документ, новое место обновляет её.
+    let open = |n: &TestNode| -> Vec<(String, String)> {
+        let v: serde_json::Value = serde_json::from_str(&n.node.shelf_json()).unwrap();
+        v["items"].as_array().unwrap().iter().filter(|i| i["kind"] == "open")
+            .map(|i| (i["text"].as_str().unwrap().to_string(), i["path"].as_str().unwrap().to_string())).collect()
+    };
+    assert_eq!(open(&tab), vec![("отчёт.pdf".to_string(), format!("1:11:{token}"))]);
+    pc.node.continue_offer(1, doc.to_string_lossy().into(), "Отчёт".into(), 12, false);
+    wait(|| open(&tab) == vec![("отчёт.pdf".to_string(), format!("1:12:{token}"))]).await;
 
     // Только этот файл, только чтение, хотя папки ПК закрыты.
     let remote = tab.node.remote_files(&pc.id()).unwrap();

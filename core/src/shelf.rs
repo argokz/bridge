@@ -172,6 +172,49 @@ impl Shelf {
         *self = s;
         Ok(())
     }
+    /// Освободить место под запись этого рода: буфер и остальное считаются отдельно.
+    fn make_room(&mut self, kind: &str) -> Result<()> {
+        let same = |i: &&Item| is_clip(&i.kind) == is_clip(kind);
+        if self.items.iter().filter(same).count() >= LIMIT {
+            let n = self
+                .items
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, i)| same(i) && !i.pinned && !i.pending)
+                .map(|(n, _)| n)
+                .ok_or_else(|| anyhow::anyhow!("Полка заполнена"))?;
+            self.items.remove(n);
+        }
+        Ok(())
+    }
+    /// Открытое на соседе — страница браузера («page») или файл для «Продолжить» («open»).
+    /// Одна запись на адрес: новое место в том же документе обновляет её и поднимает наверх.
+    pub fn upsert(&mut self, peer: &str, kind: &str, key: &str, text: &str, path: &str) -> Result<bool> {
+        ensure!(matches!(kind, "page" | "open"), "Неизвестный вид записи");
+        ensure!(
+            !key.is_empty() && !text.trim().is_empty() && text.len() <= 1024 && path.len() <= 4096,
+            "Некорректная запись"
+        );
+        self.prune()?;
+        let id = blake3::hash(format!("{peer}\0{kind}\0{key}").as_bytes()).to_hex()[..32].to_string();
+        let mut s = self.clone();
+        let mut pinned = false;
+        if let Some(n) = s.items.iter().position(|i| i.id == id) {
+            if n == 0 && s.items[0].text == text && s.items[0].path == path {
+                return Ok(false);
+            }
+            pinned = s.items.remove(n).pinned;
+        }
+        s.make_room(kind)?;
+        s.items.insert(
+            0,
+            Item { id, peer: peer.into(), incoming: true, kind: kind.into(), text: text.into(), path: path.into(), time: now(), pinned, pending: false },
+        );
+        s.save()?;
+        *self = s;
+        Ok(true)
+    }
     pub fn add(
         &mut self,
         peer: &str,
@@ -215,18 +258,7 @@ impl Shelf {
                 pinned = s.items.remove(n).pinned;
             }
         }
-        let same = |i: &&Item| is_clip(&i.kind) == is_clip(kind);
-        if s.items.iter().filter(same).count() >= LIMIT {
-            let n = s
-                .items
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, i)| same(i) && !i.pinned && !i.pending)
-                .map(|(n, _)| n)
-                .ok_or_else(|| anyhow::anyhow!("Полка заполнена"))?;
-            s.items.remove(n);
-        }
+        s.make_room(kind)?;
         if remote.is_some() {
             s.seen.insert(0, (id.clone(), now()));
             s.seen.truncate(256);
@@ -281,5 +313,23 @@ mod tests {
         s.edit("clear", "").unwrap();
         assert_eq!(s.items.len(), 1);
         assert!(s.items[0].pinned);
+    }
+    #[test]
+    fn opened_elsewhere_is_one_entry_per_document() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Shelf::load(d.path().to_str().unwrap()).unwrap();
+        assert!(s.upsert("pc", "open", "отчёт.pdf\01000", "отчёт.pdf", "1:2:tok").unwrap());
+        assert!(s.add("pc", "file", "фото.jpg", "/x", true, None).unwrap());
+        assert!(!s.upsert("bob", "file", "k", "t", "").is_ok_and(|v| v));
+        // Новая страница того же документа: та же запись, наверху, закрепление сохраняется.
+        let id = s.items[1].id.clone();
+        s.edit("pin", &id).unwrap();
+        assert!(s.upsert("pc", "open", "отчёт.pdf\01000", "отчёт.pdf", "1:7:tok").unwrap());
+        assert_eq!(s.items.len(), 2);
+        assert_eq!((s.items[0].id.as_str(), s.items[0].path.as_str(), s.items[0].pinned), (id.as_str(), "1:7:tok", true));
+        assert!(!s.upsert("pc", "open", "отчёт.pdf\01000", "отчёт.pdf", "1:7:tok").unwrap(), "без изменений не пишем");
+        assert!(s.upsert("pc", "page", "https://a.org/", "Статья", "https://a.org/").unwrap());
+        assert_eq!(s.items.len(), 3);
+        assert!(Shelf::load(d.path().to_str().unwrap()).unwrap().items[0].kind == "page");
     }
 }
