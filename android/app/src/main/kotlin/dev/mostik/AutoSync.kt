@@ -71,9 +71,9 @@ object AutoSync {
         e.apply()
     }
 
-    /** Наблюдатель MediaStore: новый снимок → проход через пару секунд (снимок успевает дописаться). */
+    /** Наблюдатель MediaStore: новый снимок → проход через полторы секунды (недописанные отсекает IS_PENDING). */
     fun observer(c: Context, scope: CoroutineScope) = object : ContentObserver(Handler(Looper.getMainLooper())) {
-        override fun onChange(selfChange: Boolean) = kick(c, scope, 3000)
+        override fun onChange(selfChange: Boolean) = kick(c, scope, 1500)
     }
 
     fun kick(c: Context, scope: CoroutineScope, delayMs: Long = 1500) {

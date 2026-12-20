@@ -1,12 +1,13 @@
 #!/usr/bin/python3
 """Мостик — окно для GNOME (GTK 4 + libadwaita). Клиент демона mostikd по D-Bus.
 
-mostik-app [--page devices|shelf|history|feed|settings] [--device ID] [--action files|folder] [--text T] [файлы…]
+mostik-app [--page devices|photos|shelf|history|feed|settings] [--device ID] [--action files|folder] [--text T] [файлы…]
 """
 import argparse
 import json
 import os
 import sys
+import threading
 import urllib.parse
 from datetime import datetime
 
@@ -14,7 +15,8 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk  # noqa: E402
 
 BUS = "dev.mostik.Daemon"
 REPO = "https://github.com/argokz/bridge"
@@ -108,6 +110,8 @@ class Window(Adw.ApplicationWindow):
 
         self.devices = Adw.PreferencesPage()
         self.stack.add_titled_with_icon(self.devices, "devices", "Устройства", "phone-symbolic")
+        self.photos_page = PhotosPage(self)
+        self.stack.add_titled_with_icon(self.photos_page, "photos", "Фото", "camera-photo-symbolic")
         self.shelf_page = ShelfPage(self, "shelf")
         self.stack.add_titled_with_icon(self.shelf_page, "shelf", "Полка", "view-list-symbolic")
         self.history_page = ShelfPage(self, "history")
@@ -116,17 +120,22 @@ class Window(Adw.ApplicationWindow):
         self.stack.add_titled_with_icon(self.feed_page, "feed", "Лента", "document-open-recent-symbolic")
         self.settings = Adw.PreferencesPage()
         self.stack.add_titled_with_icon(self.settings, "settings", "Настройки", "emblem-system-symbolic")
-        if args.page in ("devices", "shelf", "history", "feed", "settings"):
-            self.stack.set_visible_child_name(args.page)
+        self.show_page(args.page)
 
         d.proxy.connect("g-signal", self.on_signal)
         d.proxy.connect("notify::g-name-owner", lambda *_: self.render(d.state() if d.alive else None))
         self.render(d.state() if d.alive else None)
         self.refresh()
 
+    def show_page(self, name):
+        if name in ("devices", "photos", "shelf", "history", "feed", "settings"):
+            self.stack.set_visible_child_name(name)
+
     def reload_shelves(self):
         for p in (self.shelf_page, self.history_page, self.feed_page):
             p.reload()
+        # Пришедший снимок записывается и в ленту: заодно обновим «Фото».
+        self.photos_page.reload_later()
 
     def toast(self, text):
         self.toasts.add_toast(Adw.Toast(title=esc(text), timeout=3))
@@ -572,6 +581,212 @@ FEEDS = [
 ]
 
 
+PHOTO_EXT = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif", ".avif")
+VIDEO_EXT = (".mp4", ".mov", ".3gp", ".mkv", ".webm")
+PHOTO_LIMIT = 120
+
+
+def photo_files(root):
+    """Снимки умных папок: <корень>/<устройство>/<альбом>/<файл>, новые первыми."""
+    found = []
+    try:
+        devices = list(os.scandir(root))
+    except OSError:
+        return []
+    for dev in devices:
+        if not dev.is_dir():
+            continue
+        try:
+            albums = [a for a in os.scandir(dev.path) if a.is_dir()]
+        except OSError:
+            continue
+        for album in albums:
+            try:
+                entries = list(os.scandir(album.path))
+            except OSError:
+                continue
+            for f in entries:
+                low = f.name.lower()
+                if f.name.startswith(".") or not low.endswith(PHOTO_EXT + VIDEO_EXT):
+                    continue
+                try:
+                    st = f.stat()
+                except OSError:
+                    continue
+                found.append((st.st_mtime, f.path, dev.name.split(" · ")[0], album.name, low.endswith(VIDEO_EXT)))
+    found.sort(reverse=True)
+    return found[:PHOTO_LIMIT]
+
+
+def texture(pb):
+    """GdkPixbuf → Gdk.Texture без устаревшего new_for_pixbuf."""
+    fmt = Gdk.MemoryFormat.R8G8B8A8 if pb.get_has_alpha() else Gdk.MemoryFormat.R8G8B8
+    return Gdk.MemoryTexture.new(pb.get_width(), pb.get_height(), fmt, pb.read_pixel_bytes(), pb.get_rowstride())
+
+
+def when_label(t):
+    d = datetime.fromtimestamp(t)
+    today = datetime.now().date()
+    if d.date() == today:
+        return "сегодня " + d.strftime("%H:%M")
+    if (today - d.date()).days == 1:
+        return "вчера " + d.strftime("%H:%M")
+    return d.strftime("%d.%m %H:%M")
+
+
+class PhotosPage(Gtk.Box):
+    """Свежие снимки с камеры и скриншоты с устройств (умные папки): открыть, скопировать, перетащить."""
+
+    THUMB = 220
+
+    def __init__(self, win):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.win = win
+        self.thumbs = {}  # (путь, mtime) → Gdk.Texture
+        self.shown = None
+        self.pending = 0
+        self.root = ""
+        self.status = Adw.StatusPage(icon_name="camera-photo-symbolic", vexpand=True)
+        self.flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True, valign=Gtk.Align.START,
+                                min_children_per_line=3, max_children_per_line=8, column_spacing=12, row_spacing=12,
+                                margin_top=12, margin_bottom=24, margin_start=24, margin_end=24)
+        self.flow.connect("child-activated", lambda _f, child: self.open(child.path))
+        self.hint = Gtk.Label(wrap=True, xalign=0, margin_top=12, margin_start=24, margin_end=24, css_classes=["dim-label"],
+                              label="Снимки с камеры и скриншоты приходят сами, пока устройство на связи. "
+                                    "Нажмите, чтобы открыть; перетащите в программу или папку; правая кнопка — копировать.")
+        self.scroll = Gtk.ScrolledWindow(vexpand=True, child=self.flow)
+        self.append(self.hint)
+        self.append(self.status)
+        self.append(self.scroll)
+        self.connect("map", lambda *_: self.reload())
+
+    def reload_later(self):
+        # Пачка снимков — много сигналов подряд: пересчитаем один раз.
+        if not self.pending:
+            self.pending = GLib.timeout_add(700, self._reload_now)
+
+    def _reload_now(self):
+        self.pending = 0
+        self.reload()
+        return False
+
+    def reload(self):
+        s = self.win.state or {}
+        self.root = s.get("albums") or self.root
+        files = photo_files(self.root) if self.root else []
+        key = [(f[0], f[1]) for f in files]
+        if key == self.shown:
+            return
+        self.shown = key
+        self.flow.remove_all()
+        self.status.set_visible(not files)
+        self.scroll.set_visible(bool(files))
+        if not files:
+            self.status.set_title("Снимков пока нет")
+            self.status.set_description(
+                "На планшете или телефоне откройте «Мостик» → карточку этого ПК и включите «Фото и видео с камеры» "
+                "(и при желании «Скриншоты»). Новые снимки будут появляться здесь сразу после съёмки.")
+            return
+        for mtime, path, device, album, video in files:
+            self.flow.append(self.tile(mtime, path, device, album, video))
+
+    def tile(self, mtime, path, device, album, video):
+        child = Gtk.FlowBoxChild()
+        child.path = path
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True)
+        pic.set_size_request(self.THUMB, self.THUMB * 3 // 4)
+        pic.add_css_class("card")
+        over = Gtk.Overlay(child=pic)
+        if video:
+            badge = Gtk.Image(icon_name="media-playback-start-symbolic", pixel_size=32, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+            badge.add_css_class("osd")
+            over.add_overlay(badge)
+        box.append(over)
+        cap = Gtk.Label(label=f"{when_label(mtime)} · {device}", xalign=0, ellipsize=3, css_classes=["caption"])
+        cap.set_tooltip_text(f"{os.path.basename(path)}\n{album} · {device}")
+        box.append(cap)
+        child.set_child(box)
+
+        cached = self.thumbs.get((path, mtime))
+        if cached:
+            pic.set_paintable(cached)
+        elif not video:
+            self.load_thumb(path, mtime, pic)
+        else:
+            pic.set_paintable(Gtk.IconTheme.get_for_display(self.get_display()).lookup_icon(
+                "video-x-generic-symbolic", None, 96, 1, Gtk.TextDirection.NONE, 0))
+
+        f = Gio.File.new_for_path(path)
+        drag = Gtk.DragSource(actions=Gdk.DragAction.COPY)
+        drag.connect("prepare", lambda *_: Gdk.ContentProvider.new_for_value(Gdk.FileList.new_from_list([f])))
+        drag.connect("drag-begin", lambda src, _d: pic.get_paintable() and src.set_icon(pic.get_paintable(), 0, 0))
+        child.add_controller(drag)
+
+        menu = Gio.Menu()
+        menu.append("Открыть", "photo.open")
+        if not video:
+            menu.append("Копировать", "photo.copy")
+        menu.append("Показать в папке", "photo.folder")
+        group = Gio.SimpleActionGroup()
+        for name, cb in (("open", lambda: self.open(path)), ("copy", lambda: self.copy(path)), ("folder", lambda: self.folder(path))):
+            a = Gio.SimpleAction(name=name)
+            a.connect("activate", lambda *_a, cb=cb: cb())
+            group.add_action(a)
+        child.insert_action_group("photo", group)
+        pop = Gtk.PopoverMenu(menu_model=menu, has_arrow=False)
+        pop.set_parent(child)
+        click = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
+
+        def popup(_g, _n, x, y):
+            r = Gdk.Rectangle()
+            r.x, r.y, r.width, r.height = int(x), int(y), 1, 1
+            pop.set_pointing_to(r)
+            pop.popup()
+        click.connect("pressed", popup)
+        child.add_controller(click)
+        return child
+
+    def load_thumb(self, path, mtime, pic):
+        size = self.THUMB * 2  # чёткость на HiDPI
+
+        def work():
+            try:
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, size, size, True)
+                pb = pb.apply_embedded_orientation() or pb
+            except GLib.Error:
+                return
+
+            def done():
+                tex = texture(pb)
+                self.thumbs[(path, mtime)] = tex
+                pic.set_paintable(tex)
+                return False
+            GLib.idle_add(done)
+        threading.Thread(target=work, daemon=True).start()
+
+    def open(self, path):
+        Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(path).get_uri(), None)
+
+    def copy(self, path):
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file(path)
+            pb = pb.apply_embedded_orientation() or pb
+            self.win.get_clipboard().set(texture(pb))
+            self.win.toast("Фото скопировано")
+        except GLib.Error:
+            self.win.toast("Не удалось открыть фото")
+
+    def folder(self, path):
+        uri = Gio.File.new_for_path(path).get_uri()
+        try:
+            Gio.bus_get_sync(Gio.BusType.SESSION, None).call_sync(
+                "org.freedesktop.FileManager1", "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1", "ShowItems",
+                GLib.Variant("(ass)", ([uri], "")), None, Gio.DBusCallFlags.NONE, 3000, None)
+        except GLib.Error:
+            Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(os.path.dirname(path)).get_uri(), None)
+
+
 class ShelfPage(Gtk.Box):
     """Полка (заметки и файлы), история буфера (текст и картинки) или «Лента» (всё вместе)."""
 
@@ -807,6 +1022,7 @@ def main():
             return
         win = Window(a, d)
         win.present()
+        a.win = win
         shot = os.environ.get("MOSTIK_SNAPSHOT")
         if shot:
             GLib.timeout_add(2500, lambda: (snapshot(win, shot), a.quit()) and False)
@@ -815,6 +1031,16 @@ def main():
         elif args.action == "folder":
             win.pick_folder(args.device)
     app.connect("activate", activate)
+
+    # Демон открывает вкладку («Все фото» в уведомлении) у уже запущенного окна.
+    def show_page(_a, param):
+        if not getattr(app, "win", None) or not app.win.get_visible():
+            app.win = Window(app, d)
+        app.win.show_page(param.get_string())
+        app.win.present()
+    act = Gio.SimpleAction(name="show-page", parameter_type=GLib.VariantType("s"))
+    act.connect("activate", show_page)
+    app.add_action(act)
     return app.run([sys.argv[0]])
 
 

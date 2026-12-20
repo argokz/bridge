@@ -403,7 +403,7 @@ internal val requestedTab = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
     }
     val sent by AutoSync.sent.collectAsStateWithLifecycle()
     Heading("Умные папки")
-    Muted("Новые снимки сами уйдут на «${d.name}», когда оно в этой сети. На ПК — в «Изображения/Мостик». Включение действует с этого момента.")
+    Muted("Новые снимки сразу после съёмки уйдут на «${d.name}», когда оно в этой сети. На ПК — уведомление с превью и вкладка «Фото» (папка «Изображения/Мостик»). Включение действует с этого момента.")
     if (!granted) OutlinedButton({ ask.launch(AutoSync.permissions()) }) { Text("Разрешить доступ к фото") }
     AutoSync.SOURCES.forEach { s ->
         var on by remember(d.id, s.key) { mutableStateOf(AutoSync.enabled(c, s.key, d.id)) }
