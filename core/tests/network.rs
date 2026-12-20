@@ -1086,3 +1086,19 @@ async fn pc_sound_plays_on_tablet_in_order_and_comes_back_on_stop_or_disconnect(
     wait(|| pc.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::AudioStopped))).await;
     assert!(sink2.1.lock().unwrap().is_some());
 }
+
+/// «Отсканировать»: просьба доходит только до сопряжённого устройства, PDF приходит обычным файлом.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scan_request_reaches_tablet_and_pdf_comes_back_as_file() {
+    let (pc, tab) = (TestNode::new("ПК"), TestNode::new("Планшет"));
+    let stranger = TestNode::new("Чужой");
+    pair(&pc, &tab).await;
+    assert!(pc.node.state().devices.iter().any(|d| d.id == tab.id() && d.scan));
+    assert!(!pc.node.request_scan(stranger.id()));
+    assert!(pc.node.request_scan(tab.id()));
+    wait(|| tab.log.0.lock().unwrap().iter().any(|(fp, e)| *fp == pc.id() && matches!(e, Event::ScanRequest))).await;
+    let pdf = tab.dir.path().join("Скан.pdf");
+    fs::write(&pdf, b"%PDF-1.4\n%%EOF\n").unwrap();
+    assert_ne!(tab.node.send_file_path(pc.id(), pdf.to_string_lossy().into()), 0);
+    wait(|| pc.incoming().iter().any(|(_, p)| p.file_name().is_some_and(|n| n == "Скан.pdf"))).await;
+}

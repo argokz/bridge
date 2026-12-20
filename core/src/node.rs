@@ -140,6 +140,8 @@ pub(crate) struct Peer {
     pub cont: bool,
     /// Сосед играет звук ПК (протокол mostik/10).
     pub audio: bool,
+    /// Сосед сканирует по просьбе (протокол mostik/11).
+    pub scan: bool,
     /// Доступ к файлам соседа, который он дал нам.
     pub remote_files: u8,
     pub conn: Connection,
@@ -377,6 +379,7 @@ impl Hub {
                 files: r.files,
                 remote_files: p.filter(|p| p.files).map_or(0, |p| p.remote_files),
                 audio: p.is_some_and(|p| p.audio),
+                scan: p.is_some_and(|p| p.scan),
                 shelf: p.is_some_and(|p| p.shelf),
                 battery: p.map_or(-1, |p| p.battery),
                 charging: p.is_some_and(|p| p.charging),
@@ -1116,6 +1119,13 @@ impl Node {
             l.send(Msg::DeskEnded { reason });
         }
     }
+    /// ПК: попросить устройство отсканировать документ. PDF придёт обычным файлом.
+    /// false — устройство не на связи или не умеет сканировать.
+    pub fn request_scan(&self, fp: String) -> bool {
+        self.h.link(&fp).is_some_and(|l| {
+            l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.scan) && l.send(Msg::ScanRequest)
+        })
+    }
     /// ПК: «Звук ПК на устройстве». Затем шлите пакеты в audio_push.
     /// false — устройство не на связи или не умеет играть звук.
     pub fn audio_start(&self, fp: String, rate: u32, channels: u8) -> bool {
@@ -1543,11 +1553,12 @@ async fn session(
             .and_then(|v| v.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
         let protocol = negotiated.as_ref().and_then(|d| d.protocol.as_deref());
         st.peer = Some(Peer {
-            shelf: matches!(protocol, Some(tls::SHELF | tls::EDGE | tls::FILES | tls::CONTINUE | tls::AUDIO)),
-            edge: matches!(protocol, Some(tls::EDGE | tls::FILES | tls::CONTINUE | tls::AUDIO)),
-            files: matches!(protocol, Some(tls::FILES | tls::CONTINUE | tls::AUDIO)),
-            cont: matches!(protocol, Some(tls::CONTINUE | tls::AUDIO)),
-            audio: protocol == Some(tls::AUDIO),
+            shelf: matches!(protocol, Some(tls::SHELF | tls::EDGE | tls::FILES | tls::CONTINUE | tls::AUDIO | tls::SCAN)),
+            edge: matches!(protocol, Some(tls::EDGE | tls::FILES | tls::CONTINUE | tls::AUDIO | tls::SCAN)),
+            files: matches!(protocol, Some(tls::FILES | tls::CONTINUE | tls::AUDIO | tls::SCAN)),
+            cont: matches!(protocol, Some(tls::CONTINUE | tls::AUDIO | tls::SCAN)),
+            audio: matches!(protocol, Some(tls::AUDIO | tls::SCAN)),
+            scan: protocol == Some(tls::SCAN),
             remote_files: 0,
             conn_id: cid,
             conn: c.clone(),
@@ -1662,6 +1673,11 @@ fn dispatch(h: &Hub, l: &Arc<Inner>, cid: u64, m: Msg) {
                 && (1..=2).contains(&channels)
             {
                 l.emit(Event::AudioStart { rate, channels })
+            }
+        }
+        Msg::ScanRequest => {
+            if l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.conn_id == cid && p.scan) {
+                l.emit(Event::ScanRequest)
             }
         }
         Msg::AudioStop => {

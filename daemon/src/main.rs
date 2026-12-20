@@ -59,6 +59,8 @@ struct Desk {
     handoff: Option<(String, String, String, std::time::Instant)>,
     /// Куда сейчас идёт звук ПК (id устройства).
     audio: Option<String>,
+    /// «Отсканировать»: какое устройство и когда попросили. Пришедший от него PDF откроется сам.
+    scan: Option<(String, std::time::Instant)>,
 }
 
 struct App {
@@ -266,6 +268,14 @@ impl Daemon {
     async fn request_phone_clipboard(&self, id: String) -> bool {
         self.app.node.request_clip(id)
     }
+    /// Попросить устройство отсканировать документ: PDF придёт и откроется сам.
+    async fn scan(&self, id: String) -> bool {
+        let ok = self.app.node.request_scan(id.clone());
+        if ok {
+            self.app.d.lock().unwrap().scan = Some((id, std::time::Instant::now()));
+        }
+        ok
+    }
     async fn ring(&self, id: String) -> bool {
         self.app.node.ring(id)
     }
@@ -408,6 +418,8 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
         }
         // Звук устройства на ПК пока не играем: ПК только отдаёт свой звук.
         Event::AudioStart { .. } => {}
+        // Сканирует устройство, ПК только просит.
+        Event::ScanRequest => {}
         Event::AudioStopped => {
             // Устройство вернуло звук или пропало со связи: звук снова на колонках ПК.
             let mut cur = app.audio.lock().await;
@@ -633,6 +645,20 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
                 }
             }
             if incoming && ok {
+                if let Some(p) = path.as_deref().filter(|p| p.to_lowercase().ends_with(".pdf")) {
+                    // Ответ на «Отсканировать» (в течение 15 минут): открыть сразу.
+                    let asked = {
+                        let mut d = app.d.lock().unwrap();
+                        let hit = d.scan.as_ref().is_some_and(|(fp, at)| *fp == source && at.elapsed().as_secs() < 900);
+                        if hit {
+                            d.scan = None;
+                        }
+                        hit
+                    };
+                    if asked {
+                        spawn_detached("gio", &["open", p]);
+                    }
+                }
                 if let Some(p) = path {
                     received(app, &source, &sender, PathBuf::from(p)).await;
                 }

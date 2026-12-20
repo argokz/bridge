@@ -41,6 +41,8 @@ pub struct Device {
     pub remote_files: u8,
     /// Устройство умеет играть звук ПК (протокол mostik/10).
     pub audio: bool,
+    /// Устройство сканирует документы по просьбе ПК (протокол mostik/11).
+    pub scan: bool,
 }
 /// Папка, открытая соседям: имя, которое они увидят, и путь здесь.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -126,6 +128,8 @@ pub enum Event {
     },
     /// Звук остановлен: соседом, связь прервалась или здесь.
     AudioStopped,
+    /// Устройство: ПК просит отсканировать документ и прислать PDF.
+    ScanRequest,
     DeskTouch {
         slot: u32,
         phase: u8,
