@@ -155,6 +155,17 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
                 add(sub, "Отправить буфер") { [weak self] in self?.model.clipboard(id) }
                 add(sub, "Запросить буфер") { [weak self] in self?.model.send("request", id) }
                 if d.remoteFiles > 0 { add(sub, "Файлы устройства") { [weak self] in self?.model.openFiles(id) } }
+                if isAndroid(d) {
+                    switch model.screens[id] {
+                    case .open:
+                        add(sub, "Показать экран устройства") { [weak self] in self?.model.screen.open(d) }
+                        add(sub, "Закрыть экран устройства") { [weak self] in self?.model.screen.close(id) }
+                    case .connecting:
+                        add(sub, "Экран: подключение… (отменить)") { [weak self] in self?.model.screen.close(id) }
+                    case nil:
+                        add(sub, "Экран устройства") { [weak self] in self?.model.screen.open(d) }
+                    }
+                }
                 if d.scan { add(sub, "Отсканировать") { [weak self] in self?.model.scan(id) } }
                 add(sub, "Найти устройство") { [weak self] in self?.model.send("ring", id) }
             }

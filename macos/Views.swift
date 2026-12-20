@@ -236,6 +236,24 @@ struct DeviceCard: View {
                         : "Включите на устройстве: Мостик → Устройства → «Показывать файлы на этом ПК»") {
                     if d.remoteFiles > 0 { Button("Открыть") { m.openFiles(d.id) } }
                 }
+                if isAndroid(d) {
+                    let state = m.screens[d.id]
+                    Row(icon: "rectangle.on.rectangle", title: "Экран устройства",
+                        subtitle: state == .open ? "Открыт в отдельном окне · управление мышью и клавиатурой, горячие клавиши — с Option"
+                            : state == .connecting ? "Подключение по отладке Android…"
+                            : "Окно scrcpy с управлением мышью и клавиатурой · нужна «Отладка по USB», в первый раз — кабель") {
+                        switch state {
+                        case .open:
+                            Button("Показать") { m.screen.open(d) }
+                            Button("Закрыть") { m.screen.close(d.id) }
+                        case .connecting:
+                            ProgressView().controlSize(.small)
+                            Button("Отмена") { m.screen.close(d.id) }
+                        case nil:
+                            Button("Открыть") { m.screen.open(d) }
+                        }
+                    }
+                }
                 if d.scan {
                     Row(icon: "scanner", title: "Сканер", subtitle: "Снимите документ устройством — PDF откроется здесь") {
                         Button("Отсканировать") { m.scan(d.id) }

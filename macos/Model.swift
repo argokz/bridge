@@ -88,6 +88,10 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     @Published var offer: Offer?
     /// Растёт с каждым принятым снимком: вкладка «Фото» перечитывает папку.
     @Published var photosVersion = 0
+    /// Экраны устройств (scrcpy), которые открываются или открыты.
+    @Published var screens: [String: ScreenState] = [:]
+    lazy var screen = Screens(changed: { [weak self] in self?.screens = $0 },
+                              notify: { [weak self] in self?.notify($0, $1) })
     @Published var handoffOff: Set<String> { didSet { save("handoffOff", Array(handoffOff)) } }
     /// «Уведомления там, где вы работаете» выключены для этих устройств.
     @Published var presenceOff: Set<String> { didSet { save("presenceOff", Array(presenceOff)) } }
