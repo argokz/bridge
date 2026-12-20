@@ -430,6 +430,12 @@ pub(crate) async fn accept_loop(inner: Arc<Inner>, conn: Connection, cid: u64) {
                 }
                 return;
             }
+            if kind[0] == crate::audio::STREAM_AUDIO {
+                if let Err(e) = crate::audio::recv_audio(i, r).await {
+                    info!("звук: {e:#}");
+                }
+                return;
+            }
             if kind[0] != STREAM_FILE {
                 return;
             }

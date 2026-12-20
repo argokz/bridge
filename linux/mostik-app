@@ -155,8 +155,8 @@ class Window(Adw.ApplicationWindow):
             self.pending_token = p.get("token")
             self.pair_dialog(p)
         sig = json.dumps([
-            [(x["id"], x["name"], x["paired"], x["connected"], x.get("autoclip"), x.get("favorite"), x.get("folder"), x.get("remote_files"), x.get("files")) for x in s["devices"]],
-            s.get("edges"), s.get("edge_input"), s.get("shared_folders"), s.get("cameras", []), s.get("handoff_off", []), s.get("folder"), bool(s["transfers"]),
+            [(x["id"], x["name"], x["paired"], x["connected"], x.get("autoclip"), x.get("favorite"), x.get("folder"), x.get("remote_files"), x.get("files"), x.get("audio")) for x in s["devices"]],
+            s.get("edges"), s.get("edge_input"), s.get("shared_folders"), s.get("audio"), s.get("cameras", []), s.get("handoff_off", []), s.get("folder"), bool(s["transfers"]),
         ])
         if sig != self.signature:
             names_changed = self.signature is None or json.loads(sig)[0] != json.loads(self.signature)[0]
@@ -244,6 +244,16 @@ class Window(Adw.ApplicationWindow):
             if shared:
                 r.add_suffix(button("Открыть", cb=lambda: self.d.call("OpenFiles", "s", fp)))
             g.add(r)
+            if x.get("audio"):
+                here = s.get("audio") == fp
+                r = row("Звук ПК на устройстве", "Играет на устройстве · колонки ПК молчат" if here
+                        else "Всё, что играет на ПК, — из динамика или наушников устройства")
+                r.add_prefix(Gtk.Image(icon_name="audio-speakers-symbolic"))
+                if here:
+                    r.add_suffix(button("Вернуть на ПК", style="destructive-action", cb=lambda: self.d.call("SetAudio", "sb", fp, False)))
+                else:
+                    r.add_suffix(button("Включить", cb=lambda: self.set_audio(fp)))
+                g.add(r)
             r = row("Экран устройства", "Видеорежим scrcpy · требуется ADB")
             r.add_prefix(Gtk.Image(icon_name="video-display-symbolic"))
             r.add_suffix(button("Открыть", cb=lambda: self.d.call("ShowScreen", "s", fp)))
@@ -300,6 +310,10 @@ class Window(Adw.ApplicationWindow):
         forget.add_css_class("destructive-action")
         forget.connect("activated", lambda *_: self.confirm_forget(x))
         g.add(forget)
+
+    def set_audio(self, fp):
+        if not self.d.call("SetAudio", "sb", fp, True):
+            self.toast("Не удалось включить звук на устройстве")
 
     def update_live(self, s):
         for x in s["devices"]:

@@ -1031,3 +1031,58 @@ async fn continue_grant_survives_player_style_random_reads() {
     .await
     .unwrap();
 }
+
+#[derive(Default)]
+struct Sound(Mutex<Vec<u8>>, Mutex<Option<String>>);
+impl AudioSink for Sound {
+    fn on_audio(&self, pcm: Vec<u8>) {
+        self.0.lock().unwrap().extend_from_slice(&pcm);
+    }
+    fn on_end(&self, reason: String) {
+        *self.1.lock().unwrap() = Some(reason);
+    }
+}
+
+/// «Звук ПК на устройстве»: пакеты доходят по порядку, остановка с устройства доходит до ПК,
+/// разрыв связи тоже — ПК должен вернуть звук на свои колонки.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pc_sound_plays_on_tablet_in_order_and_comes_back_on_stop_or_disconnect() {
+    let (pc, tab) = (TestNode::new("ПК"), TestNode::new("Планшет"));
+    let stranger = TestNode::new("Чужой");
+    pair(&pc, &tab).await;
+    assert!(pc.node.state().devices.iter().any(|d| d.id == tab.id() && d.audio));
+    assert!(!pc.node.audio_push(tab.id(), vec![1; 1920]), "без сеанса звук не уходит");
+    assert!(!pc.node.audio_start(tab.id(), 48000, 7), "каналов 1 или 2");
+    assert!(!pc.node.audio_start(stranger.id(), 48000, 2), "только сопряжённым");
+
+    assert!(pc.node.audio_start(tab.id(), 48000, 2));
+    wait(|| tab.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::AudioStart { rate: 48000, channels: 2 }))).await;
+    let sink = Arc::new(Sound::default());
+    assert!(tab.node.audio_play(pc.id(), sink.clone()));
+    // 1 секунда звука пакетами по 10 мс, с паузами как у настоящего захвата.
+    let mut sent = Vec::new();
+    for n in 0..100u32 {
+        let pcm: Vec<u8> = (0..1920u32).map(|i| (n * 7 + i) as u8).collect();
+        sent.extend_from_slice(&pcm);
+        assert!(pc.node.audio_push(tab.id(), pcm));
+        sleep(Duration::from_millis(2)).await;
+    }
+    wait(|| sink.0.lock().unwrap().len() == sent.len()).await;
+    assert!(*sink.0.lock().unwrap() == sent, "звук по порядку и без потерь при свободной сети");
+
+    // Остановка с планшета: ПК узнаёт и перестаёт слать.
+    tab.node.audio_stop(pc.id());
+    wait(|| pc.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::AudioStopped))).await;
+    assert!(!pc.node.audio_push(tab.id(), vec![1; 1920]));
+    assert!(sink.1.lock().unwrap().is_some());
+
+    // Снова включили — и связь оборвалась: ПК получает AudioStopped, планшет — конец звука.
+    pc.log.0.lock().unwrap().clear();
+    assert!(pc.node.audio_start(tab.id(), 44100, 1));
+    let sink2 = Arc::new(Sound::default());
+    wait(|| tab.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::AudioStart { rate: 44100, channels: 1 }))).await;
+    assert!(tab.node.audio_play(pc.id(), sink2.clone()));
+    drop(tab);
+    wait(|| pc.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::AudioStopped))).await;
+    assert!(sink2.1.lock().unwrap().is_some());
+}

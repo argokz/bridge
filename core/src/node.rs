@@ -138,6 +138,8 @@ pub(crate) struct Peer {
     pub files: bool,
     /// Сосед понимает «Продолжить здесь» (протокол mostik/9).
     pub cont: bool,
+    /// Сосед играет звук ПК (протокол mostik/10).
+    pub audio: bool,
     /// Доступ к файлам соседа, который он дал нам.
     pub remote_files: u8,
     pub conn: Connection,
@@ -150,6 +152,7 @@ pub(crate) struct St {
     pub peer: Option<Peer>,
     pub files: FileState,
     pub desk: crate::desk::DeskState,
+    pub audio: crate::audio::AudioState,
     pub revoked: bool,
 }
 pub(crate) struct Inner {
@@ -373,6 +376,7 @@ impl Hub {
                 autoclip: r.autoclip,
                 files: r.files,
                 remote_files: p.filter(|p| p.files).map_or(0, |p| p.remote_files),
+                audio: p.is_some_and(|p| p.audio),
                 shelf: p.is_some_and(|p| p.shelf),
                 battery: p.map_or(-1, |p| p.battery),
                 charging: p.is_some_and(|p| p.charging),
@@ -1112,6 +1116,52 @@ impl Node {
             l.send(Msg::DeskEnded { reason });
         }
     }
+    /// ПК: «Звук ПК на устройстве». Затем шлите пакеты в audio_push.
+    /// false — устройство не на связи или не умеет играть звук.
+    pub fn audio_start(&self, fp: String, rate: u32, channels: u8) -> bool {
+        let Some(l) = self.h.link(&fp) else { return false };
+        if !(8000..=96000).contains(&rate) || !(1..=2).contains(&channels) {
+            return false;
+        }
+        {
+            let mut st = l.st.lock().unwrap();
+            if !st.peer.as_ref().is_some_and(|p| p.audio) {
+                return false;
+            }
+            st.audio.sending = true;
+        }
+        if l.send(Msg::AudioStart { rate, channels }) {
+            true
+        } else {
+            crate::audio::close(&l);
+            false
+        }
+    }
+    /// ПК: пакет PCM s16le (обычно 10 мс). false — сеанс окончен: верните звук на колонки.
+    pub fn audio_push(&self, fp: String, pcm: Vec<u8>) -> bool {
+        self.h.link(&fp).is_some_and(|l| crate::audio::push(&l, pcm))
+    }
+    /// Остановить звук с любой стороны: ПК перестаёт слать, устройство — играть.
+    pub fn audio_stop(&self, fp: String) {
+        if let Some(l) = self.h.link(&fp) {
+            let sink = l.st.lock().unwrap().audio.sink.take();
+            crate::audio::close(&l);
+            if let Some(s) = sink {
+                s.on_end("Звук остановлен".into());
+            }
+            l.send(Msg::AudioStop);
+        }
+    }
+    /// Устройство: играть звук ПК (после Event::AudioStart) через `sink`.
+    pub fn audio_play(&self, fp: String, sink: Arc<dyn crate::audio::AudioSink>) -> bool {
+        let Some(l) = self.h.link(&fp) else { return false };
+        let mut st = l.st.lock().unwrap();
+        if !st.peer.as_ref().is_some_and(|p| p.audio) {
+            return false;
+        }
+        st.audio.sink = Some(sink);
+        true
+    }
     /// Умные папки: отправить файл в альбом получателя («Камера», «Скриншоты»).
     pub fn send_file_fd_album(&self, fp: String, fd: i32, name: String, location: String, album: String) -> u64 {
         use std::os::fd::FromRawFd;
@@ -1453,7 +1503,7 @@ async fn session(
     }
     let cid = h.ids.fetch_add(1, Ordering::Relaxed);
     let (tx, mut rx) = mpsc::channel::<Msg>(128);
-    let l = {
+    let (l, audio_ended) = {
         let mut g = h.registry.lock().unwrap();
         ensure!(pair || g.links.contains_key(&fp), "Устройство отвязано");
         if let Some(old) = g.book.records.get(&fp) {
@@ -1482,19 +1532,22 @@ async fn session(
             .or_insert_with(|| Inner::new(&h, &rec, dir))
             .clone();
         let mut st = l.st.lock().unwrap();
+        let mut audio_ended = false;
         if let Some(old) = st.peer.take() {
             old.conn.close(0u32.into(), b"replaced");
             st.files.on_disconnect();
             st.desk.on_disconnect();
+            audio_ended = st.audio.on_disconnect();
         }
         let negotiated = c.handshake_data()
             .and_then(|v| v.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
         let protocol = negotiated.as_ref().and_then(|d| d.protocol.as_deref());
         st.peer = Some(Peer {
-            shelf: matches!(protocol, Some(tls::SHELF | tls::EDGE | tls::FILES | tls::CONTINUE)),
-            edge: matches!(protocol, Some(tls::EDGE | tls::FILES | tls::CONTINUE)),
-            files: matches!(protocol, Some(tls::FILES | tls::CONTINUE)),
-            cont: protocol == Some(tls::CONTINUE),
+            shelf: matches!(protocol, Some(tls::SHELF | tls::EDGE | tls::FILES | tls::CONTINUE | tls::AUDIO)),
+            edge: matches!(protocol, Some(tls::EDGE | tls::FILES | tls::CONTINUE | tls::AUDIO)),
+            files: matches!(protocol, Some(tls::FILES | tls::CONTINUE | tls::AUDIO)),
+            cont: matches!(protocol, Some(tls::CONTINUE | tls::AUDIO)),
+            audio: protocol == Some(tls::AUDIO),
             remote_files: 0,
             conn_id: cid,
             conn: c.clone(),
@@ -1504,8 +1557,12 @@ async fn session(
         });
         drop(st);
         g.found.remove(&fp);
-        l
+        (l, audio_ended)
     };
+    // Старое соединение слало звук: хосту пора вернуть его на свои колонки.
+    if audio_ended {
+        l.emit(Event::AudioStopped);
+    }
     let wc = c.clone();
     let writer = tokio::spawn(async move {
         let _ = s.set_priority(10);
@@ -1555,6 +1612,10 @@ async fn session(
             st.peer = None;
             st.files.on_disconnect();
             st.desk.on_disconnect();
+            if st.audio.on_disconnect() {
+                drop(st);
+                l.emit(Event::AudioStopped);
+            }
         }
     }
     h.emit();
@@ -1594,6 +1655,22 @@ fn dispatch(h: &Hub, l: &Arc<Inner>, cid: u64, m: Msg) {
                 position,
                 playing,
             });
+        }
+        Msg::AudioStart { rate, channels } => {
+            if l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.conn_id == cid && p.audio)
+                && (8000..=96000).contains(&rate)
+                && (1..=2).contains(&channels)
+            {
+                l.emit(Event::AudioStart { rate, channels })
+            }
+        }
+        Msg::AudioStop => {
+            let sink = l.st.lock().unwrap().audio.sink.take();
+            crate::audio::close(l);
+            if let Some(s) = sink {
+                s.on_end("Звук вернулся на другое устройство".into());
+            }
+            l.emit(Event::AudioStopped)
         }
         Msg::ContinueTaken { token } => {
             if l.granted(&token).is_some() {

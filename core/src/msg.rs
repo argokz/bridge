@@ -164,6 +164,10 @@ pub enum Msg {
     Continue { kind: u8, title: String, name: String, token: String, size: u64, position: u64, playing: bool },
     /// Получатель открыл предложенное: отправитель может поставить видео на паузу.
     ContinueTaken { token: String },
+    /// 10: ПК шлёт свой звук (PCM s16le) этому устройству отдельным потоком.
+    AudioStart { rate: u32, channels: u8 },
+    /// 10: звук остановлен (любая сторона): ПК возвращает звук на свои колонки.
+    AudioStop,
 }
 
 impl Msg {

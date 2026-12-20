@@ -39,6 +39,8 @@ pub struct Device {
     pub files: u8,
     /// Доступ к файлам этого устройства, который оно дало мне.
     pub remote_files: u8,
+    /// Устройство умеет играть звук ПК (протокол mostik/10).
+    pub audio: bool,
 }
 /// Папка, открытая соседям: имя, которое они увидят, и путь здесь.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -117,6 +119,13 @@ pub enum Event {
         kbps: u32,
     },
     DeskStopped,
+    /// Устройство: ПК начинает слать свой звук — подготовить выход и вызвать audio_play.
+    AudioStart {
+        rate: u32,
+        channels: u8,
+    },
+    /// Звук остановлен: соседом, связь прервалась или здесь.
+    AudioStopped,
     DeskTouch {
         slot: u32,
         phase: u8,
