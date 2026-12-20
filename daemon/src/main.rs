@@ -48,8 +48,10 @@ struct Desk {
     file_notifs: HashMap<u32, Vec<PathBuf>>,
     /// Текущая пачка приёма: (id уведомления, отправитель, когда пришёл последний файл).
     recv_batch: Option<(u32, String, std::time::Instant)>,
-    /// Корень альбомов умных папок: такие файлы приходят без всплывающего окна.
+    /// Корень альбомов умных папок: снимки с камеры и скриншоты.
     albums: PathBuf,
+    /// Текущая пачка свежих снимков: (id уведомления, отправитель, когда пришёл последний).
+    photo_batch: Option<(u32, String, std::time::Instant)>,
     transfers: HashMap<u64, Transfer>,
     /// Открытые окна экрана: id устройства → pid scrcpy.
     screens: HashMap<String, u32>,
@@ -332,6 +334,7 @@ fn state_json(app: &App) -> Value {
         "edges": d.edges, "edge_input": d.edge_input, "shared_folders": d.shared_folders,
         "handoff_off": d.handoff_off.iter().collect::<Vec<_>>(),
         "audio": d.audio,
+        "albums": d.albums,
         // Предложение продолжить живёт 15 минут.
         "handoff": d.handoff.as_ref().filter(|h| h.3.elapsed().as_secs() < 900).map(|(dev, url, title, _)| json!({
             "device": s.devices.iter().find(|x| &x.id == dev).map(|x| x.name.clone()).unwrap_or_default(),
@@ -361,10 +364,28 @@ async fn notify(
     actions: &[&str],
     urgent: bool,
 ) -> u32 {
+    notify_image(app, replaces, icon, title, body, actions, urgent, None).await
+}
+
+/// То же, с картинкой вместо значка (превью снимка).
+#[allow(clippy::too_many_arguments)]
+async fn notify_image(
+    app: &App,
+    replaces: u32,
+    icon: &str,
+    title: &str,
+    body: &str,
+    actions: &[&str],
+    urgent: bool,
+    image: Option<&Path>,
+) -> u32 {
     let mut hints: HashMap<&str, zvariant::Value> = HashMap::new();
     hints.insert("desktop-entry", zvariant::Value::from("dev.mostik"));
     if urgent {
         hints.insert("urgency", zvariant::Value::U8(2));
+    }
+    if let Some(p) = image {
+        hints.insert("image-path", zvariant::Value::from(file_uri(p)));
     }
     app.notif
         .notify(
@@ -805,8 +826,18 @@ async fn on_action(app: &Arc<App>, id: u32, key: String) {
         return;
     }
     if let Some(paths) = file {
+        let photos = {
+            let d = app.d.lock().unwrap();
+            !d.albums.as_os_str().is_empty() && paths.first().is_some_and(|p| p.starts_with(&d.albums))
+        };
         // A click on the body ("default") opens a single file; for a batch it shows them in the folder.
-        if key == "open" || (key == "default" && paths.len() == 1) {
+        if key == "copy" {
+            if let Some(p) = paths.first() {
+                copy_photo(app, p).await;
+            }
+        } else if key == "photos" || (key == "default" && photos && paths.len() > 1) {
+            show_photos(app).await;
+        } else if key == "open" || (key == "default" && paths.len() == 1) {
             if let Some(p) = paths.first() {
                 spawn_detached("xdg-open", &[p.to_string_lossy().as_ref()]);
             }
@@ -817,6 +848,9 @@ async fn on_action(app: &Arc<App>, id: u32, key: String) {
         d.file_notifs.remove(&id);
         if d.recv_batch.as_ref().is_some_and(|b| b.0 == id) {
             d.recv_batch = None;
+        }
+        if d.photo_batch.as_ref().is_some_and(|b| b.0 == id) {
+            d.photo_batch = None;
         }
         return;
     }
@@ -857,11 +891,17 @@ async fn on_action(app: &Arc<App>, id: u32, key: String) {
 }
 
 /// Принятый файл: одно уведомление на пачку от отправителя, остаётся на экране до действия.
-/// Фото умных папок попадают в ту же пачку, но без всплывающего окна.
+/// Снимки умных папок — отдельной пачкой, с превью (см. `photo_received`).
 async fn received(app: &App, source: &str, sender: &str, path: PathBuf) {
-    let (replaces, paths, quiet) = {
+    let album = {
+        let d = app.d.lock().unwrap();
+        !d.albums.as_os_str().is_empty() && path.starts_with(&d.albums)
+    };
+    if album {
+        return photo_received(app, source, sender, path).await;
+    }
+    let (replaces, paths) = {
         let mut d = app.d.lock().unwrap();
-        let quiet = !d.albums.as_os_str().is_empty() && path.starts_with(&d.albums);
         let current = d
             .recv_batch
             .take()
@@ -871,7 +911,7 @@ async fn received(app: &App, source: &str, sender: &str, path: PathBuf) {
             None => (0, Vec::new()),
         };
         paths.push(path);
-        (replaces, paths, quiet)
+        (replaces, paths)
     };
     let name = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let dir = paths[0].parent().map(|d| d.display().to_string()).unwrap_or_default();
@@ -886,10 +926,118 @@ async fn received(app: &App, source: &str, sender: &str, path: PathBuf) {
         (format!("Получено файлов: {} · {sender}", paths.len()), format!("{}\nПапка: {dir}", list.join(", ")),
             &["default", "Показать", "folder", "Показать в папке"])
     };
-    let nid = notify(app, replaces, "document-save-symbolic", &title, &body, actions, !quiet).await;
+    let nid = notify(app, replaces, "document-save-symbolic", &title, &body, actions, true).await;
     let mut d = app.d.lock().unwrap();
     d.file_notifs.insert(nid, paths);
     d.recv_batch = Some((nid, source.to_owned(), std::time::Instant::now()));
+}
+
+fn is_photo(p: &Path) -> bool {
+    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif" | "heic" | "heif" | "avif")
+}
+
+/// «5 снимков», «2 снимка», «1 снимок».
+fn shots(n: usize) -> String {
+    let word = match (n % 10, n % 100) {
+        (1, x) if x != 11 => "снимок",
+        (2..=4, x) if !(12..=14).contains(&x) => "снимка",
+        _ => "снимков",
+    };
+    format!("{n} {word}")
+}
+
+#[test]
+fn shots_plural() {
+    assert_eq!(shots(1), "1 снимок");
+    assert_eq!(shots(3), "3 снимка");
+    assert_eq!(shots(11), "11 снимков");
+    assert_eq!(shots(22), "22 снимка");
+    assert_eq!(shots(25), "25 снимков");
+}
+
+/// Свежий снимок с камеры (или скриншот) из умной папки: уведомление с превью.
+/// Пачка подряд пришедших — одно уведомление, превью последнего фото.
+async fn photo_received(app: &App, source: &str, sender: &str, path: PathBuf) {
+    let (replaces, paths) = {
+        let mut d = app.d.lock().unwrap();
+        let current = d
+            .photo_batch
+            .take()
+            .filter(|(nid, src, at)| src == source && at.elapsed().as_secs() < 60 && d.file_notifs.contains_key(nid));
+        let (replaces, mut paths) = match current {
+            Some((nid, ..)) => (nid, d.file_notifs.remove(&nid).unwrap_or_default()),
+            None => (0, Vec::new()),
+        };
+        paths.push(path);
+        (replaces, paths)
+    };
+    let preview = paths.iter().rev().find(|p| is_photo(p)).cloned();
+    let album = paths.last().and_then(|p| p.parent()).and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = paths.last().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let device = sender.split(" · ").next().unwrap_or(sender);
+    let (title, body, actions): (String, String, &[&str]) = if paths.len() == 1 && preview.is_some() {
+        (format!("Новое фото с «{device}»"), format!("{name} · {album}"),
+            &["default", "Открыть", "open", "Открыть", "copy", "Копировать", "photos", "Все фото"])
+    } else if paths.len() == 1 {
+        (format!("Новое видео с «{device}»"), format!("{name} · {album}"),
+            &["default", "Открыть", "open", "Открыть", "folder", "Показать в папке"])
+    } else {
+        (format!("{} с «{device}»", shots(paths.len())), format!("Последний: {name} · {album}"),
+            &["default", "Все фото", "photos", "Все фото", "folder", "Показать в папке"])
+    };
+    let nid = notify_image(app, replaces, "camera-photo-symbolic", &title, &body, actions, false, preview.as_deref()).await;
+    let mut d = app.d.lock().unwrap();
+    d.file_notifs.insert(nid, paths);
+    d.photo_batch = Some((nid, source.to_owned(), std::time::Instant::now()));
+}
+
+/// JPEG с камеры → PNG с учётом поворота из EXIF: PNG вставляют все программы (браузер, мессенджеры).
+const TO_PNG: &str = "import sys, gi
+gi.require_version('GdkPixbuf', '2.0')
+from gi.repository import GdkPixbuf
+GdkPixbuf.Pixbuf.new_from_file(sys.argv[1]).apply_embedded_orientation().savev(sys.argv[2], 'png', [], [])
+";
+
+/// «Копировать» снимок: буфер ставит расширение GNOME (сигнал ClipboardImageFromPhone).
+async fn copy_photo(app: &App, path: &Path) {
+    let dir = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/mostik");
+    let png = dir.join("photo-clip.png");
+    let tmp = dir.join("photo-clip.tmp.png");
+    let ok = tokio::process::Command::new("python3")
+        .arg("-c").arg(TO_PNG).arg(path).arg(&tmp)
+        .kill_on_drop(true)
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
+        && std::fs::rename(&tmp, &png).is_ok();
+    if !ok {
+        notify(app, 0, "dialog-warning-symbolic", "Не удалось скопировать фото", &path.display().to_string(), &[], false).await;
+        return;
+    }
+    if let Ok(em) = SignalEmitter::new(&app.dbus, PATH) {
+        let _ = Daemon::clipboard_image_from_phone(&em, "image/png", &png.to_string_lossy()).await;
+    }
+}
+
+/// Окно «Мостика» на вкладке «Фото»: уже открытому — через действие приложения, иначе запуск.
+async fn show_photos(app: &App) {
+    let shown = app
+        .dbus
+        .call_method(
+            Some("dev.mostik.App"),
+            "/dev/mostik/App",
+            Some("org.freedesktop.Application"),
+            "ActivateAction",
+            &("show-page", vec![zvariant::Value::from("photos")], HashMap::<&str, zvariant::Value>::new()),
+        )
+        .await
+        .is_ok();
+    if !shown {
+        if let Ok(exe) = std::env::current_exe() {
+            spawn_detached(&exe.with_file_name("mostik-app").to_string_lossy(), &["--page", "photos"]);
+        }
+    }
 }
 
 /// Nautilus с выделенными файлами; без FileManager1 — просто папка.
@@ -998,6 +1146,9 @@ fn on_closed(app: &App, id: u32, reason: u32) {
         d.file_notifs.remove(&id);
         if d.recv_batch.as_ref().is_some_and(|b| b.0 == id) {
             d.recv_batch = None;
+        }
+        if d.photo_batch.as_ref().is_some_and(|b| b.0 == id) {
+            d.photo_batch = None;
         }
         match d.notifs_rev.remove(&id) {
             Some((k, _)) => {
@@ -1120,7 +1271,7 @@ async fn main() -> Result<()> {
             eprintln!("уведомления: {e:#}");
         }
     });
-    eprintln!("mostikd 0.10: отпечаток {}…", &node.fingerprint()[..12]);
+    eprintln!("mostikd 0.11: отпечаток {}…", &node.fingerprint()[..12]);
     if let Ok(exe) = std::env::current_exe() {
         let edges = exe.with_file_name("mostik-edges");
         if edges.is_file() {
