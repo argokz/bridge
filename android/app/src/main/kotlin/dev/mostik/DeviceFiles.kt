@@ -62,9 +62,10 @@ object DeviceFiles {
                 if (d.remoteFiles == DeviceFiles.WRITE) "просмотр и изменение" else "только просмотр")
         }
         TextButton({
+            // Системные «Файлы» открывают корень источника по ссылке на корень с типом root.
+            val root = android.provider.DocumentsContract.buildRootUri(MostikDocuments.AUTHORITY, d.id)
             val uri = android.provider.DocumentsContract.buildDocumentUri(MostikDocuments.AUTHORITY, "${d.id}:/")
-            val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, android.provider.DocumentsContract.Document.MIME_TYPE_DIR)
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            val view = Intent(Intent.ACTION_VIEW).setDataAndType(root, "vnd.android.document/root")
             runCatching { c.startActivity(view) }.onFailure {
                 runCatching { c.startActivity(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
                     .putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI, uri)) }
