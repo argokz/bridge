@@ -7,6 +7,7 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+import {Workspace} from './workspace.js';
 
 const proxyFactory = Gio.DBusProxy.makeProxyWrapper(`<node><interface name="dev.mostik.Daemon1">
   <method name="GetState"><arg type="s" direction="out"/></method>
@@ -149,12 +150,16 @@ export default class MostikExtension extends Extension {
             const change = json => {
                 const s = JSON.parse(json);
                 this.deskRects = s.desk_rects ?? [];
+                this.workspace?.update(this.deskRects);
                 if (this.indicator === indicator) indicator.render(s);
             };
             // «Второй экран» на планшете: GNOME не перерисовывает виртуальный монитор, когда по нему
             // движется только курсор, и курсор на планшете «замирает». Пока курсор над таким монитором —
             // просим перерисовку на каждое движение: кадр с курсором уходит на планшет сразу.
             this.deskRects = [];
+            // Окна «Второго экрана» возвращаются на планшет, когда его монитор появляется снова.
+            this.workspace = new Workspace();
+            this.monitorsId = Main.layoutManager.connect('monitors-changed', () => this.workspace?.update(this.deskRects));
             this.cursorTracker = global.backend.get_cursor_tracker();
             this.cursorId = this.cursorTracker.connect('position-invalidated', () => {
                 if (!this.deskRects.length) return;
@@ -210,6 +215,10 @@ export default class MostikExtension extends Extension {
         }, null, Gio.DBusProxyFlags.DO_NOT_AUTO_START);
     }
     disable() {
+        if (this.monitorsId) Main.layoutManager.disconnect(this.monitorsId);
+        this.monitorsId = 0;
+        this.workspace?.destroy();
+        this.workspace = null;
         if (this.cursorId) this.cursorTracker.disconnect(this.cursorId);
         this.cursorId = 0;
         this.deskRects = [];

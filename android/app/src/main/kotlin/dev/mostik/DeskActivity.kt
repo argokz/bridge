@@ -56,6 +56,13 @@ object DeskPrefs {
     fun quality(c: Context, id: String) = c.prefs().getInt("desk_q:$id", 1)
     fun fps(c: Context, id: String) = c.prefs().getInt("desk_fps:$id", 0)
     fun set(c: Context, key: String, id: String, v: Int) = c.prefs().edit().putInt("$key:$id", v).apply()
+
+    /** Второй экран закрылся не по кнопке (обрыв, погас экран): вернуть его при следующей встрече, сутки. */
+    private const val RESTORE_S = 24 * 3600L
+    fun wantRestore(c: Context, id: String) =
+        System.currentTimeMillis() / 1000 - c.prefs().getLong("desk_restore:$id", 0) < RESTORE_S
+    fun markRestore(c: Context, id: String) = c.prefs().edit().putLong("desk_restore:$id", System.currentTimeMillis() / 1000).apply()
+    fun clearRestore(c: Context, id: String) = c.prefs().edit().remove("desk_restore:$id").apply()
 }
 
 /**
@@ -69,6 +76,20 @@ class DeskActivity : Activity(), SurfaceHolder.Callback {
         private const val TAG = "MostikDesk"
         fun start(c: Context, device: String, mode: Int) =
             c.startActivity(Intent(c, DeskActivity::class.java).putExtra("device", device).putExtra("mode", mode))
+        fun intent(c: Context, device: String, mode: Int): Intent =
+            Intent(c, DeskActivity::class.java).putExtra("device", device).putExtra("mode", mode)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        /** Открыт ли сейчас «Экран компьютера» (чтобы не открыть второй поверх). */
+        @Volatile var showing = false
+    }
+
+    /** Вы сами закрыли экран (✕, «Назад», ушли в другое приложение): не возвращать его сам. */
+    private var userExit = false
+
+    private fun exit() {
+        userExit = true
+        if (mode == 0) DeskPrefs.clearRestore(this, device)
+        finish()
     }
 
     private lateinit var device: String
@@ -111,6 +132,9 @@ class DeskActivity : Activity(), SurfaceHolder.Callback {
         super.onCreate(b)
         device = intent.getStringExtra("device") ?: return finish()
         mode = intent.getIntExtra("mode", 0)
+        showing = true
+        // Предложение «Вернуть второй экран» больше не нужно.
+        getSystemService(android.app.NotificationManager::class.java).cancel(12)
         trackpad = DeskPrefs.trackpad(this, device, mode)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
@@ -161,7 +185,7 @@ class DeskActivity : Activity(), SurfaceHolder.Callback {
             background = GradientDrawable().apply { setColor(0xCC202124.toInt()); cornerRadius = dp(22f) }
             setPadding(dp(6f).toInt(), 0, dp(6f).toInt(), 0)
         }
-        bar.addView(pill("✕  Выход") { finish() })
+        bar.addView(pill("✕  Выход") { exit() })
         bar.addView(pill("⌨  Клавиатура") { toggleKeyboard() })
         modeBtn = pill("") { setTrackpad(!trackpad) }
         bar.addView(modeBtn)
@@ -250,7 +274,9 @@ class DeskActivity : Activity(), SurfaceHolder.Callback {
     private fun startStream(): Boolean {
         val kbps = DeskPrefs.QUALITY[DeskPrefs.quality(this, device)].second
         val fps = DeskPrefs.FPS[DeskPrefs.fps(this, device)].second
-        return Core.node?.deskStart(device, mode.toUByte(), reqW.toUInt(), reqH.toUInt(), fps.toUInt(), kbps.toUInt(), sink) == true
+        val ok = Core.node?.deskStart(device, mode.toUByte(), reqW.toUInt(), reqH.toUInt(), fps.toUInt(), kbps.toUInt(), sink) == true
+        if (ok && mode == 0) DeskPrefs.markRestore(this, device)
+        return ok
     }
 
     /** Новые размер/качество: перезапуск сеанса и декодера. */
@@ -495,7 +521,7 @@ class DeskActivity : Activity(), SurfaceHolder.Callback {
     /** Внешняя клавиатура планшета: все клавиши на ПК, включая сочетания. «Назад» — выход. */
     override fun dispatchKeyEvent(e: KeyEvent): Boolean {
         if (e.keyCode == KeyEvent.KEYCODE_BACK) {
-            if (e.action == KeyEvent.ACTION_UP) finish()
+            if (e.action == KeyEvent.ACTION_UP) exit()
             return true
         }
         val node = Core.node ?: return super.dispatchKeyEvent(e)
@@ -554,7 +580,18 @@ class DeskActivity : Activity(), SurfaceHolder.Callback {
     override fun onStop() {
         super.onStop()
         // Ушли из режима — монитор на ПК убирается, окна GNOME вернёт на основной экран.
+        // Погас или заблокирован экран — вернём второй экран после разблокировки; ушли в другое приложение — нет.
+        if (mode == 0 && !userExit) {
+            val away = !getSystemService(android.os.PowerManager::class.java).isInteractive ||
+                getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked
+            if (away) DeskPrefs.markRestore(this, device) else DeskPrefs.clearRestore(this, device)
+        }
         stopAll()
         finish()
+    }
+
+    override fun onDestroy() {
+        showing = false
+        super.onDestroy()
     }
 }

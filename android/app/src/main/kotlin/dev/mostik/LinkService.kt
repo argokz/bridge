@@ -268,6 +268,8 @@ class LinkService : Service() {
             registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))?.let { battery.onReceive(this, it) }
             NotifService.snapshot()
             AutoSync.kick(this, scope)
+            val fresh = connected.filter { d -> d.paired && prev.devices.none { it.id == d.id && it.connected } }.map { it.id }
+            if (fresh.isNotEmpty()) restoreDesk(fresh)
         }
         if (s.requestId != null && s.requestId != prev.requestId) pairingAlert(s)
         if (s.pairingCode == null) nm.cancel(6)
@@ -319,7 +321,31 @@ class LinkService : Service() {
         val on = getSystemService(android.os.PowerManager::class.java).isInteractive &&
             !getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked
         node.setActive(on)
+        // Разблокировали планшет — вернуть второй экран, если он закрылся не по вашей кнопке.
+        if (on && !wasActive) restoreDesk(Core.state.value.devices.filter { it.connected && it.paired }.map { it.id })
+        wasActive = on
     }
+    private var wasActive = false
+
+    /** Рабочее место: второй экран снова открывается сам (окна на ПК вернёт расширение GNOME). */
+    private fun restoreDesk(ids: List<String>) {
+        if (!wasActiveNow() || DeskActivity.showing) return
+        val id = ids.firstOrNull { DeskPrefs.wantRestore(this, it) } ?: return
+        val name = Core.device(id)?.name ?: "компьютер"
+        if (android.provider.Settings.canDrawOverlays(this)) {
+            // Разрешение «поверх других окон» позволяет открыть экран из фона.
+            runCatching { startActivity(DeskActivity.intent(this, id, 0)) }.onSuccess { return }
+        }
+        val open = PendingIntent.getActivity(this, 12, DeskActivity.intent(this, id, 0),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        nm.notify(12, Notification.Builder(this, CH_ALERT).setSmallIcon(R.drawable.ic)
+            .setContentTitle("Вернуть второй экран «$name»?")
+            .setContentText("Окна снова встанут на планшет, как были")
+            .setContentIntent(open).setAutoCancel(true).setTimeoutAfter(10 * 60 * 1000L).build())
+    }
+
+    private fun wasActiveNow() = getSystemService(android.os.PowerManager::class.java).isInteractive &&
+        !getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked
 
     /** Уведомление программы ПК: вы отошли от ПК и сейчас за этим устройством. */
     private fun pcNotif(id: String, sender: String, n: uniffi.mostik_core.NotifData) {

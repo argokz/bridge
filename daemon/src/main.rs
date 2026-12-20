@@ -1320,7 +1320,7 @@ async fn main() -> Result<()> {
         }
         let _ = watcher.await;
     });
-    eprintln!("mostikd 0.12: отпечаток {}…", &node.fingerprint()[..12]);
+    eprintln!("mostikd 0.13: отпечаток {}…", &node.fingerprint()[..12]);
     if let Ok(exe) = std::env::current_exe() {
         let edges = exe.with_file_name("mostik-edges");
         if edges.is_file() {
