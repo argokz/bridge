@@ -1102,3 +1102,27 @@ async fn scan_request_reaches_tablet_and_pdf_comes_back_as_file() {
     assert_ne!(tab.node.send_file_path(pc.id(), pdf.to_string_lossy().into()), 0);
     wait(|| pc.incoming().iter().any(|(_, p)| p.file_name().is_some_and(|n| n == "Скан.pdf"))).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn presence_reaches_peer_now_and_after_reconnect() {
+    let pc = TestNode::new("ПК");
+    let mut tab = TestNode::new("Планшет");
+    // Сопряжение начинает планшет: после перезапуска он сам переподключится к ПК.
+    pair(&tab, &pc).await;
+    let seen = |n: &TestNode, of: &TestNode| n.node.state().devices.iter().find(|d| d.id == of.id()).map(|d| (d.presence, d.active));
+    assert_eq!(seen(&pc, &tab), Some((true, false)));
+    // Повтор того же состояния не шлётся; смена — сразу всем на связи.
+    assert_eq!(tab.node.set_active(false), 0);
+    assert_eq!(tab.node.set_active(true), 1);
+    wait(|| seen(&pc, &tab) == Some((true, true))).await;
+    assert_eq!(tab.node.set_active(false), 1);
+    wait(|| seen(&pc, &tab) == Some((true, false))).await;
+    // Новое подключение сразу узнаёт текущее состояние, отключившийся — не активен.
+    tab.node.set_active(true);
+    wait(|| seen(&pc, &tab) == Some((true, true))).await;
+    tab.node.shutdown();
+    wait(|| seen(&pc, &tab).is_some_and(|s| !s.1) && !pc.connected(&tab)).await;
+    tab.node = launch(&tab.dir, "Планшет", "127.0.0.1:0", tab.log.clone()).unwrap();
+    assert_eq!(tab.node.set_active(true), 0, "ещё не на связи");
+    wait(|| seen(&pc, &tab) == Some((true, true))).await;
+}

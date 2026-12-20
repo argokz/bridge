@@ -142,6 +142,10 @@ pub(crate) struct Peer {
     pub audio: bool,
     /// Сосед сканирует по просьбе (протокол mostik/11).
     pub scan: bool,
+    /// Сосед сообщает, работают ли за ним (протокол mostik/12).
+    pub presence: bool,
+    /// За соседом сейчас работают.
+    active: bool,
     /// Доступ к файлам соседа, который он дал нам.
     pub remote_files: u8,
     pub conn: Connection,
@@ -289,6 +293,8 @@ struct Hub {
     kick: Notify,
     stop: AtomicBool,
     scan: AtomicBool,
+    /// Работают ли сейчас за этим устройством (сообщаем соседям mostik/12).
+    active: AtomicBool,
     shutdown: Notify,
 }
 impl Hub {
@@ -380,6 +386,8 @@ impl Hub {
                 remote_files: p.filter(|p| p.files).map_or(0, |p| p.remote_files),
                 audio: p.is_some_and(|p| p.audio),
                 scan: p.is_some_and(|p| p.scan),
+                presence: p.is_some_and(|p| p.presence),
+                active: p.is_some_and(|p| p.active),
                 shelf: p.is_some_and(|p| p.shelf),
                 battery: p.map_or(-1, |p| p.battery),
                 charging: p.is_some_and(|p| p.charging),
@@ -542,6 +550,7 @@ impl Node {
             kick: Notify::new(),
             stop: AtomicBool::new(false),
             scan: AtomicBool::new(true),
+            active: AtomicBool::new(false),
             shutdown: Notify::new(),
         });
         {
@@ -1121,6 +1130,18 @@ impl Node {
     }
     /// ПК: попросить устройство отсканировать документ. PDF придёт обычным файлом.
     /// false — устройство не на связи или не умеет сканировать.
+    /// Работают ли сейчас за этим устройством. Соседи с mostik/12 узнают об изменении сразу,
+    /// новые — при подключении. Возвращает число уведомлённых.
+    pub fn set_active(&self, active: bool) -> u32 {
+        if self.h.active.swap(active, Ordering::AcqRel) == active {
+            return 0;
+        }
+        let links: Vec<_> = self.h.registry.lock().unwrap().links.values().cloned().collect();
+        links
+            .iter()
+            .filter(|l| l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.presence) && l.send(Msg::Active { active }))
+            .count() as u32
+    }
     pub fn request_scan(&self, fp: String) -> bool {
         self.h.link(&fp).is_some_and(|l| {
             l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.scan) && l.send(Msg::ScanRequest)
@@ -1553,12 +1574,14 @@ async fn session(
             .and_then(|v| v.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
         let protocol = negotiated.as_ref().and_then(|d| d.protocol.as_deref());
         st.peer = Some(Peer {
-            shelf: matches!(protocol, Some(tls::SHELF | tls::EDGE | tls::FILES | tls::CONTINUE | tls::AUDIO | tls::SCAN)),
-            edge: matches!(protocol, Some(tls::EDGE | tls::FILES | tls::CONTINUE | tls::AUDIO | tls::SCAN)),
-            files: matches!(protocol, Some(tls::FILES | tls::CONTINUE | tls::AUDIO | tls::SCAN)),
-            cont: matches!(protocol, Some(tls::CONTINUE | tls::AUDIO | tls::SCAN)),
-            audio: matches!(protocol, Some(tls::AUDIO | tls::SCAN)),
-            scan: protocol == Some(tls::SCAN),
+            shelf: matches!(protocol, Some(tls::SHELF | tls::EDGE | tls::FILES | tls::CONTINUE | tls::AUDIO | tls::SCAN | tls::PRESENCE)),
+            edge: matches!(protocol, Some(tls::EDGE | tls::FILES | tls::CONTINUE | tls::AUDIO | tls::SCAN | tls::PRESENCE)),
+            files: matches!(protocol, Some(tls::FILES | tls::CONTINUE | tls::AUDIO | tls::SCAN | tls::PRESENCE)),
+            cont: matches!(protocol, Some(tls::CONTINUE | tls::AUDIO | tls::SCAN | tls::PRESENCE)),
+            audio: matches!(protocol, Some(tls::AUDIO | tls::SCAN | tls::PRESENCE)),
+            scan: matches!(protocol, Some(tls::SCAN | tls::PRESENCE)),
+            presence: protocol == Some(tls::PRESENCE),
+            active: false,
             remote_files: 0,
             conn_id: cid,
             conn: c.clone(),
@@ -1588,6 +1611,9 @@ async fn session(
     let uni = tokio::spawn(files::accept_loop(l.clone(), c.clone(), cid));
     let fs_serve = tokio::spawn(crate::fs::serve_loop(l.clone(), c.clone(), cid));
     l.offer_files();
+    if l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.presence) {
+        l.send(Msg::Active { active: h.active.load(Ordering::Acquire) });
+    }
     h.emit();
     h.flush_notes(&l);
     files::resume_jobs(&l);
@@ -1696,6 +1722,12 @@ fn dispatch(h: &Hub, l: &Arc<Inner>, cid: u64, m: Msg) {
         Msg::FilesOffer { mode } => {
             if let Some(p) = l.st.lock().unwrap().peer.as_mut().filter(|p| p.conn_id == cid && p.files) {
                 p.remote_files = mode.min(crate::fs::WRITE);
+            }
+            h.emit();
+        }
+        Msg::Active { active } => {
+            if let Some(p) = l.st.lock().unwrap().peer.as_mut().filter(|p| p.conn_id == cid && p.presence) {
+                p.active = active;
             }
             h.emit();
         }

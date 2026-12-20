@@ -43,6 +43,10 @@ pub struct Device {
     pub audio: bool,
     /// Устройство сканирует документы по просьбе ПК (протокол mostik/11).
     pub scan: bool,
+    /// Устройство сообщает, работают ли за ним сейчас (протокол mostik/12).
+    pub presence: bool,
+    /// За устройством сейчас работают (экран включён и разблокирован, недавний ввод).
+    pub active: bool,
 }
 /// Папка, открытая соседям: имя, которое они увидят, и путь здесь.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]

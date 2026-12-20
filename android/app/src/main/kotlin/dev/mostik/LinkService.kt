@@ -57,6 +57,9 @@ class LinkService : Service() {
         private const val ACT_STOP_RING = "dev.mostik.STOP_RING"
         private const val ACT_SOUND_BACK = "dev.mostik.SOUND_BACK"
         private const val CH_SOUND = "pc_sound"
+        private const val CH_PC_NOTIF = "pc_notifs"
+        /** Уведомления ПК: id один, различаются тегом «pc:<устройство>:<ключ>». */
+        private const val PC_NOTIF_ID = 20
         fun start(c: Context) = c.startForegroundService(Intent(c, LinkService::class.java))
 
     }
@@ -90,6 +93,9 @@ class LinkService : Service() {
         })
         // Короткий баннер без звука и вибрации: заметно, но не навязчиво.
         nm.createNotificationChannel(NotificationChannel(CH_SOUND, "Звук компьютера", NotificationManager.IMPORTANCE_LOW))
+        nm.createNotificationChannel(NotificationChannel(CH_PC_NOTIF, "Уведомления компьютера", NotificationManager.IMPORTANCE_HIGH).apply {
+            description = "Когда вы отошли от компьютера и пользуетесь этим устройством"
+        })
         runCatching { nm.deleteNotificationChannel("handoff") }
         nm.createNotificationChannel(NotificationChannel("handoff_banner", "Продолжить с компьютера", NotificationManager.IMPORTANCE_HIGH).apply {
             setSound(null, null)
@@ -122,6 +128,7 @@ class LinkService : Service() {
             return
         }
         Core.node = node
+        reportActive()
         DeviceFiles.apply(this)
         AutoClip.watch(this, scope)
         scope.launch {
@@ -136,7 +143,10 @@ class LinkService : Service() {
         registerReceiver(battery, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         mediaObserver = AutoSync.observer(this, scope)
         runCatching { contentResolver.registerContentObserver(android.provider.MediaStore.Files.getContentUri("external"), true, mediaObserver!!) }
-        registerReceiver(wakeUp, IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(Intent.ACTION_USER_PRESENT) })
+        registerReceiver(wakeUp, IntentFilter(Intent.ACTION_SCREEN_ON).apply {
+            addAction(Intent.ACTION_USER_PRESENT)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        })
         netCb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(n: Network) = node.networkChanged()
         }
@@ -218,6 +228,10 @@ class LinkService : Service() {
                     .setContentText("Нажмите, чтобы снять страницы. PDF сам откроется на компьютере")
                     .setContentIntent(open).setAutoCancel(true).setTimeoutAfter(15 * 60 * 1000L).build())
             }
+            // Уведомления программ ПК, пока вы за этим устройством.
+            is Event.Notif -> if (Core.device(id)?.paired == true) pcNotif(id, sender, e.n)
+            is Event.NotifRm -> nm.cancel("pc:$id:${e.key}", PC_NOTIF_ID)
+            is Event.NotifSync -> pcNotifSync(id, e.keys)
             is Event.NotifAction -> if (notices) NotifService.action(e.key, e.index.toInt())
             is Event.NotifReply -> if (notices) NotifService.reply(e.key, e.index.toInt(), e.text)
             is Event.NotifDismiss -> if (notices) NotifService.dismiss(e.key)
@@ -294,7 +308,36 @@ class LinkService : Service() {
     }
 
     private val wakeUp = object : BroadcastReceiver() {
-        override fun onReceive(c: Context, i: Intent) = node.wake()
+        override fun onReceive(c: Context, i: Intent) {
+            if (i.action != Intent.ACTION_SCREEN_OFF) node.wake()
+            reportActive()
+        }
+    }
+
+    /** За устройством работают: экран включён и разблокирован. Соседи (ПК) решают, куда слать уведомления. */
+    private fun reportActive() {
+        val on = getSystemService(android.os.PowerManager::class.java).isInteractive &&
+            !getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked
+        node.setActive(on)
+    }
+
+    /** Уведомление программы ПК: вы отошли от ПК и сейчас за этим устройством. */
+    private fun pcNotif(id: String, sender: String, n: uniffi.mostik_core.NotifData) {
+        val open = PendingIntent.getActivity(this, 20, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        nm.notify("pc:$id:${n.key}", PC_NOTIF_ID, Notification.Builder(this, CH_PC_NOTIF).setSmallIcon(R.drawable.ic)
+            .setContentTitle(n.title.ifBlank { n.app })
+            .setContentText(n.text)
+            .setStyle(Notification.BigTextStyle().bigText(n.text))
+            .setSubText("${n.app} · $sender")
+            .setContentIntent(open).setAutoCancel(true).build())
+    }
+
+    /** Убрать уведомления ПК, которых там больше нет (keep — оставить эти ключи). */
+    private fun pcNotifSync(id: String, keep: List<String>) {
+        val prefix = "pc:$id:"
+        runCatching { nm.activeNotifications }.getOrNull().orEmpty()
+            .filter { it.id == PC_NOTIF_ID && it.tag?.startsWith(prefix) == true && it.tag.removePrefix(prefix) !in keep }
+            .forEach { nm.cancel(it.tag, PC_NOTIF_ID) }
     }
 
     // ───── найти телефон, ссылки ─────
