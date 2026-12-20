@@ -7,12 +7,13 @@ export MACOSX_DEPLOYMENT_TARGET=12.0
 host="macos/mostik-host-arm64"
 if [[ "$(uname -m)" != arm64 || ! -x "$host" ]]; then
     command -v cargo >/dev/null || { echo "Для сборки из исходников требуется Rust с Cargo"; exit 1; }
-    cargo build --locked --release -p mostik-core --bin mostik-host
+    cargo build --locked --release -p mostik-core --bin mostik-host --features dav
     host=target/release/mostik-host
 fi
 app="$HOME/Applications/Мостик.app"
 mkdir -p "$app/Contents/MacOS"
-xcrun swiftc -swift-version 5 -O -target "$(uname -m)-apple-macos$MACOSX_DEPLOYMENT_TARGET" -framework AppKit -framework UserNotifications macos/main.swift -o "$app/Contents/MacOS/Mostik"
+xcrun swiftc -swift-version 5 -O -target "$(uname -m)-apple-macos$MACOSX_DEPLOYMENT_TARGET" -framework AppKit -framework SwiftUI -framework UserNotifications -framework NetFS -framework QuickLookThumbnailing \
+    macos/main.swift macos/Model.swift macos/Views.swift -o "$app/Contents/MacOS/Mostik"
 icon_tmp="$(mktemp -d)"
 trap 'rm -rf "$icon_tmp"' EXIT
 xcrun swiftc -swift-version 5 -O -target "$(uname -m)-apple-macos$MACOSX_DEPLOYMENT_TARGET" -framework AppKit macos/icon.swift -o "$icon_tmp/mkicon"

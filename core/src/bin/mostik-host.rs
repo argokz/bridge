@@ -26,13 +26,13 @@ impl Events for Output {
             Event::NotifRm { key } => json!({"remove":key}),
             Event::NotifSync { keys } => json!({"notif_sync":keys}),
             Event::FileDone {
+                id,
                 name,
                 path,
                 ok,
                 error,
                 incoming,
-                ..
-            } => json!({"incoming":incoming,"name":name,"path":path,"ok":ok,"error":error}),
+            } => json!({"id":id,"incoming":incoming,"name":name,"path":path,"ok":ok,"error":error}),
             Event::FileProgress {
                 id,
                 name,
@@ -45,7 +45,25 @@ impl Events for Output {
         println!("{}", json!({"from":source,"event":event}));
     }
 }
-fn command(node: &Node, v: Value) -> Result<bool> {
+/// Секретный префикс путей WebDAV-шлюза. Хранится, чтобы подключённые в Finder папки жили между запусками.
+fn dav_token(dir: &std::path::Path) -> Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join("dav-token");
+    if let Ok(t) = std::fs::read_to_string(&path) {
+        let t = t.trim().to_owned();
+        if t.len() >= 32 && t.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Ok(t);
+        }
+    }
+    let mut raw = [0u8; 16];
+    getrandom::fill(&mut raw).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::create_dir_all(dir)?;
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
+    std::io::Write::write_all(&mut f, token.as_bytes())?;
+    Ok(token)
+}
+fn command(node: &Node, dav: Option<&dav::Gateway>, v: Value) -> Result<bool> {
     let field = |k: &str| v[k].as_str().unwrap_or_default().to_owned();
     let id = field("id");
     let value = field("value");
@@ -106,6 +124,22 @@ fn command(node: &Node, v: Value) -> Result<bool> {
         "notif-action" => node.notif_action(id, value, field("index").parse()?),
         "notif-reply" => node.notif_reply(id, value, field("index").parse()?, field("text")),
         "notif-dismiss" => node.notif_dismiss(id, value),
+        "file-share" => node.set_file_share(id, value.parse()?),
+        "shared-folders" => {
+            node.set_shared_folders(serde_json::from_str(&value)?);
+            true
+        }
+        "scan" => node.request_scan(id),
+        // Память устройства в Finder: адрес его папки на локальном шлюзе.
+        "files-uri" => {
+            let gateway = dav.context("Шлюз файлов не запущен")?;
+            anyhow::ensure!(
+                node.state().devices.iter().any(|d| d.id == id && d.paired && d.remote_files > 0),
+                "Устройство не открыло свои файлы"
+            );
+            println!("{}", json!({"from":id,"event":{"files_uri":gateway.device_uri(&id, "http")}}));
+            true
+        }
         "active" => {
             node.set_active(value == "yes");
             true
@@ -122,15 +156,13 @@ fn command(node: &Node, v: Value) -> Result<bool> {
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME")?);
+    let data_dir = home.join("Library/Application Support/Mostik");
     let node = Node::start(
         Role::Server,
         Config {
             name: std::env::args().nth(1).unwrap_or_else(|| "Mac".into()),
             model: "macOS".into(),
-            data_dir: home
-                .join("Library/Application Support/Mostik")
-                .to_string_lossy()
-                .into(),
+            data_dir: data_dir.to_string_lossy().into(),
             cache_dir: home.join("Library/Caches/Mostik").to_string_lossy().into(),
             download_dir: home.join("Downloads/Мостик").to_string_lossy().into(),
             fixed_addr: None,
@@ -139,6 +171,10 @@ async fn main() -> Result<()> {
         Arc::new(Output),
         Some(tokio::runtime::Handle::current()),
     )?;
+    let gateway = dav_token(&data_dir)
+        .and_then(|t| dav::start(node.clone(), 47822, t))
+        .map_err(|e| eprintln!("файлы устройств: {e:#}"))
+        .ok();
     Output.on_event(
         String::new(),
         Event::State {
@@ -146,7 +182,7 @@ async fn main() -> Result<()> {
         },
     );
     for line in io::stdin().lock().lines() {
-        match command(&node, serde_json::from_str(&line?)?) {
+        match command(&node, gateway.as_ref(), serde_json::from_str(&line?)?) {
             Ok(false) => break,
             Ok(true) => (),
             Err(e) => Output.on_event(
