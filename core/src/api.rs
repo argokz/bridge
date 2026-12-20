@@ -86,6 +86,12 @@ pub enum Event {
     Edge { packet: String },
     /// Сосед изменил файл в открытой ему папке (путь на этом устройстве).
     FsChanged { path: String },
+    /// Сосед предлагает продолжить у себя открытое: kind 1 — PDF (position — страница с 0),
+    /// 2 — видео, 3 — звук (position — мс). Файл читается как "/.mostik-continue/<token>".
+    /// back — сосед вернул мой же файл: path — путь здесь.
+    Continue { kind: u8, title: String, name: String, token: String, size: u64, position: u64, playing: bool, back: bool, path: String },
+    /// Сосед открыл то, что я предложил.
+    ContinueTaken { token: String },
     ShelfChanged,
     State {
         state: StateInfo,

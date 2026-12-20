@@ -36,6 +36,8 @@
         <activity android:name=".ClipGrabActivity" android:exported="false"
             android:theme="@style/Mostik.Invisible" android:excludeFromRecents="true"
             android:noHistory="true" android:taskAffinity="" android:launchMode="singleInstance" />
+        <activity android:name=".ContinueActivity" android:exported="false" android:theme="@style/Mostik"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:launchMode="singleTop" />
         <activity android:name=".DropActivity" android:exported="false"
             android:theme="@style/Mostik.Invisible" android:excludeFromRecents="true"
             android:taskAffinity="" />

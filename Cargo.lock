@@ -1175,6 +1175,7 @@ dependencies = [
  "futures-util",
  "log",
  "mostik-core",
+ "serde",
  "serde_json",
  "tokio",
  "zbus",

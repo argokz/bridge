@@ -919,3 +919,56 @@ async fn pc_folders_for_tablet_named_top_level_and_blocking_api() {
     .unwrap();
     assert_eq!(fs::read(home.join("up.bin")).unwrap(), vec![9; 512 * 1024]);
 }
+
+#[tokio::test]
+async fn continue_offers_one_file_by_grant_and_comes_back_with_new_position() {
+    let pc = TestNode::new("Linux");
+    let tab = TestNode::new("Tablet");
+    let phone = TestNode::new("Phone");
+    pair(&pc, &tab).await;
+    pair(&pc, &phone).await;
+    let doc = pc.dir.path().join("private/отчёт.pdf");
+    fs::create_dir_all(doc.parent().unwrap()).unwrap();
+    let body: Vec<u8> = (0..200_000u32).map(|i| (i % 7) as u8).collect();
+    fs::write(&doc, &body).unwrap();
+    fs::write(pc.dir.path().join("private/secret.txt"), b"x").unwrap();
+
+    assert_eq!(pc.node.continue_offer(1, doc.to_string_lossy().into(), "Отчёт".into(), 11, false), 2);
+    assert_eq!(pc.node.continue_offer(1, pc.dir.path().join("нет.pdf").to_string_lossy().into(), "".into(), 0, false), 0);
+    let offer = |n: &TestNode| {
+        n.log.0.lock().unwrap().iter().rev().find_map(|(_, e)| match e {
+            Event::Continue { kind, name, token, size, position, back, .. } => Some((*kind, name.clone(), token.clone(), *size, *position, *back)),
+            _ => None,
+        })
+    };
+    wait(|| offer(&tab).is_some() && offer(&phone).is_some()).await;
+    let (kind, name, token, size, position, back) = offer(&tab).unwrap();
+    assert_eq!((kind, name.as_str(), size, position, back), (1, "отчёт.pdf", body.len() as u64, 11, false));
+    assert_ne!(offer(&phone).unwrap().2, token, "у каждого устройства свой токен");
+
+    // Только этот файл, только чтение, хотя папки ПК закрыты.
+    let remote = tab.node.remote_files(&pc.id()).unwrap();
+    let path = format!("{}{token}", mostik_core::fs::GRANT_DIR);
+    let mut r = remote.read(&path, 0, u64::MAX).await.unwrap();
+    let mut got = Vec::new();
+    while let Some(c) = r.chunk(1 << 16).await.unwrap() {
+        got.extend_from_slice(&c);
+    }
+    assert_eq!(got, body);
+    assert_eq!(remote.stat(&path).await.unwrap().name, "отчёт.pdf");
+    assert!(remote.list("/").await.is_err());
+    assert!(remote.read(&format!("{}{}", mostik_core::fs::GRANT_DIR, "0".repeat(32)), 0, 1).await.is_err());
+    assert!(remote.read(&format!("{path}/../secret.txt"), 0, 1).await.is_err());
+    assert!(match remote.write(&path, false).await { Ok(w) => w.finish().await.is_err(), Err(_) => true }, "только чтение");
+    let stolen = phone.node.remote_files(&pc.id()).unwrap();
+    assert!(stolen.read(&path, 0, 1).await.is_err(), "чужой токен не работает");
+
+    assert!(tab.node.continue_taken(pc.id(), token.clone()));
+    wait(|| pc.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::ContinueTaken { token: t } if *t == token))).await;
+    assert!(tab.node.continue_back(pc.id(), 1, token.clone(), 15, false));
+    wait(|| pc.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e,
+        Event::Continue { back: true, position: 15, path, .. } if *path == doc.to_string_lossy()))).await;
+
+    assert!(pc.node.continue_offer(0, String::new(), String::new(), 0, false) == 2);
+    wait(|| offer(&tab).is_some_and(|o| o.0 == 0)).await;
+}

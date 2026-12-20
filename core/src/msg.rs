@@ -159,6 +159,11 @@ pub enum Msg {
     Edge { packet: String },
     /// Какой доступ к своим файлам отправитель даёт получателю (fs::OFF/READ/WRITE).
     FilesOffer { mode: u8 },
+    /// «Продолжить здесь»: что открыто у отправителя и с какого места (протокол mostik/9).
+    /// token — разовый доступ к этому файлу у отправителя; kind 0 — предложение снято.
+    Continue { kind: u8, title: String, name: String, token: String, size: u64, position: u64, playing: bool },
+    /// Получатель открыл предложенное: отправитель может поставить видео на паузу.
+    ContinueTaken { token: String },
 }
 
 impl Msg {
