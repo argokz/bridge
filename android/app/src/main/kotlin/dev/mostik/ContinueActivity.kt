@@ -5,14 +5,17 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color as AColor
+import android.graphics.SurfaceTexture
 import android.graphics.pdf.PdfRenderer
+import android.media.AudioAttributes
+import android.media.MediaPlayer
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.util.LruCache
-import android.widget.MediaController
-import android.widget.VideoView
+import android.view.Surface
+import android.view.TextureView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -187,35 +190,94 @@ class ContinueActivity : ComponentActivity() {
     // ───── видео и звук ─────
 
     @Composable private fun PlayerScreen(name: String, start: Int, autoplay: Boolean) {
+        // MediaPlayer + TextureView, а не VideoView: SurfaceView VideoView в плавающем окне Huawei
+        // остаётся чёрным, а его панель управления встаёт поверх заголовка.
         val uri = remember { DocumentsContract.buildDocumentUri(MostikDocuments.AUTHORITY, "$fp:$path") }
-        var view by remember { mutableStateOf<VideoView?>(null) }
-        var time by remember { mutableStateOf("") }
-        LaunchedEffect(view) {
-            while (true) {
-                view?.let { time = clock(it.currentPosition.toLong()) + " / " + clock(it.duration.toLong().coerceAtLeast(0)) }
-                kotlinx.coroutines.delay(500)
+        val player = remember { MediaPlayer() }
+        var ready by remember { mutableStateOf(false) }
+        var playing by remember { mutableStateOf(false) }
+        var pos by remember { mutableLongStateOf(start.toLong()) }
+        var dur by remember { mutableLongStateOf(0L) }
+        var ratio by remember { mutableFloatStateOf(16f / 9) }
+        var dragging by remember { mutableStateOf<Float?>(null) }
+        var error by remember { mutableStateOf<String?>(null) }
+        fun seek(ms: Long) {
+            // SEEK_CLOSEST: точно в ту секунду, а не к предыдущему ключевому кадру (он бывает и в 0:00).
+            val to = ms.coerceIn(0, dur.coerceAtLeast(0))
+            player.seekTo(to, MediaPlayer.SEEK_CLOSEST); pos = to
+        }
+        DisposableEffect(Unit) { onDispose { player.release() } }
+        LaunchedEffect(Unit) {
+            player.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(if (kind == VIDEO) AudioAttributes.CONTENT_TYPE_MOVIE else AudioAttributes.CONTENT_TYPE_MUSIC).build())
+            player.setOnVideoSizeChangedListener { _, w, h -> if (w > 0 && h > 0) ratio = w.toFloat() / h }
+            player.setOnCompletionListener { playing = false }
+            player.setOnErrorListener { _, _, _ -> error = "Этот формат не воспроизводится на устройстве"; true }
+            player.setOnPreparedListener { mp ->
+                dur = mp.duration.toLong().coerceAtLeast(0)
+                seek(start.toLong())
+                ready = true
+                if (autoplay) { mp.start(); playing = true }
             }
+            // Открытие идёт по сети: не на главном потоке.
+            runCatching { withContext(Dispatchers.IO) { player.setDataSource(this@ContinueActivity, uri) }; player.prepareAsync() }
+                .onFailure { error = it.message ?: "Не удалось открыть" }
+        }
+        LaunchedEffect(ready) {
+            while (ready) {
+                if (dragging == null) pos = runCatching { player.currentPosition.toLong() }.getOrDefault(pos)
+                kotlinx.coroutines.delay(250)
+            }
+        }
+        fun toggle() {
+            if (!ready) return
+            if (player.isPlaying) { player.pause(); playing = false } else { player.start(); playing = true }
         }
         Column(Modifier.fillMaxSize().background(Color.Black)) {
-            Bar(name, time) {
-                val v = view ?: return@Bar
-                val playing = v.isPlaying
-                v.pause()
-                back(v.currentPosition.toLong(), playing)
+            Bar(name, clock(pos) + " / " + clock(dur)) {
+                val was = ready && player.isPlaying
+                if (was) player.pause()
+                playing = false
+                back(if (ready) player.currentPosition.toLong() else pos, was)
             }
-            AndroidView({ c ->
-                VideoView(c).apply {
-                    val controls = MediaController(c)
-                    controls.setAnchorView(this)
-                    setMediaController(controls)
-                    setOnPreparedListener { seekTo(start); if (autoplay) start() else controls.show(0) }
-                    setOnErrorListener { _, _, _ -> toast("Этот формат не воспроизводится на устройстве"); true }
-                    setVideoURI(uri)
-                    view = this
+            Box(Modifier.weight(1f).fillMaxWidth(), Alignment.Center) {
+                when {
+                    error != null -> Text(error!!, color = Color.White)
+                    kind == VIDEO -> AndroidView({ c ->
+                        TextureView(c).apply {
+                            setOnClickListener { toggle() }
+                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                var surface: Surface? = null
+                                override fun onSurfaceTextureAvailable(t: SurfaceTexture, w: Int, h: Int) {
+                                    surface = Surface(t).also { runCatching { player.setSurface(it) } }
+                                }
+                                override fun onSurfaceTextureSizeChanged(t: SurfaceTexture, w: Int, h: Int) {}
+                                override fun onSurfaceTextureDestroyed(t: SurfaceTexture): Boolean {
+                                    runCatching { player.setSurface(null) }; surface?.release(); surface = null; return true
+                                }
+                                override fun onSurfaceTextureUpdated(t: SurfaceTexture) {}
+                            }
+                        }
+                    }, Modifier.aspectRatio(ratio))
+                    else -> Text("♪", color = Color.White, style = MaterialTheme.typography.displayLarge)
                 }
-            }, Modifier.fillMaxSize().navigationBarsPadding())
+                if (!ready && error == null) CircularProgressIndicator()
+            }
+            Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 4.dp)) {
+                Slider(value = dragging ?: (if (dur > 0) pos.toFloat() / dur else 0f),
+                    onValueChange = { dragging = it },
+                    onValueChangeFinished = { dragging?.let { seek((it * dur).toLong()) }; dragging = null },
+                    enabled = ready && dur > 0)
+                Row(Modifier.fillMaxWidth(), Arrangement.Center, Alignment.CenterVertically) {
+                    TextButton({ seek(pos - 10_000) }, enabled = ready) { Text("−10 с") }
+                    Spacer(Modifier.width(16.dp))
+                    FilledTonalButton(::toggle, enabled = ready) { Text(if (playing) "Пауза" else if (kind == VIDEO) "Смотреть" else "Слушать") }
+                    Spacer(Modifier.width(16.dp))
+                    TextButton({ seek(pos + 10_000) }, enabled = ready) { Text("+10 с") }
+                }
+            }
         }
-        DisposableEffect(Unit) { onDispose { view?.stopPlayback() } }
     }
 }
 
