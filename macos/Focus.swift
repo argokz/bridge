@@ -34,7 +34,7 @@ final class FocusSync {
     private var timer: Timer?
     private(set) var focused: Bool?
     private(set) var denied = false
-    private var warnedShortcut = false
+    private var warned = false
     /// Отправить состояние Mac: кому, включён ли.
     private let send: ([String], Bool) -> Void
     private let notify: (String, String) -> Void
@@ -52,8 +52,9 @@ final class FocusSync {
         if on { devices.insert(fp) } else { devices.remove(fp) }
         UserDefaults.standard.set(Array(devices), forKey: "dndDevices")
         restart()
-        // Новому устройству — текущее состояние сразу; выключенное больше ничего не получит.
-        if on, let f = focused { send(Array(devices), f) }
+        // Ядро запоминает, кому повторять состояние при подключении: обновляем список и при выключении.
+        // Новому устройству — текущее состояние сразу; остальным это не новость.
+        if let f = focused { send(Array(devices), f) }
         changed()
     }
 
@@ -68,6 +69,8 @@ final class FocusSync {
     }
 
     private func poll() {
+        // Пока Команда меняет «Фокус» по просьбе телефона, о результате сообщит она сама.
+        guard running == nil else { return }
         let now = FocusFile.read()
         if (now == nil) != denied {
             denied = now == nil
@@ -80,25 +83,74 @@ final class FocusSync {
         if !first { send(Array(devices), on) }
     }
 
+    /// Команда, которая сейчас выполняется, и что попросили после неё (быстрые переключения сливаются в одно).
+    private var running: Bool?
+    private var next: Bool?
+    private let queue = DispatchQueue(label: "mostik.focus")
+
     /// Телефон включил или выключил «Не беспокоить».
     func remote(_ fp: String, _ on: Bool) {
-        guard devices.contains(fp), on != focused else { return }
+        guard devices.contains(fp) else { return }
+        if running != nil { next = on; return }
+        guard on != focused else { return }
+        run(on)
+    }
+
+    private func run(_ on: Bool) {
+        running = on
         let name = on ? FocusSync.onShortcut : FocusSync.offShortcut
-        DispatchQueue.global(qos: .userInitiated).async {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/shortcuts")
-            p.arguments = ["run", name]
-            p.standardOutput = FileHandle.nullDevice
-            p.standardError = FileHandle.nullDevice
-            let ok = (try? p.run()) != nil && { p.waitUntilExit(); return p.terminationStatus == 0 }()
+        queue.async {
+            let status = shell("/usr/bin/shortcuts", ["run", name])
+            let missing = status != 0 && !(shellOutput("/usr/bin/shortcuts", ["list"]) ?? "").split(separator: "\n").contains { $0 == name }
+            // Что стало на самом деле (если файл читается), а не что просили.
+            let real = FocusFile.read()
             DispatchQueue.main.async {
-                // Состояние Mac считаем новым: опрос не будет отправлять его обратно на телефон.
-                if ok { self.focused = on } else if !self.warnedShortcut {
-                    self.warnedShortcut = true
-                    self.notify("Создайте команду «\(name)»",
-                                "В «Командах» — новая команда с этим названием и действием «Включить/выключить фокус». Тогда «Не беспокоить» телефона будет включаться и на Mac.")
+                self.running = nil
+                if status == 0 {
+                    self.warned = false
+                    self.focused = real ?? on
+                    // Ядру — новое состояние (его повторят при переподключении), другим телефонам — тоже.
+                    // Телефон, который попросил, его уже знает и ничего не сделает.
+                    self.send(Array(self.devices), self.focused!)
+                } else if !self.warned {
+                    self.warned = true
+                    if missing {
+                        self.notify("Создайте команду «\(name)»",
+                                    "В «Командах» — новая команда с этим названием и действием «Включить/выключить фокус». Тогда «Не беспокоить» телефона будет включаться и на Mac.")
+                    } else {
+                        self.notify("Команда «\(name)» не сработала", "Код \(status). Запустите её один раз в «Командах» — macOS может спросить разрешение.")
+                    }
+                }
+                if let n = self.next {
+                    self.next = nil
+                    if n != self.focused { self.run(n) }
                 }
             }
         }
     }
+}
+
+/// Запустить программу и дождаться: код выхода (-1 — не запустилась).
+private func shell(_ path: String, _ args: [String]) -> Int32 {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: path)
+    p.arguments = args
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    guard (try? p.run()) != nil else { return -1 }
+    p.waitUntilExit()
+    return p.terminationStatus
+}
+
+private func shellOutput(_ path: String, _ args: [String]) -> String? {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: path)
+    p.arguments = args
+    let out = Pipe()
+    p.standardOutput = out
+    p.standardError = FileHandle.nullDevice
+    guard (try? p.run()) != nil else { return nil }
+    let data = out.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    return String(data: data, encoding: .utf8)
 }
