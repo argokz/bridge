@@ -219,6 +219,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     var batches: [String: (paths: [String], at: Date)] = [:]
     /// «Отсканировать»: кого и когда попросили — PDF от него в течение 15 минут откроется сам.
     var scans: [String: Date] = [:]
+    var scanWaiters: [String: (token: UUID, done: (String) -> String)] = [:]
 
     override init() {
         let d = UserDefaults.standard
@@ -472,9 +473,20 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         NSWorkspace.shared.open(url)
     }
-    func scan(_ id: String) {
+    /// done — куда деть PDF (папка из Finder, вставка в документ) и где он оказался; без него PDF просто откроется.
+    /// Возвращает метку запроса (по ней ждущий снимает только своё), nil — с этого устройства скан уже ждут.
+    @discardableResult func scan(_ id: String, then done: ((String) -> String)? = nil) -> UUID? {
+        if done != nil, scanWaiters[id] != nil, let at = scans[id], Date().timeIntervalSince(at) < 900 { return nil }
+        let token = UUID()
         scans[id] = Date()
+        // Кнопка «Отсканировать» не отменяет ждущую папку или вставку.
+        if let done = done { scanWaiters[id] = (token, done) }
         send("scan", id)
+        return token
+    }
+    /// Ждущий запрос сдался (истекло время): снять только его.
+    func dropScan(_ id: String, _ token: UUID) {
+        if scanWaiters[id]?.token == token { scanWaiters[id] = nil }
     }
     func fileDone(_ e: Object, _ source: String, _ name: String) {
         if let id = e["id"] as? Int { transfers[id] = nil }
@@ -485,16 +497,25 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
             return
         }
         let path = e["path"] as? String
-        if let path = path { send(incoming ? "received-file" : "sent-file", source, path) }
-        guard incoming, let path = path else {
+        if let path = path, !incoming { send("sent-file", source, path) }
+        guard incoming, var path = path else {
             notify("Отправлено · \(name)", file)
             return
         }
         // Ответ на «Отсканировать» — открыть сразу.
-        if path.lowercased().hasSuffix(".pdf"), let at = scans[source], Date().timeIntervalSince(at) < 900 {
+        // Скан с телефона называется «Скан ГГГГ-ММ-ДД ЧЧ.ММ.pdf»: другой PDF от того же устройства — не он.
+        let fileName = (path as NSString).lastPathComponent
+        if path.lowercased().hasSuffix(".pdf"), fileName.hasPrefix("Скан "), let at = scans[source], Date().timeIntervalSince(at) < 900 {
             scans[source] = nil
-            NSWorkspace.shared.open(URL(fileURLWithPath: path))
+            if let waiter = scanWaiters.removeValue(forKey: source) {
+                // Ждущий мог перенести файл (в папку из Finder): дальше — новый путь.
+                path = waiter.done(path)
+            } else {
+                NSWorkspace.shared.open(URL(fileURLWithPath: path))
+            }
         }
+        // В историю — там, где файл лежит теперь.
+        send("received-file", source, path)
         let photo = path.hasPrefix(albumsDir.path + "/")
         if photo { photosVersion += 1 }
         received(source, name, path, photo: photo)

@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import PDFKit
 import SwiftUI
 
 // «Мостик» для macOS: окно (Views.swift), меню в строке меню и служба mostik-host (Model.swift).
@@ -209,6 +210,102 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
         else { error.pointee = "Не удалось прочитать текст или файлы" as NSString; return }
         chooseTarget()
     }
+    // MARK: Скан с телефона в папку или документ
+
+    /// Устройство со сканером: быстрый получатель, единственное на связи или выбор.
+    func scanDevice() -> Device? {
+        let able = model.paired.filter { $0.connected && $0.scan }
+        if let q = model.quickTarget, able.contains(q) { return q }
+        if able.count == 1 { return able[0] }
+        guard !able.isEmpty else {
+            model.notify("Мостик", "Нет устройства со сканером на связи")
+            return nil
+        }
+        let a = NSAlert()
+        a.messageText = "Каким устройством отсканировать?"
+        let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 320, height: 28))
+        for d in able { picker.addItem(withTitle: d.label) }
+        a.accessoryView = picker
+        a.addButton(withTitle: "Отсканировать")
+        a.addButton(withTitle: "Отмена")
+        NSApp.activate(ignoringOtherApps: true)
+        return a.runModal() == .alertFirstButtonReturn ? able[picker.indexOfSelectedItem] : nil
+    }
+
+    /// Finder → Службы → «Отсканировать на телефоне сюда»: PDF ляжет в выбранную папку (или рядом с файлом).
+    @objc func scanHere(_ board: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        guard let url = (board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL])?.first else {
+            error.pointee = "Выберите папку или файл в Finder" as NSString
+            return
+        }
+        var dir: ObjCBool = false
+        FileManager.default.fileExists(atPath: url.path, isDirectory: &dir)
+        let folder = dir.boolValue ? url : url.deletingLastPathComponent()
+        guard FileManager.default.isWritableFile(atPath: folder.path) else {
+            error.pointee = "В эту папку нельзя записать" as NSString
+            return
+        }
+        guard let d = scanDevice() else { return }
+        let token = model.scan(d.id) { [weak self] path in
+            let from = URL(fileURLWithPath: path)
+            var to = folder.appendingPathComponent(from.lastPathComponent)
+            var n = 2
+            while FileManager.default.fileExists(atPath: to.path) {
+                to = folder.appendingPathComponent("\(from.deletingPathExtension().lastPathComponent) \(n).\(from.pathExtension)")
+                n += 1
+            }
+            do {
+                try FileManager.default.moveItem(at: from, to: to)
+                NSWorkspace.shared.activateFileViewerSelecting([to])
+                return to.path
+            } catch {
+                self?.model.notify("Скан не перенесён в папку", "\(error.localizedDescription). Он в папке приёма.")
+                NSWorkspace.shared.activateFileViewerSelecting([from])
+                return path
+            }
+        }
+        guard token != nil else {
+            error.pointee = "С этого устройства скан уже ждут" as NSString
+            return
+        }
+        model.notify("Снимите документ на «\(d.name)»", "PDF появится в папке «\(folder.lastPathComponent)»")
+    }
+
+    /// Службы → «Вставить скан с телефона»: документ ждёт, пока телефон пришлёт PDF (до 5 минут), и вставляет его.
+    @objc func insertScan(_ board: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        // Программа ждёт ответа 300 с с момента вызова — считаем от него (выбор устройства тоже в счёт).
+        let start = Date()
+        guard let d = scanDevice() else {
+            error.pointee = "Нет устройства со сканером" as NSString
+            return
+        }
+        var result: String?
+        var waiting = true
+        guard let token = model.scan(d.id, then: { path in
+            result = path
+            waiting = false
+            return path
+        }) else {
+            error.pointee = "С этого устройства скан уже ждут" as NSString
+            return
+        }
+        model.notify("Снимите документ на «\(d.name)»", "Скан вставится туда, где стоит курсор")
+        // Служба должна ответить сразу, поэтому ждём здесь, не останавливая «Мостик» (события идут дальше).
+        let deadline = start.addingTimeInterval(280)
+        while waiting && Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.2))
+        }
+        guard let path = result, let pdf = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+            model.dropScan(d.id, token)
+            error.pointee = "Скан не пришёл" as NSString
+            return
+        }
+        board.clearContents()
+        board.setData(pdf, forType: .pdf)
+        // Для программ, которые вставляют только картинки: первая страница в 200 dpi (а не 72 — мелкий текст читается).
+        if let tiff = firstPageImage(pdf) { board.setData(tiff, forType: .tiff) }
+    }
+
     func chooseTarget() {
         guard !pendingFiles.isEmpty || pendingText != nil else { return }
         let available = model.paired.filter { pendingText == nil || $0.connected }
@@ -358,6 +455,27 @@ func mainMenu() -> NSMenu {
                                   ("Закрыть", #selector(NSWindow.performClose(_:)), "w")])
     NSApp.windowsMenu = window
     return main
+}
+
+/// Первая страница PDF картинкой 200 dpi.
+func firstPageImage(_ pdf: Data) -> Data? {
+    // Документ держим до конца: страница ссылается на него слабо.
+    guard let doc = PDFDocument(data: pdf), let page = doc.page(at: 0) else { return nil }
+    defer { withExtendedLifetime(doc) {} }
+    let box = page.bounds(for: .mediaBox)
+    let scale: CGFloat = 200 / 72
+    guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(box.width * scale), pixelsHigh: Int(box.height * scale),
+                                     bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                     colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+          let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = ctx
+    NSColor.white.setFill()
+    NSRect(x: 0, y: 0, width: rep.pixelsWide, height: rep.pixelsHigh).fill()
+    ctx.cgContext.scaleBy(x: scale, y: scale)
+    page.draw(with: .mediaBox, to: ctx.cgContext)
+    NSGraphicsContext.restoreGraphicsState()
+    return rep.tiffRepresentation
 }
 
 final class Action: NSObject {
