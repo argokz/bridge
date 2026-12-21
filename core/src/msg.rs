@@ -174,6 +174,49 @@ pub enum Msg {
     Active {
         active: bool,
     },
+    /// 13: что играет на устройстве (пустой app — ничего). art — обложка (JPEG/PNG до MAX_ART),
+    /// пустая — та же, что была у этого трека.
+    Media {
+        app: String,
+        title: String,
+        artist: String,
+        album: String,
+        duration_ms: u64,
+        position_ms: u64,
+        playing: bool,
+        art: Vec<u8>,
+    },
+    /// 13: управление плеером устройства (media::PLAY_PAUSE …); position_ms — для SEEK.
+    MediaControl { action: u8, position_ms: u64 },
+    /// 13: звонок на устройстве: call::IDLE (закончился), RINGING, OFFHOOK.
+    Call { state: u8, number: String, name: String },
+    /// 13: ответ на звонок с компьютера: call::REJECT, SILENCE, ANSWER.
+    CallControl { action: u8 },
+    /// 13: «Не беспокоить» у отправителя включили или выключили.
+    Dnd { on: bool },
+}
+
+/// Наибольшая обложка трека.
+pub const MAX_ART: usize = 256 << 10;
+
+/// Управление плеером (Msg::MediaControl).
+pub mod media {
+    pub const PLAY_PAUSE: u8 = 0;
+    pub const PLAY: u8 = 1;
+    pub const PAUSE: u8 = 2;
+    pub const NEXT: u8 = 3;
+    pub const PREVIOUS: u8 = 4;
+    pub const SEEK: u8 = 5;
+}
+
+/// Звонки (Msg::Call и Msg::CallControl).
+pub mod call {
+    pub const IDLE: u8 = 0;
+    pub const RINGING: u8 = 1;
+    pub const OFFHOOK: u8 = 2;
+    pub const REJECT: u8 = 0;
+    pub const SILENCE: u8 = 1;
+    pub const ANSWER: u8 = 2;
 }
 
 impl Msg {

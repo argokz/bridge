@@ -739,6 +739,8 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
                 .await;
             }
         }
+        // mostik/13 (музыка, звонки, «Не беспокоить» телефона) пока показывает только Mac.
+        Event::Media { .. } | Event::MediaControl { .. } | Event::Call { .. } | Event::CallControl { .. } | Event::Dnd { .. } => {}
         // Эти события адресованы телефону.
         Event::NotifAction { .. }
         | Event::NotifReply { .. }

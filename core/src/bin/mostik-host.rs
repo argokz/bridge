@@ -61,6 +61,21 @@ impl Events for Output {
                 json!({"continue_back":{"kind":kind,"path":path,"position":position,"playing":playing}})
             }
             Event::ContinueTaken { path, .. } => json!({"continue_taken":path}),
+            // mostik/13: что играет на телефоне (обложка — во временном файле: JSON с картинкой тяжёл), звонок, «Не беспокоить».
+            Event::Media { app, title, artist, album, duration_ms, position_ms, playing, art } => {
+                let art = if art.is_empty() {
+                    String::new()
+                } else {
+                    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let path = std::env::temp_dir().join(format!("mostik-art-{}-{n}", std::process::id()));
+                    std::fs::write(&path, &art).map(|_| path.to_string_lossy().into_owned()).unwrap_or_default()
+                };
+                json!({"media":{"app":app,"title":title,"artist":artist,"album":album,"duration_ms":duration_ms,
+                                "position_ms":position_ms,"playing":playing,"art":art}})
+            }
+            Event::Call { state, number, name } => json!({"call":{"state":state,"number":number,"name":name}}),
+            Event::Dnd { on } => json!({"dnd":on}),
             _ => return,
         };
         println!("{}", json!({"from":source,"event":event}));
@@ -178,6 +193,17 @@ fn command(node: &Node, dav: Option<&dav::Gateway>, v: Value) -> Result<bool> {
         "continue-offer" => {
             let num = |k: &str| v[k].as_u64().unwrap_or(0);
             node.continue_offer(num("kind").min(3) as u8, value, field("title"), num("position"), v["playing"] == true);
+            true
+        }
+        // mostik/13: управление плеером и звонком телефона, «Не беспокоить» Mac.
+        // Медиаклавиша, нажатая, пока телефон уходит со связи, — не повод для ошибки на экране.
+        "media-control" => {
+            let _ = node.media_control(id, field("action").parse()?, v["position"].as_u64().unwrap_or(0));
+            true
+        }
+        "call-control" => node.call_control(id, field("action").parse()?),
+        "dnd" => {
+            node.set_dnd(value == "yes");
             true
         }
         "audio-stop" => {
