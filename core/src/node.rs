@@ -135,7 +135,8 @@ impl Node {
 struct PhoneState {
     /// Что играет, когда отправлено и кому можно.
     media: Option<(Msg, std::time::Instant, std::collections::HashSet<String>)>,
-    call: Option<Msg>,
+    /// Идущий звонок и кому можно о нём знать.
+    call: Option<(Msg, std::collections::HashSet<String>)>,
     dnd: Option<bool>,
 }
 fn valid_id(id: &str) -> bool {
@@ -1195,16 +1196,17 @@ impl Node {
     pub fn media_control(&self, fp: String, action: u8, position_ms: u64) -> bool {
         action <= msg::media::SEEK && self.to_phone_peers(Msg::MediaControl { action, position_ms }, |f| f == fp) > 0
     }
-    /// Устройство: состояние звонка (msg::call::IDLE, RINGING, OFFHOOK).
-    pub fn call_update(&self, state: u8, number: String, name: String) -> u32 {
+    /// Устройство: состояние звонка (msg::call::IDLE, RINGING, OFFHOOK) — только соседям из `to`.
+    pub fn call_update(&self, to: Vec<String>, state: u8, number: String, name: String) -> u32 {
         if state > msg::call::OFFHOOK {
             return 0;
         }
         let m = Msg::Call { state, number: number.chars().take(64).collect(), name: label(&name) };
+        let to: std::collections::HashSet<String> = to.into_iter().collect();
         let mut st = self.h.phone_state.lock().unwrap();
         // Закончившийся звонок новым соседям не нужен.
-        st.call = (state != msg::call::IDLE).then(|| m.clone());
-        self.to_phone_peers(m, |_| true)
+        st.call = (state != msg::call::IDLE).then(|| (m.clone(), to.clone()));
+        self.to_phone_peers(m, |fp| to.contains(fp))
     }
     /// Компьютер: ответ на звонок (msg::call::REJECT, SILENCE, ANSWER).
     pub fn call_control(&self, fp: String, action: u8) -> bool {
@@ -1705,9 +1707,11 @@ async fn session(
                 l.send(m);
             }
         }
-        if let Some(m) = &st.call {
-            l.send(m.clone());
-        }
+        // Звонка нет (или этому соседу о нём знать нельзя) — так и говорим: сосед мог пропустить конец звонка.
+        match &st.call {
+            Some((m, to)) if to.contains(&l.fp) => l.send(m.clone()),
+            _ => l.send(Msg::Call { state: msg::call::IDLE, number: String::new(), name: String::new() }),
+        };
         if let Some(on) = st.dnd {
             l.send(Msg::Dnd { on });
         }

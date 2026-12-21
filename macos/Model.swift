@@ -230,6 +230,8 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     var batches: [String: (paths: [String], at: Date)] = [:]
     /// «Отсканировать»: кого и когда попросили — PDF от него в течение 15 минут откроется сам.
     var scans: [String: Date] = [:]
+    /// Звонящие телефоны: устройство → [номер, имя] (повтор того же звонка не звонит заново).
+    var ringing: [String: [String]] = [:]
     var scanWaiters: [String: (token: UUID, done: (String) -> String)] = [:]
 
     override init() {
@@ -396,6 +398,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         if let n = e["notif"] as? Object { phoneNotif(n, source, name); return }
         if let packet = e["edge"] as? String { edges.reply(source, packet); return }
         if let media = e["media"] as? Object { nowPlaying.update(device: source, media); return }
+        if let call = e["call"] as? Object { phoneCall(source, name, call); return }
         if let opened = e["continue_taken"] as? String { cont.taken(opened); return }
         if let b = e["continue_back"] as? Object {
             MacContinue.openBack(kind: (b["kind"] as? NSNumber)?.intValue ?? 0, path: b["path"] as? String ?? "",
@@ -444,6 +447,12 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         updateEdges()
         watchBattery()
         nowPlaying.keep(online)
+        // Телефон ушёл со связи (или его забыли) посреди звонка — уведомление «Звонит» больше не к месту.
+        let gone = ringing.keys.filter { !online.contains($0) }
+        if !gone.isEmpty {
+            gone.forEach { ringing[$0] = nil }
+            notices.removeDeliveredNotifications(withIdentifiers: gone.map { "call/" + $0 })
+        }
         updateAway()
         // Расширению — только когда список устройств для него изменился.
         let forBrowser = browserDevices as NSDictionary
@@ -571,6 +580,11 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
             UNNotificationAction(identifier: "open", title: "Открыть", options: [.foreground]),
             UNNotificationAction(identifier: "copy", title: "Копировать", options: []),
             UNNotificationAction(identifier: "photos", title: "Все фото", options: [.foreground]),
+        ], intentIdentifiers: [], options: [])
+        // Входящий звонок на телефоне (mostik/13).
+        categories["call"] = UNNotificationCategory(identifier: "call", actions: [
+            UNNotificationAction(identifier: "call-reject", title: "Отклонить", options: [.destructive]),
+            UNNotificationAction(identifier: "call-answer", title: "Ответить на телефоне", options: []),
         ], intentIdentifiers: [], options: [])
         notices.setNotificationCategories(Set(categories.values))
     }
@@ -757,6 +771,12 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
             batches = batches.filter { $0.value.paths != paths }
             return
         }
+        if let phone = info["call"] as? String {
+            // msg::call: 0 — отклонить, 2 — ответить.
+            if action == "call-reject" { sendWith("call-control", phone, "", ["action": "0"]) }
+            if action == "call-answer" { sendWith("call-control", phone, "", ["action": "2"]) }
+            return
+        }
         guard let source = info["source"] as? String, let key = info["key"] as? String else { return }
         if action == UNNotificationDismissActionIdentifier {
             phoneNotifs[source + "/" + key] = nil
@@ -879,5 +899,35 @@ extension Model {
         } catch {
             notify("\(name(fp)): звук не включён", error.localizedDescription)
         }
+    }
+}
+
+// MARK: - Звонки телефона (mostik/13)
+
+extension Model {
+    /// Звонит — уведомление с «Отклонить» и «Ответить на телефоне»; взяли трубку или звонок кончился — убираем.
+    func phoneCall(_ fp: String, _ device: String, _ c: Object) {
+        let id = "call/" + fp
+        let state = (c["state"] as? NSNumber)?.intValue ?? 0
+        guard state == 1 else {
+            ringing[fp] = nil
+            notices.removeDeliveredNotifications(withIdentifiers: [id])
+            notices.removePendingNotificationRequests(withIdentifiers: [id])
+            return
+        }
+        let name = c["name"] as? String ?? ""
+        let number = c["number"] as? String ?? ""
+        // Тот же звонок пришёл ещё раз (переподключение, смена настроек) — не звоним заново.
+        if let was = ringing[fp], was == [number, name] { return }
+        let first = ringing[fp] == nil
+        ringing[fp] = [number, name]
+        let content = UNMutableNotificationContent()
+        content.title = "Звонит " + (name.isEmpty ? (number.isEmpty ? "неизвестный номер" : number) : name)
+        content.body = (name.isEmpty || number.isEmpty ? "" : number + " · ") + "на «\(device)»"
+        content.categoryIdentifier = "call"
+        content.userInfo = ["call": fp]
+        content.sound = first ? .default : nil
+        if #available(macOS 12, *) { content.interruptionLevel = .timeSensitive }
+        notices.add(UNNotificationRequest(identifier: id, content: content, trigger: nil), withCompletionHandler: nil)
     }
 }

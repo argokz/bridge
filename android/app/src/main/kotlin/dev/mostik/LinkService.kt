@@ -219,6 +219,8 @@ class LinkService : Service() {
             is Event.Continue -> if (!e.back && e.token != ContinueActivity.showing &&
                 (allowed(id, "handoff") || e.kind.toInt() == 0)) offerContinue(id, sender, e)
             is Event.ContinueTaken -> {}
+            // «Отклонить» или «Ответить» с компьютера — только если звонки ему разрешены.
+            is Event.CallControl -> if (Core.device(id)?.paired == true && allowed(id, "calls")) NotifService.call(e.action.toInt())
             // Кнопки и медиаклавиши компьютера → плеер телефона (только от сопряжённого).
             is Event.MediaControl -> if (Core.device(id)?.paired == true && allowed(id, "media")) withContext(Dispatchers.Main) {
                 MediaShare.control(e.action.toInt(), e.positionMs.toLong())

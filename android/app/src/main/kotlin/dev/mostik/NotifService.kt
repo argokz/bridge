@@ -17,14 +17,17 @@ class NotifService : NotificationListenerService() {
         fun dismiss(key: String) { inst?.let { s -> s.scope.launch { if (s.find(key) != null) s.cancelNotification(key) } } }
         fun action(key: String, i: Int) { inst?.perform(key, i, null) }
         fun reply(key: String, i: Int, text: String) { inst?.perform(key, i, text) }
+        /** Звонок: ответ с компьютера и смена переключателя «Звонки на компьютере». */
+        fun call(action: Int) { inst?.let { s -> s.scope.launch { CallShare.control(s, action) } } }
+        fun callsChanged(id: String) { inst?.let { s -> s.scope.launch { CallShare.changed(s, id) } } }
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val pending = mutableMapOf<String, Job>()
     private val sent = mutableMapOf<String, MutableMap<String, Int>>()
 
     // Доступ к уведомлениям даёт и доступ к плеерам: «Сейчас играет» для компьютера (MediaShare).
-    override fun onListenerConnected() { inst = this; sync(); MediaShare.start(this) }
-    override fun onListenerDisconnected() { inst = null; MediaShare.stop() }
+    override fun onListenerConnected() { inst = this; sync(); MediaShare.start(this); CallShare.resync(this) }
+    override fun onListenerDisconnected() { inst = null; MediaShare.stop(); CallShare.reset(this) }
     override fun onDestroy() { if (inst === this) inst = null; MediaShare.stop(); scope.cancel(); super.onDestroy() }
 
     private fun find(key: String) = runCatching { getActiveNotifications(arrayOf(key)).firstOrNull() }.getOrNull()
@@ -43,6 +46,7 @@ class NotifService : NotificationListenerService() {
         }
     }
     override fun onNotificationPosted(sbn: StatusBarNotification) {
+        CallShare.posted(this, sbn)
         pending.remove(sbn.key)?.cancel()
         val pkg = sbn.packageName
         if (pkg != packageName && pkg !in Core.apps.value && pkg !in setOf("android", "com.android.systemui")) {
@@ -64,7 +68,10 @@ class NotifService : NotificationListenerService() {
         pending.remove(key)?.cancel()
         sent.forEach { (id, cache) -> if (cache.remove(key) != null) Core.node?.notifRemove(id, key) }
     }
-    override fun onNotificationRemoved(sbn: StatusBarNotification) = remove(sbn.key)
+    override fun onNotificationRemoved(sbn: StatusBarNotification) {
+        CallShare.removed(this, sbn)
+        remove(sbn.key)
+    }
     private fun sync() {
         val node = Core.node ?: return
         val active = runCatching { activeNotifications }.getOrNull() ?: return
