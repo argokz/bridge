@@ -98,6 +98,30 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     @Published var batteryInBar: Bool { didSet { UserDefaults.standard.set(batteryInBar, forKey: "batteryInBar") } }
     @Published var batteryWarn: Bool { didSet { UserDefaults.standard.set(batteryWarn, forKey: "batteryWarn") } }
     @Published var loginItem = LoginItem.enabled
+    /// Блокировать Mac, когда это устройство ушло со связи ("" — выключено), и через сколько секунд.
+    @Published var awayDevice: String { didSet { UserDefaults.standard.set(awayDevice, forKey: "awayDevice"); updateAway() } }
+    @Published var awayDelay: Int { didSet { UserDefaults.standard.set(awayDelay, forKey: "awayDelay"); updateAway() } }
+    lazy var away: AwayLock = {
+        let a = AwayLock { [weak self] name, ok in
+            if ok { self?.notify("Mac заблокирован", "«\(name)» ушёл со связи. Выключить — настройки «Мостика» → Mac.") }
+            else { self?.notify("Mac не заблокирован", "«\(name)» ушёл со связи, но экран только погас: включите «Запрашивать пароль сразу» в настройках экрана блокировки.") }
+        }
+        // Открыт экран устройства, второй экран или мышь на нём — оно рядом, даже если связь моргнула.
+        a.busy = { [weak self] id in
+            guard let self = self else { return false }
+            return self.screens[id] != nil || self.desks[id] != nil || self.edgeActive == id
+        }
+        return a
+    }()
+    func updateAway() {
+        // Забытое устройство — выключаем, а не прячем выбор.
+        let d = awayDevice.isEmpty ? nil : device(awayDevice).flatMap { $0.paired ? $0 : nil }
+        if d == nil && !awayDevice.isEmpty && hostReady {
+            awayDevice = ""
+            return
+        }
+        away.update(d, delay: TimeInterval(awayDelay))
+    }
     /// Сочетания, занятые другими программами (видны в настройках).
     @Published var hotkeysBusy: [String] = []
     /// Устройства, о низком заряде которых уже предупредили.
@@ -189,6 +213,8 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         edgeOn = d.object(forKey: "edgeOn") as? Bool ?? true
         continueOn = d.object(forKey: "continueOn") as? Bool ?? true
         hotkeysOn = d.object(forKey: "hotkeysOn") as? Bool ?? true
+        awayDevice = d.string(forKey: "awayDevice") ?? ""
+        awayDelay = d.object(forKey: "awayDelay") as? Int ?? 60
         batteryInBar = d.object(forKey: "batteryInBar") as? Bool ?? true
         batteryWarn = d.object(forKey: "batteryWarn") as? Bool ?? true
         presenceOff = Set(d.stringArray(forKey: "presenceOff") ?? [])
@@ -389,6 +415,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         desk.keep(online)
         updateEdges()
         watchBattery()
+        updateAway()
         // Расширению — только когда список устройств для него изменился.
         let forBrowser = browserDevices as NSDictionary
         if forBrowser != browserSent {

@@ -683,6 +683,24 @@ struct SettingsPage: View {
                     if let error = LoginItem.set(on) { m.notify("Автозапуск", error) }
                     m.loginItem = LoginItem.enabled
                 }
+                Row(title: "Блокировать Mac, когда уходите с устройством",
+                    subtitle: "Устройство пропало со связи и не вернулось — Mac блокируется. Заметить уход сеть может до 2 минут — плюс к задержке. Не блокирует, если за Mac работают или смотрят видео.") {
+                    Picker("", selection: $m.awayDevice) {
+                        Text("Выключено").tag("")
+                        ForEach(m.paired) { Text($0.name).tag($0.id) }
+                    }
+                    .labelsHidden()
+                    .frame(width: 160)
+                    Picker("", selection: $m.awayDelay) {
+                        Text("через 30 с").tag(30)
+                        Text("через 1 мин").tag(60)
+                        Text("через 3 мин").tag(180)
+                        Text("через 5 мин").tag(300)
+                    }
+                    .labelsHidden()
+                    .frame(width: 120)
+                    .disabled(m.awayDevice.isEmpty)
+                }
                 SwitchRow(title: "Горячие клавиши",
                           subtitle: Hotkeys.keys.map(\.title).joined(separator: "\n")
                             + (m.hotkeysBusy.isEmpty ? "" : "\nЗаняты другой программой: " + m.hotkeysBusy.map { String($0.prefix(3)) }.joined(separator: ", ")),
