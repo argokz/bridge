@@ -18,7 +18,8 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
         if let button = item.button {
             button.image = bridgeGlyph()
             button.imagePosition = .imageLeading
-            button.toolTip = "Мостик"
+            button.toolTip = "Мостик · бросьте сюда файлы, чтобы отправить"
+            button.addSubview(StatusDropView(button: button) { [weak self] in self?.quickSend($0) })
         }
         let menu = NSMenu()
         menu.delegate = self
@@ -28,16 +29,77 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
         model.onShowPhotos = { [weak self] in self?.show(.photos) }
         model.onShowWindow = { [weak self] in self?.show(.devices) }
         model.start()
-        // Число устройств на связи — рядом со значком; там же ждущие отправки файлы.
-        model.$devices.receive(on: RunLoop.main).sink { [weak self] list in
+        // Рядом со значком — заряд быстрого устройства или число устройств на связи; там же ждущие отправки файлы.
+        model.$devices.combineLatest(model.$batteryInBar).receive(on: RunLoop.main).sink { [weak self] list, battery in
             guard let self = self else { return }
-            let count = list.filter(\.connected).count
-            self.item.button?.title = count > 0 ? " \(count)" : ""
+            let count = list.filter { $0.paired && $0.connected }.count
+            self.item.button?.title = self.barTitle(count: count, battery: battery)
             if count > 0 && (!self.pendingFiles.isEmpty || self.pendingText != nil) { self.chooseTarget() }
+        }.store(in: &subscriptions)
+        model.$hotkeysOn.receive(on: RunLoop.main).sink { [weak self] on in
+            guard let self = self else { return }
+            self.hotkeys.setEnabled(on)
+            if on && !self.hotkeys.busy.isEmpty {
+                self.model.notify("Сочетания заняты другой программой", self.hotkeys.busy.joined(separator: "\n"))
+            }
         }.store(in: &subscriptions)
         show(.devices)
     }
     var subscriptions: Set<AnyCancellable> = []
+    lazy var hotkeys = Hotkeys { [weak self] in self?.hotkey($0) }
+
+    /// « 52%» у быстрого устройства (⚡ — заряжается); иначе число устройств на связи.
+    func barTitle(count: Int, battery: Bool) -> String {
+        if battery, let d = model.quickTarget, d.battery >= 0 {
+            return " \(d.battery)%" + (d.charging ? "⚡︎" : "")
+        }
+        return count > 0 ? " \(count)" : ""
+    }
+
+    /// Файлы на значок или ⌃⌥S: быстрому устройству сразу, иначе — выбор получателя.
+    func quickSend(_ paths: [String]) {
+        guard !paths.isEmpty else { return }
+        if let d = model.quickTarget {
+            model.sendFiles(d.id, paths)
+            model.notify("Отправляю на «\(d.name)»", paths.count == 1 ? (paths[0] as NSString).lastPathComponent : "Файлов: \(paths.count)")
+        } else {
+            pendingFiles.append(contentsOf: paths)
+            chooseTarget()
+        }
+    }
+
+    func hotkey(_ id: UInt32) {
+        let target = model.quickTarget
+        switch id {
+        case 1:
+            if let d = target {
+                model.clipboard(d.id)
+                model.notify("Буфер → «\(d.name)»", "")
+            } else if let text = NSPasteboard.general.string(forType: .string) {
+                pendingText = text
+                chooseTarget()
+            } else {
+                model.notify("Мостик", "Нет устройства на связи")
+            }
+        case 2:
+            guard let d = target else {
+                model.notify("Мостик", model.paired.contains(where: \.connected)
+                    ? "Отметьте устройство избранным (★), чтобы ⌃⌥V знало, у кого забрать буфер" : "Нет устройства на связи")
+                return
+            }
+            model.send("request", d.id)
+            model.notify("Буфер «\(d.name)»", "Подтвердите передачу на устройстве — текст появится в буфере Mac")
+        case 3:
+            DispatchQueue.global(qos: .userInitiated).async {
+                let paths = finderSelection()
+                DispatchQueue.main.async {
+                    if paths.isEmpty { self.model.notify("Мостик", "Выделите файлы в Finder") } else { self.quickSend(paths) }
+                }
+            }
+        default:
+            break
+        }
+    }
 
     func applicationWillTerminate(_ notification: Notification) { model.stop() }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

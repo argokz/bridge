@@ -93,6 +93,13 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     @Published var screens: [String: ScreenState] = [:]
     lazy var screen = Screens(changed: { [weak self] in self?.screens = $0 },
                               notify: { [weak self] in self?.notify($0, $1) })
+    /// Удобства Mac: горячие клавиши, заряд в строке меню, предупреждение о низком заряде, автозапуск.
+    @Published var hotkeysOn: Bool { didSet { UserDefaults.standard.set(hotkeysOn, forKey: "hotkeysOn") } }
+    @Published var batteryInBar: Bool { didSet { UserDefaults.standard.set(batteryInBar, forKey: "batteryInBar") } }
+    @Published var batteryWarn: Bool { didSet { UserDefaults.standard.set(batteryWarn, forKey: "batteryWarn") } }
+    @Published var loginItem = LoginItem.enabled
+    /// Устройства, о низком заряде которых уже предупредили.
+    var lowBattery: Set<String> = []
     /// «Продолжить на устройстве»: открытые PDF, видео и музыка предлагаются устройствам.
     @Published var continueOn: Bool {
         didSet { UserDefaults.standard.set(continueOn, forKey: "continueOn"); cont.setEnabled(continueOn) }
@@ -179,6 +186,9 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         edgeSides = d.dictionary(forKey: "edgeSides") as? [String: String] ?? [:]
         edgeOn = d.object(forKey: "edgeOn") as? Bool ?? true
         continueOn = d.object(forKey: "continueOn") as? Bool ?? true
+        hotkeysOn = d.object(forKey: "hotkeysOn") as? Bool ?? true
+        batteryInBar = d.object(forKey: "batteryInBar") as? Bool ?? true
+        batteryWarn = d.object(forKey: "batteryWarn") as? Bool ?? true
         presenceOff = Set(d.stringArray(forKey: "presenceOff") ?? [])
         if let data = d.data(forKey: "sharedFolders"), let list = try? JSONDecoder().decode([SharedFolder].self, from: data) {
             sharedFolders = list
@@ -376,6 +386,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         let online = Set(devices.filter(\.connected).map(\.id))
         desk.keep(online)
         updateEdges()
+        watchBattery()
         // Расширению — только когда список устройств для него изменился.
         let forBrowser = browserDevices as NSDictionary
         if forBrowser != browserSent {

@@ -666,6 +666,20 @@ struct SettingsPage: View {
                     }
                 }
             }
+            Card(title: "Mac", subtitle: "Быстрый получатель — избранное устройство на связи (★), иначе единственное на связи. Без него появится выбор.") {
+                SwitchRow(title: "Открывать «Мостик» при входе в систему",
+                          subtitle: LoginItem.supported ? "Служба и значок в строке меню запускаются сами" : "Нужна macOS 13 или новее",
+                          isOn: m.loginItem) { on in
+                    if let error = LoginItem.set(on) { m.notify("Автозапуск", error) }
+                    m.loginItem = LoginItem.enabled
+                }
+                SwitchRow(title: "Горячие клавиши",
+                          subtitle: Hotkeys.keys.map(\.title).joined(separator: "\n"), isOn: m.hotkeysOn) { m.hotkeysOn = $0 }
+                SwitchRow(title: "Заряд устройства в строке меню",
+                          subtitle: "Процент быстрого получателя рядом со значком; файлы, брошенные на значок, уходят ему", isOn: m.batteryInBar) { m.batteryInBar = $0 }
+                SwitchRow(title: "Предупреждать о низком заряде",
+                          subtitle: "Уведомление, когда у устройства 15 % и оно не заряжается", last: true, isOn: m.batteryWarn) { m.batteryWarn = $0 }
+            }
             Card(title: "Продолжить на устройстве") {
                 SwitchRow(title: "Предлагать открытые PDF, видео и музыку",
                           subtitle: "Просмотр, Skim, QuickTime и VLC: устройство откроет файл с той же страницы или секунды, а вернёт — сюда. macOS один раз спросит разрешение управлять этими программами.",
