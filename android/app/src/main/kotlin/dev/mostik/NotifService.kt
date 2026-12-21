@@ -26,8 +26,8 @@ class NotifService : NotificationListenerService() {
     private val sent = mutableMapOf<String, MutableMap<String, Int>>()
 
     // Доступ к уведомлениям даёт и доступ к плеерам: «Сейчас играет» для компьютера (MediaShare).
-    override fun onListenerConnected() { inst = this; sync(); MediaShare.start(this) }
-    override fun onListenerDisconnected() { inst = null; MediaShare.stop() }
+    override fun onListenerConnected() { inst = this; sync(); MediaShare.start(this); CallShare.resync(this) }
+    override fun onListenerDisconnected() { inst = null; MediaShare.stop(); CallShare.reset(this) }
     override fun onDestroy() { if (inst === this) inst = null; MediaShare.stop(); scope.cancel(); super.onDestroy() }
 
     private fun find(key: String) = runCatching { getActiveNotifications(arrayOf(key)).firstOrNull() }.getOrNull()

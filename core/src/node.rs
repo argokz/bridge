@@ -1707,11 +1707,11 @@ async fn session(
                 l.send(m);
             }
         }
-        if let Some((m, to)) = &st.call {
-            if to.contains(&l.fp) {
-                l.send(m.clone());
-            }
-        }
+        // Звонка нет (или этому соседу о нём знать нельзя) — так и говорим: сосед мог пропустить конец звонка.
+        match &st.call {
+            Some((m, to)) if to.contains(&l.fp) => l.send(m.clone()),
+            _ => l.send(Msg::Call { state: msg::call::IDLE, number: String::new(), name: String::new() }),
+        };
         if let Some(on) = st.dnd {
             l.send(Msg::Dnd { on });
         }

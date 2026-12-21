@@ -230,6 +230,8 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     var batches: [String: (paths: [String], at: Date)] = [:]
     /// «Отсканировать»: кого и когда попросили — PDF от него в течение 15 минут откроется сам.
     var scans: [String: Date] = [:]
+    /// Звонящие телефоны: устройство → [номер, имя] (повтор того же звонка не звонит заново).
+    var ringing: [String: [String]] = [:]
     var scanWaiters: [String: (token: UUID, done: (String) -> String)] = [:]
 
     override init() {
@@ -445,9 +447,12 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         updateEdges()
         watchBattery()
         nowPlaying.keep(online)
-        // Телефон ушёл со связи посреди звонка — уведомление «Звонит» больше не к месту.
-        let gone = devices.filter { $0.paired && !$0.connected }.map { "call/" + $0.id }
-        if !gone.isEmpty { notices.removeDeliveredNotifications(withIdentifiers: gone) }
+        // Телефон ушёл со связи (или его забыли) посреди звонка — уведомление «Звонит» больше не к месту.
+        let gone = ringing.keys.filter { !online.contains($0) }
+        if !gone.isEmpty {
+            gone.forEach { ringing[$0] = nil }
+            notices.removeDeliveredNotifications(withIdentifiers: gone.map { "call/" + $0 })
+        }
         updateAway()
         // Расширению — только когда список устройств для него изменился.
         let forBrowser = browserDevices as NSDictionary
@@ -905,18 +910,23 @@ extension Model {
         let id = "call/" + fp
         let state = (c["state"] as? NSNumber)?.intValue ?? 0
         guard state == 1 else {
+            ringing[fp] = nil
             notices.removeDeliveredNotifications(withIdentifiers: [id])
             notices.removePendingNotificationRequests(withIdentifiers: [id])
             return
         }
         let name = c["name"] as? String ?? ""
         let number = c["number"] as? String ?? ""
+        // Тот же звонок пришёл ещё раз (переподключение, смена настроек) — не звоним заново.
+        if let was = ringing[fp], was == [number, name] { return }
+        let first = ringing[fp] == nil
+        ringing[fp] = [number, name]
         let content = UNMutableNotificationContent()
         content.title = "Звонит " + (name.isEmpty ? (number.isEmpty ? "неизвестный номер" : number) : name)
         content.body = (name.isEmpty || number.isEmpty ? "" : number + " · ") + "на «\(device)»"
         content.categoryIdentifier = "call"
         content.userInfo = ["call": fp]
-        content.sound = .default
+        content.sound = first ? .default : nil
         if #available(macOS 12, *) { content.interruptionLevel = .timeSensitive }
         notices.add(UNNotificationRequest(identifier: id, content: content, trigger: nil), withCompletionHandler: nil)
     }
