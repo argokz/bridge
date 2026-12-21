@@ -166,6 +166,9 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
                         add(sub, "Экран устройства") { [weak self] in self?.model.screen.open(d) }
                     }
                 }
+                if let mode = model.desks[id] {
+                    add(sub, mode == 0 ? "Закрыть второй экран Mac" : "Закрыть управление Mac") { [weak self] in self?.model.desk.close(id) }
+                }
                 if d.scan { add(sub, "Отсканировать") { [weak self] in self?.model.scan(id) } }
                 add(sub, "Найти устройство") { [weak self] in self?.model.send("ring", id) }
             }

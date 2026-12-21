@@ -3,10 +3,12 @@ use anyhow::{Context, Result};
 use mostik_core::*;
 use serde_json::{json, Value};
 use std::{
-    io::{self, BufRead},
+    io::{self, BufRead, Read},
     path::PathBuf,
     sync::Arc,
 };
+/// Наибольший кадр от Swift (как в ядре: 4К I-кадр с запасом).
+const MAX_FRAME: usize = 8 << 20;
 struct Output;
 impl Events for Output {
     fn on_event(&self, source: String, e: Event) {
@@ -40,6 +42,16 @@ impl Events for Output {
                 total,
                 incoming,
             } => json!({"progress":id,"name":name,"done":done,"total":total,"incoming":incoming}),
+            // «Экран Mac на планшете»: запрос и ввод с планшета, кадры шлёт Swift (команда frame).
+            Event::DeskRequest { mode, width, height, fps, kbps } => {
+                json!({"desk":{"mode":mode,"width":width,"height":height,"fps":fps,"kbps":kbps}})
+            }
+            Event::DeskStopped => json!({"desk_stop":true}),
+            Event::DeskTouch { slot, phase, x, y } => json!({"desk_touch":[slot, phase, x, y]}),
+            Event::DeskKey { keysym, down } => json!({"desk_key":[keysym, down]}),
+            Event::DeskScroll { dx, dy } => json!({"desk_scroll":[dx, dy]}),
+            Event::DeskPointer { dx, dy } => json!({"desk_pointer":[dx, dy]}),
+            Event::DeskButton { button, down } => json!({"desk_button":[button, down]}),
             _ => return,
         };
         println!("{}", json!({"from":source,"event":event}));
@@ -144,6 +156,11 @@ fn command(node: &Node, dav: Option<&dav::Gateway>, v: Value) -> Result<bool> {
             node.set_active(value == "yes");
             true
         }
+        // Показ экрана закончен на Mac (закрыли или ошибка): планшет выходит из режима.
+        "desk-end" => {
+            node.desk_end(id, value);
+            true
+        }
         "shutdown" => return Ok(false),
         _ => anyhow::bail!("Неизвестная команда"),
     };
@@ -181,8 +198,29 @@ async fn main() -> Result<()> {
             state: node.state(),
         },
     );
-    for line in io::stdin().lock().lines() {
-        match command(&node, gateway.as_ref(), serde_json::from_str(&line?)?) {
+    let mut stdin = io::stdin().lock();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if stdin.read_line(&mut line)? == 0 {
+            break;
+        }
+        let v: Value = serde_json::from_str(&line)?;
+        // Кадр видео для планшета: за строкой-заголовком идут `len` байт H.264 (Annex-B).
+        if v["op"] == "frame" {
+            let len = v["len"].as_u64().unwrap_or(0) as usize;
+            if len > MAX_FRAME {
+                // Ядро такой кадр всё равно не отправит: пропускаем, не сбивая разбор трубы.
+                io::copy(&mut (&mut stdin).take(len as u64), &mut io::sink())?;
+                continue;
+            }
+            let mut data = vec![0u8; len];
+            stdin.read_exact(&mut data)?;
+            let id = v["id"].as_str().unwrap_or_default().to_owned();
+            node.desk_frame(id, data, v["pts"].as_u64().unwrap_or(0));
+            continue;
+        }
+        match command(&node, gateway.as_ref(), v) {
             Ok(false) => break,
             Ok(true) => (),
             Err(e) => Output.on_event(

@@ -17,6 +17,7 @@ import android.text.InputType
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
@@ -91,6 +92,11 @@ class DeskActivity : Activity(), SurfaceHolder.Callback {
     @Volatile private var videoH = 0
     private var imeBottom = 0
     private var trackpad = false
+    private var gesturePad = false
+    /** Нажатые клавиши внешней клавиатуры → отправленный символ. */
+    private val pressed = HashMap<Int, Int>()
+    /// Mac набирает текст символами: ему нужен готовый символ (с Shift и AltGr), а не клавиша без них.
+    private val toMac by lazy { Core.device(device)?.model == "macOS" }
 
     private val sink = object : VideoSink {
         override fun onFrame(data: ByteArray, ptsUs: ULong) {
@@ -128,7 +134,12 @@ class DeskActivity : Activity(), SurfaceHolder.Callback {
             ins
         }
         surface.holder.addCallback(this)
-        surface.setOnTouchListener { _, e -> if (trackpad) pad(e) else touch(e); true }
+        // Режим фиксируется на весь жест: переключение посреди касания не оставит кнопку нажатой.
+        surface.setOnTouchListener { _, e ->
+            if (e.actionMasked == MotionEvent.ACTION_DOWN) gesturePad = trackpad
+            if (gesturePad) pad(e) else touch(e)
+            true
+        }
         showBar()
     }
 
@@ -500,9 +511,13 @@ class DeskActivity : Activity(), SurfaceHolder.Callback {
         }
         val node = Core.node ?: return super.dispatchKeyEvent(e)
         val down = e.action == KeyEvent.ACTION_DOWN
-        val base = e.getUnicodeChar(0).takeIf { it > 0 }?.let { if (it in 0x20..0x7e) it else 0x01000000 or it }
-        val sym = special(e.keyCode) ?: base
+        val shortcut = (e.metaState and (KeyEvent.META_CTRL_ON or KeyEvent.META_META_ON or KeyEvent.META_ALT_LEFT_ON)) != 0
+        val meta = if (toMac && !shortcut) e.metaState and (KeyEvent.META_SHIFT_MASK or KeyEvent.META_CAPS_LOCK_ON or KeyEvent.META_ALT_RIGHT_ON) else 0
+        val base = e.getUnicodeChar(meta).takeIf { it > 0 && (it and KeyCharacterMap.COMBINING_ACCENT) == 0 }?.let { if (it in 0x20..0x7e) it else 0x01000000 or it }
+        // Отпускаем тот же символ, что нажали (Shift могли отпустить раньше буквы).
+        val sym = if (down) special(e.keyCode) ?: base else pressed.remove(e.keyCode) ?: special(e.keyCode) ?: base
         if (sym != null && e.action != KeyEvent.ACTION_MULTIPLE) {
+            if (down) pressed[e.keyCode] = sym
             node.deskKey(device, sym.toUInt(), down)
             return true
         }

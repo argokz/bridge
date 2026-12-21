@@ -92,6 +92,12 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     @Published var screens: [String: ScreenState] = [:]
     lazy var screen = Screens(changed: { [weak self] in self?.screens = $0 },
                               notify: { [weak self] in self?.notify($0, $1) })
+    /// Экран Mac на устройствах: устройство → режим (0 — второй экран, 1 — управление Mac).
+    @Published var desks: [String: Int] = [:]
+    lazy var desk = Desks(changed: { [weak self] in self?.desks = $0 },
+                          started: { [weak self] in self?.deskStarted($0, $1) },
+                          ended: { [weak self] in self?.deskEnded($0, $1, $2) },
+                          frame: { [weak self] in self?.sendFrame($0, $1, $2) })
     @Published var handoffOff: Set<String> { didSet { save("handoffOff", Array(handoffOff)) } }
     /// «Уведомления там, где вы работаете» выключены для этих устройств.
     @Published var presenceOff: Set<String> { didSet { save("presenceOff", Array(presenceOff)) } }
@@ -107,6 +113,8 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
 
     let worker = Process()
     let input = Pipe()
+    /// Команды (главный поток) и кадры видео (поток кодировщика) пишутся в одну трубу: по одной записи за раз.
+    private let inputLock = NSLock()
     let output = Pipe()
     lazy var notices = UNUserNotificationCenter.current()
     var stopping = false
@@ -149,6 +157,9 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         notices.delegate = self
         notices.requestAuthorization(options: [.alert, .sound]) { _, _ in }
         registerFileCategories()
+        // Служба упала — запись в трубу не должна убивать приложение сигналом.
+        signal(SIGPIPE, SIG_IGN)
+        _ = desk
         worker.executableURL = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("mostik-host")
         worker.arguments = [Host.current().localizedName ?? "Mac"]
         worker.standardInput = input
@@ -175,7 +186,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
                 buffer.append(chunk)
                 while let i = buffer.firstIndex(of: 10) {
                     let line = buffer.prefix(upTo: i)
-                    if let message = (try? JSONSerialization.jsonObject(with: Data(line))) as? Object {
+                    if let message = (try? JSONSerialization.jsonObject(with: Data(line))) as? Object, !self.deskInput(message) {
                         DispatchQueue.main.async { self.receive(message) }
                     }
                     buffer.removeSubrange(...i)
@@ -188,6 +199,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     }
     func stop() {
         stopping = true
+        desk.stopAll()
         send("shutdown")
         input.fileHandleForWriting.closeFile()
     }
@@ -197,8 +209,22 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
             let command = extra.merging(["op": op, "id": id, "value": value]) { _, new in new }
             var data = try JSONSerialization.data(withJSONObject: command)
             data.append(10)
-            try input.fileHandleForWriting.write(contentsOf: data)
+            try write(data)
         } catch { alert("Не удалось передать команду") }
+    }
+    private func write(_ data: Data) throws {
+        inputLock.lock()
+        defer { inputLock.unlock() }
+        try input.fileHandleForWriting.write(contentsOf: data)
+    }
+    /// Кадр H.264 для устройства: строка-заголовок, за ней байты кадра.
+    func sendFrame(_ id: String, _ frame: Data, _ pts: UInt64) {
+        guard worker.isRunning, !stopping, frame.count <= 8 << 20,
+              var data = try? JSONSerialization.data(withJSONObject: ["op": "frame", "id": id, "len": frame.count, "pts": pts] as [String: Any])
+        else { return }
+        data.append(10)
+        data.append(frame)
+        try? write(data)
     }
     func sendFolders() {
         let list = sharedFolders.map { ["name": $0.name, "path": $0.path] }
@@ -260,6 +286,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         searching = s["searching"] as? Bool ?? false
         downloadDir = s["download_dir"] as? String ?? downloadDir
         let online = Set(devices.filter(\.connected).map(\.id))
+        desk.keep(online)
         if let o = offer, !online.contains(o.source) { offer = nil }
         transfers = transfers.filter { online.contains($0.value.source) }
         if let token = s["request_id"] as? String, let code = s["pairing_code"] as? String,
@@ -573,4 +600,49 @@ func confirm(_ text: String, _ button: String, info: String = "") -> Bool {
     a.addButton(withTitle: button)
     a.addButton(withTitle: "Отмена")
     return a.runModal() == .alertFirstButtonReturn
+}
+
+// MARK: - Экран Mac на устройстве
+
+extension Model {
+    /// Запрос и ввод с планшета разбираются прямо в потоке чтения службы: касания не ждут главный поток.
+    func deskInput(_ message: Object) -> Bool {
+        guard let e = message["event"] as? Object, let fp = message["from"] as? String else { return false }
+        let num = { (a: [Any], i: Int) -> Double in (a.count > i ? a[i] as? NSNumber : nil)?.doubleValue ?? 0 }
+        let flag = { (a: [Any], i: Int) -> Bool in (a.count > i ? a[i] as? Bool : nil) ?? false }
+        if let a = e["desk_touch"] as? [Any] {
+            desk.touch(fp, slot: UInt32(num(a, 0)), phase: Int(num(a, 1)), x: num(a, 2), y: num(a, 3))
+        } else if let a = e["desk_pointer"] as? [Any] {
+            desk.pointer(fp, dx: num(a, 0), dy: num(a, 1))
+        } else if let a = e["desk_button"] as? [Any] {
+            desk.button(fp, button: Int(num(a, 0)), down: flag(a, 1))
+        } else if let a = e["desk_scroll"] as? [Any] {
+            desk.scroll(fp, dx: num(a, 0), dy: num(a, 1))
+        } else if let a = e["desk_key"] as? [Any] {
+            desk.key(fp, keysym: UInt32(num(a, 0)), down: flag(a, 1))
+        } else if e["desk_stop"] as? Bool == true {
+            desk.stopped(fp)
+        } else if let r = e["desk"] as? Object {
+            let n = { (k: String) in (r[k] as? NSNumber)?.intValue ?? 0 }
+            desk.request(fp, DeskRequest(mode: n("mode"), width: n("width"), height: n("height"), fps: n("fps"), kbps: n("kbps")))
+        } else {
+            return false
+        }
+        return true
+    }
+
+    func deskStarted(_ fp: String, _ mode: Int) {
+        let what = mode == 0 ? "второй экран" : "управление Mac"
+        let hint = mode == 0 ? "Монитор справа от основного: перетащите туда окна. " : ""
+        notify("\(name(fp)): \(what)", hint + "Закрыть — «Назад» на устройстве или кнопка в окне «Мостика».")
+        if !AXIsProcessTrusted() {
+            notify("Разрешите управление Mac",
+                   "Касания и клавиши с устройства заработают после разрешения: Системные настройки → Конфиденциальность и безопасность → Универсальный доступ → «Мостик».")
+        }
+    }
+
+    func deskEnded(_ fp: String, _ reason: String, _ show: Bool) {
+        send("desk-end", fp, reason)
+        if show { notify("\(name(fp)): экран не показан", reason) }
+    }
 }

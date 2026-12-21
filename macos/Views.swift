@@ -254,6 +254,16 @@ struct DeviceCard: View {
                         }
                     }
                 }
+                if let mode = m.desks[d.id] {
+                    Row(icon: "display.2", title: mode == 0 ? "Второй экран Mac" : "Управление Mac",
+                        subtitle: mode == 0 ? "Монитор справа от основного показан на устройстве · перетащите туда окна"
+                            : "Экран Mac показан на устройстве · касания и клавиши идут на Mac") {
+                        Button("Закрыть") { m.desk.close(d.id) }
+                    }
+                } else if isAndroid(d) {
+                    Row(icon: "display.2", title: "Экран Mac на устройстве",
+                        subtitle: "На устройстве в карточке Mac: «Второй экран» или «Управлять ПК»") { EmptyView() }
+                }
                 if d.scan {
                     Row(icon: "scanner", title: "Сканер", subtitle: "Снимите документ устройством — PDF откроется здесь") {
                         Button("Отсканировать") { m.scan(d.id) }
