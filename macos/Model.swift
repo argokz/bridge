@@ -93,6 +93,22 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     @Published var screens: [String: ScreenState] = [:]
     lazy var screen = Screens(changed: { [weak self] in self?.screens = $0 },
                               notify: { [weak self] in self?.notify($0, $1) })
+    /// «Продолжить на устройстве»: открытые PDF, видео и музыка предлагаются устройствам.
+    @Published var continueOn: Bool {
+        didSet { UserDefaults.standard.set(continueOn, forKey: "continueOn"); cont.setEnabled(continueOn) }
+    }
+    lazy var cont: MacContinue = {
+        let c = MacContinue { [weak self] o in
+            guard let self = self else { return }
+            if let o = o {
+                self.sendWith("continue-offer", "", o.path, ["kind": o.kind, "title": o.title, "position": o.position, "playing": o.playing])
+            } else {
+                self.sendWith("continue-offer", "", "", ["kind": 0])
+            }
+        }
+        c.online = { [weak self] in self?.devices.filter { $0.paired && $0.connected }.count ?? 0 }
+        return c
+    }()
     /// «Звук Mac на устройстве»: куда идёт звук (одно устройство за раз).
     @Published var soundTarget: String?
     lazy var sound = MacSound(host: { [weak self] in self?.send($0, $1) },
@@ -162,6 +178,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         handoffOff = Set(d.stringArray(forKey: "handoffOff") ?? [])
         edgeSides = d.dictionary(forKey: "edgeSides") as? [String: String] ?? [:]
         edgeOn = d.object(forKey: "edgeOn") as? Bool ?? true
+        continueOn = d.object(forKey: "continueOn") as? Bool ?? true
         presenceOff = Set(d.stringArray(forKey: "presenceOff") ?? [])
         if let data = d.data(forKey: "sharedFolders"), let list = try? JSONDecoder().decode([SharedFolder].self, from: data) {
             sharedFolders = list
@@ -210,6 +227,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         }
         send("shelf")
         sendFolders()
+        cont.setEnabled(continueOn)
         DispatchQueue.global(qos: .userInitiated).async {
             var buffer = Data()
             while true {
@@ -237,6 +255,14 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         sound.stop(tell: true)
         send("shutdown")
         input.fileHandleForWriting.closeFile()
+    }
+    /// Команда с числами и флагами в полях (send передаёт только строки).
+    func sendWith(_ op: String, _ id: String, _ value: String, _ extra: [String: Any]) {
+        guard worker.isRunning else { return }
+        let command = extra.merging(["op": op, "id": id, "value": value]) { _, new in new }
+        guard var data = try? JSONSerialization.data(withJSONObject: command) else { return }
+        data.append(10)
+        try? write(data)
     }
     func send(_ op: String, _ id: String = "", _ value: String = "", _ extra: [String: String] = [:]) {
         guard worker.isRunning else { return }
@@ -304,6 +330,12 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         }
         if let n = e["notif"] as? Object { phoneNotif(n, source, name); return }
         if let packet = e["edge"] as? String { edges.reply(source, packet); return }
+        if let opened = e["continue_taken"] as? String { cont.taken(opened); return }
+        if let b = e["continue_back"] as? Object {
+            MacContinue.openBack(kind: (b["kind"] as? NSNumber)?.intValue ?? 0, path: b["path"] as? String ?? "",
+                                 position: (b["position"] as? NSNumber)?.uint64Value ?? 0, playing: b["playing"] as? Bool ?? false)
+            return
+        }
         if e["audio_stop"] as? Bool == true {
             if sound.target == source {
                 sound.stop(tell: false)

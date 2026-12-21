@@ -750,12 +750,10 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
             tokio::spawn(async move { cont::open_back(&dbus, kind, Path::new(&path), position, playing).await });
         }
         Event::Continue { .. } => {}
-        Event::ContinueTaken { .. } => {
-            let path = app.cont.lock().unwrap().clone();
-            if let Some(path) = path {
-                let dbus = app.dbus.clone();
-                tokio::spawn(async move { cont::taken(&dbus, &path).await });
-            }
+        // Пауза — тому файлу, который устройство открыло (предложение могло уже смениться).
+        Event::ContinueTaken { path, .. } => {
+            let dbus = app.dbus.clone();
+            tokio::spawn(async move { cont::taken(&dbus, Path::new(&path)).await });
         }
     }
 }

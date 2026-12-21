@@ -56,6 +56,11 @@ impl Events for Output {
             Event::Edge { packet } => json!({"edge":packet}),
             // Устройство вернуло звук (или связь прервалась): колонки Mac снова звучат.
             Event::AudioStopped => json!({"audio_stop":true}),
+            // «Продолжить»: устройство вернуло файл Mac (открыть здесь с той же точки) или открыло предложенное.
+            Event::Continue { back: true, kind, path, position, playing, .. } if kind != 0 => {
+                json!({"continue_back":{"kind":kind,"path":path,"position":position,"playing":playing}})
+            }
+            Event::ContinueTaken { path, .. } => json!({"continue_taken":path}),
             _ => return,
         };
         println!("{}", json!({"from":source,"event":event}));
@@ -167,6 +172,12 @@ fn command(node: &Node, dav: Option<&dav::Gateway>, v: Value) -> Result<bool> {
             if !node.audio_start(id.clone(), 48000, 2) {
                 println!("{}", json!({"from":id,"event":{"audio_stop":true,"failed":true}}));
             }
+            true
+        }
+        // Предложить устройствам продолжить открытое на Mac (kind 0 — снять предложение).
+        "continue-offer" => {
+            let num = |k: &str| v[k].as_u64().unwrap_or(0);
+            node.continue_offer(num("kind").min(3) as u8, value, field("title"), num("position"), v["playing"] == true);
             true
         }
         "audio-stop" => {

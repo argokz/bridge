@@ -980,7 +980,7 @@ async fn continue_offers_one_file_by_grant_and_comes_back_with_new_position() {
     assert!(stolen.read(&path, 0, 1).await.is_err(), "чужой токен не работает");
 
     assert!(tab.node.continue_taken(pc.id(), token.clone()));
-    wait(|| pc.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::ContinueTaken { token: t } if *t == token))).await;
+    wait(|| pc.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::ContinueTaken { token: t, .. } if *t == token))).await;
     assert!(tab.node.continue_back(pc.id(), 1, token.clone(), 15, false));
     wait(|| pc.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e,
         Event::Continue { back: true, position: 15, path, .. } if *path == doc.to_string_lossy()))).await;
