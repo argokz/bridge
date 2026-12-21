@@ -1145,7 +1145,8 @@ async fn phone_media_call_and_dnd_reach_peer_controls_come_back_and_state_replay
     assert!(pc.node.media_control(tab.id(), media::NEXT, 0));
     assert!(!pc.node.media_control(tab.id(), 99, 0));
     wait(|| events(&tab).iter().any(|e| matches!(e, Event::MediaControl { action, .. } if *action == media::NEXT))).await;
-    assert_eq!(tab.node.call_update(call::RINGING, "+7 (700) 123-45-67".into(), "Мама\u{202e}".into()), 1);
+    assert_eq!(tab.node.call_update(vec![], call::RINGING, "1".into(), "".into()), 0, "звонки — только разрешённым");
+    assert_eq!(tab.node.call_update(vec![pc.id()], call::RINGING, "+7 (700) 123-45-67".into(), "Мама\u{202e}".into()), 1);
     wait(|| events(&pc).iter().any(|e| matches!(e, Event::Call { state, number, name } if *state == call::RINGING && number == "+77001234567" && name == "Мама"))).await;
     assert!(pc.node.call_control(tab.id(), call::REJECT));
     wait(|| events(&tab).iter().any(|e| matches!(e, Event::CallControl { action } if *action == call::REJECT))).await;
@@ -1161,12 +1162,12 @@ async fn phone_media_call_and_dnd_reach_peer_controls_come_back_and_state_replay
     tab.node = launch(&tab.dir, "Телефон", "127.0.0.1:0", tab.log.clone()).unwrap();
     tab.node.media_update(vec![pc.id()], "Музыка".into(), "Третья".into(), "".into(), "".into(), 600_000, 1_000, true, vec![9; 10]);
     sleep(Duration::from_millis(50)).await;
-    tab.node.call_update(call::OFFHOOK, "123".into(), "".into());
+    tab.node.call_update(vec![pc.id()], call::OFFHOOK, "123".into(), "".into());
     wait(|| pc.connected(&tab)).await;
     // Играющий трек при повторе — с позицией, ушедшей вперёд за время до подключения.
     wait(|| events(&pc).iter().any(|e| matches!(e, Event::Media { title, art, position_ms, .. } if title == "Третья" && art == &vec![9u8; 10] && *position_ms > 1_000))
         && events(&pc).iter().any(|e| matches!(e, Event::Call { state, .. } if *state == call::OFFHOOK))).await;
     // Закончившийся звонок новым соседям не повторяется.
-    tab.node.call_update(call::IDLE, "".into(), "".into());
+    tab.node.call_update(vec![pc.id()], call::IDLE, "".into(), "".into());
     wait(|| events(&pc).iter().any(|e| matches!(e, Event::Call { state, .. } if *state == call::IDLE))).await;
 }
