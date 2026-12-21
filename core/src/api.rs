@@ -98,8 +98,8 @@ pub enum Event {
     /// 2 — видео, 3 — звук (position — мс). Файл читается как "/.mostik-continue/<token>".
     /// back — сосед вернул мой же файл: path — путь здесь.
     Continue { kind: u8, title: String, name: String, token: String, size: u64, position: u64, playing: bool, back: bool, path: String },
-    /// Сосед открыл то, что я предложил.
-    ContinueTaken { token: String },
+    /// Сосед открыл то, что я предложил; path — какой это файл здесь.
+    ContinueTaken { token: String, path: String },
     ShelfChanged,
     State {
         state: StateInfo,

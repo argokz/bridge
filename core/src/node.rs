@@ -1715,8 +1715,8 @@ fn dispatch(h: &Hub, l: &Arc<Inner>, cid: u64, m: Msg) {
             l.emit(Event::AudioStopped)
         }
         Msg::ContinueTaken { token } => {
-            if l.granted(&token).is_some() {
-                l.emit(Event::ContinueTaken { token });
+            if let Some(path) = l.granted(&token) {
+                l.emit(Event::ContinueTaken { token, path: path.to_string_lossy().into_owned() });
             }
         }
         Msg::FilesOffer { mode } => {

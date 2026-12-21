@@ -60,7 +60,7 @@ impl Events for Output {
             Event::Continue { back: true, kind, path, position, playing, .. } if kind != 0 => {
                 json!({"continue_back":{"kind":kind,"path":path,"position":position,"playing":playing}})
             }
-            Event::ContinueTaken { .. } => json!({"continue_taken":true}),
+            Event::ContinueTaken { path, .. } => json!({"continue_taken":path}),
             _ => return,
         };
         println!("{}", json!({"from":source,"event":event}));

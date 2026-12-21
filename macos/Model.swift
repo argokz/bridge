@@ -330,7 +330,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         }
         if let n = e["notif"] as? Object { phoneNotif(n, source, name); return }
         if let packet = e["edge"] as? String { edges.reply(source, packet); return }
-        if e["continue_taken"] as? Bool == true { cont.taken(); return }
+        if let opened = e["continue_taken"] as? String { cont.taken(opened); return }
         if let b = e["continue_back"] as? Object {
             MacContinue.openBack(kind: (b["kind"] as? NSNumber)?.intValue ?? 0, path: b["path"] as? String ?? "",
                                  position: (b["position"] as? NSNumber)?.uint64Value ?? 0, playing: b["playing"] as? Bool ?? false)

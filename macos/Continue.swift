@@ -80,7 +80,8 @@ func pageFromTitle(_ text: String) -> UInt64? {
 }
 
 /// Что сейчас открыто на Mac. Вызывать не на главном потоке.
-func continueCandidates() -> [ContinueCandidate] {
+/// known — последние известные страницы PDF: если страницу сейчас не прочитать, не скачем на первую.
+func continueCandidates(known: [String: UInt64] = [:]) -> [ContinueCandidate] {
     let running = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
     var out: [ContinueCandidate] = []
     func kind(_ path: String) -> Int {
@@ -90,6 +91,7 @@ func continueCandidates() -> [ContinueCandidate] {
 
     if running.contains(quickTime), let text = runAppleScript("""
         with timeout of 2 seconds
+        if application id "\(quickTime)" is running then
         tell application id "\(quickTime)"
             set out to ""
             repeat with d in documents
@@ -100,6 +102,8 @@ func continueCandidates() -> [ContinueCandidate] {
             end repeat
             return out
         end tell
+        end if
+        return ""
         end timeout
         """) {
         for line in text.split(separator: "\n") {
@@ -111,6 +115,7 @@ func continueCandidates() -> [ContinueCandidate] {
     }
     if running.contains(vlc), let text = runAppleScript("""
         with timeout of 2 seconds
+        if application id "\(vlc)" is running then
         tell application id "\(vlc)"
             try
                 set p to path of current item
@@ -119,6 +124,8 @@ func continueCandidates() -> [ContinueCandidate] {
             end try
             return ""
         end tell
+        end if
+        return ""
         end timeout
         """) {
         let f = text.trimmingCharacters(in: .newlines).split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
@@ -129,6 +136,7 @@ func continueCandidates() -> [ContinueCandidate] {
     }
     if running.contains(skim), let text = runAppleScript("""
         with timeout of 2 seconds
+        if application id "\(skim)" is running then
         tell application id "\(skim)"
             set out to ""
             repeat with d in documents
@@ -138,6 +146,8 @@ func continueCandidates() -> [ContinueCandidate] {
             end repeat
             return out
         end tell
+        end if
+        return ""
         end timeout
         """) {
         for line in text.split(separator: "\n") {
@@ -148,6 +158,7 @@ func continueCandidates() -> [ContinueCandidate] {
     }
     if running.contains(preview), let text = runAppleScript("""
         with timeout of 2 seconds
+        if application id "\(preview)" is running then
         tell application id "\(preview)"
             set out to ""
             repeat with w in windows
@@ -157,45 +168,66 @@ func continueCandidates() -> [ContinueCandidate] {
             end repeat
             return out
         end tell
+        end if
+        return ""
         end timeout
         """) {
-        let pages = previewPages()
-        for line in text.split(separator: "\n") {
+        let pdfs = text.split(separator: "\n").compactMap { line -> String? in
             let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
-            guard f.count == 2, let path = localPath(f[0]), (path as NSString).pathExtension.lowercased() == "pdf" else { continue }
-            // Страница из окна с тем же именем; не нашли — с первой.
-            let page = pages.first { $0.title.hasPrefix(f[1]) || f[1].hasPrefix($0.title) }?.page ?? 0
+            guard f.count == 2, let path = localPath(f[0]), (path as NSString).pathExtension.lowercased() == "pdf" else { return nil }
+            return path
+        }
+        let trusted = AXIsProcessTrusted()
+        let pages = pdfs.isEmpty || !trusted ? [:] : previewPages(Set(pdfs))
+        for path in Set(pdfs) {
+            // Страница из окна этого документа; не прочиталась — прежняя; не знаем вовсе — не предлагаем (как Linux),
+            // а без Универсального доступа страницу узнать нельзя — тогда с первой.
+            guard let page = pages[path] ?? known[path] ?? (trusted ? nil : 0) else { continue }
             out.append(ContinueCandidate(kind: ContinueKind.pdf, path: path, title: title(path), position: page, playing: false))
         }
     }
     return out
 }
 
-/// Окна Просмотра: заголовок и текущая страница (ищется «N из M» в тексте окна). Нужен Универсальный доступ.
-private func previewPages() -> [(title: String, page: UInt64)] {
-    guard AXIsProcessTrusted(), let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == preview }) else { return [] }
+/// Страницы PDF в окнах Просмотра (путь → страница): окно узнаём по его документу (AXDocument), страницу —
+/// по «N из M» в заголовке окна и панели инструментов. Содержимое документа не просматриваем.
+private func previewPages(_ paths: Set<String>) -> [String: UInt64] {
+    guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == preview }) else { return [:] }
     let ax = AXUIElementCreateApplication(app.processIdentifier)
     AXUIElementSetMessagingTimeout(ax, 1)
     var value: CFTypeRef?
     guard AXUIElementCopyAttributeValue(ax, kAXWindowsAttribute as CFString, &value) == .success,
-          let windows = value as? [AXUIElement] else { return [] }
-    var out: [(String, UInt64)] = []
+          let windows = value as? [AXUIElement] else { return [:] }
+    var out: [String: UInt64] = [:]
     for w in windows {
-        var t: CFTypeRef?
-        AXUIElementCopyAttributeValue(w, kAXTitleAttribute as CFString, &t)
-        let title = t as? String ?? ""
-        var budget = 400
-        if let page = findPage(w, depth: 0, budget: &budget) { out.append((title, page)) }
+        AXUIElementSetMessagingTimeout(w, 1)
+        var doc: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(w, kAXDocumentAttribute as CFString, &doc) == .success,
+              let raw = doc as? String, let path = localPath(raw), paths.contains(path), out[path] == nil else { continue }
+        // Сам заголовок окна — имя файла («Часть 2 из 5.pdf»): его не читаем, только подзаголовок и детей.
+        var sub: CFTypeRef?
+        if AXUIElementCopyAttributeValue(w, "AXSubtitle" as CFString, &sub) == .success, let s = sub as? String, let p = pageFromTitle(s) {
+            out[path] = p
+            continue
+        }
+        var budget = 300
+        if let p = findPage(w, depth: 0, budget: &budget, root: true) { out[path] = p }
     }
     return out
 }
 
-private func findPage(_ e: AXUIElement, depth: Int, budget: inout Int) -> UInt64? {
+private func findPage(_ e: AXUIElement, depth: Int, budget: inout Int, root: Bool = false) -> UInt64? {
     budget -= 1
-    guard budget > 0, depth < 9 else { return nil }
-    for attr in [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute, "AXSubtitle"] {
-        var v: CFTypeRef?
-        if AXUIElementCopyAttributeValue(e, attr as CFString, &v) == .success, let s = v as? String, let p = pageFromTitle(s) { return p }
+    guard budget > 0, depth < 8 else { return nil }
+    if !root {
+        var role: CFTypeRef?
+        AXUIElementCopyAttributeValue(e, kAXRoleAttribute as CFString, &role)
+        // Область документа — текст страниц (там бывают свои «стр. 2 из 9»): пропускаем.
+        if let r = role as? String, r == kAXScrollAreaRole as String || r == "AXGroup" && depth > 3 { return nil }
+        for attr in [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute] {
+            var v: CFTypeRef?
+            if AXUIElementCopyAttributeValue(e, attr as CFString, &v) == .success, let s = v as? String, let p = pageFromTitle(s) { return p }
+        }
     }
     var kids: CFTypeRef?
     guard AXUIElementCopyAttributeValue(e, kAXChildrenAttribute as CFString, &kids) == .success, let list = kids as? [AXUIElement] else { return nil }
@@ -239,10 +271,19 @@ final class MacContinue {
     private func poll() {
         // Без устройств на связи и опрашивать незачем (и программы не спрашиваем лишний раз).
         let now = online()
-        guard !busy, now > 0 || sent != nil else { peers = now; return }
+        // Никого на связи: программы не опрашиваем, а вернувшееся устройство получит предложение заново.
+        if now == 0 {
+            peers = 0
+            sent = nil
+            current = nil
+            seen.removeAll()
+            return
+        }
+        guard !busy else { return }
         busy = true
+        let known = seen.mapValues(\.position)
         DispatchQueue.global(qos: .utility).async {
-            let found = continueCandidates()
+            let found = continueCandidates(known: known)
             DispatchQueue.main.async {
                 self.busy = false
                 guard self.timer != nil else { return }
@@ -291,13 +332,15 @@ final class MacContinue {
     }
 
     /// Устройство открыло предложенное: видео и музыку на Mac — на паузу.
-    func taken() {
-        guard let c = current, c.kind != ContinueKind.pdf else { return }
+    func taken(_ opened: String) {
+        // Пауза — только тому файлу, который устройство и открыло (предложение могло смениться).
+        guard let c = current, c.kind != ContinueKind.pdf, c.path == opened else { return }
         let path = appleScriptString(c.path)
         DispatchQueue.global(qos: .userInitiated).async {
             let running = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
             if running.contains(quickTime) {
                 runAppleScript("""
+                    if application id "\(quickTime)" is running then
                     tell application id "\(quickTime)"
                         repeat with d in documents
                             try
@@ -305,16 +348,19 @@ final class MacContinue {
                             end try
                         end repeat
                     end tell
+                    end if
                     """)
             }
             if running.contains(vlc) {
                 // У VLC «play» переключает игру и паузу.
                 runAppleScript("""
+                    if application id "\(vlc)" is running then
                     tell application id "\(vlc)"
                         try
                             if playing and (path of current item) is \(path) then play
                         end try
                     end tell
+                    end if
                     """)
             }
         }
@@ -356,7 +402,11 @@ final class MacContinue {
                     tell application id "\(vlc)"
                         activate
                         open (POSIX file \(file))
-                        delay 0.6
+                        -- Холодный запуск: ждём, пока файл начнёт играть, иначе перемотка потеряется.
+                        repeat 25 times
+                            if playing then exit repeat
+                            delay 0.2
+                        end repeat
                         set current time to \(Int(seconds))
                         \(playing ? "" : "if playing then play")
                     end tell
@@ -375,15 +425,17 @@ final class MacContinue {
         _ = opened.wait(timeout: .now() + 5)
         guard page > 0, AXIsProcessTrusted() else { return }
         Thread.sleep(forTimeInterval: 1.2)
-        guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == preview else { return }
+        guard let target = NSWorkspace.shared.frontmostApplication, target.bundleIdentifier == preview else { return }
         let source = CGEventSource(stateID: .hidSystemState)
+        // Клавиши — только Просмотру и только пока он впереди: иначе номер страницы ушёл бы в чужое окно.
         func post(_ code: CGKeyCode, _ flags: CGEventFlags = [], text: String? = nil) {
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier else { return }
             for down in [true, false] {
                 let e = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down)
                 e?.flags = flags
                 if let t = text { let u = Array(t.utf16); e?.keyboardSetUnicodeString(stringLength: u.count, unicodeString: u) }
                 e?.setIntegerValueField(.eventSourceUserData, value: injectedMark)
-                e?.post(tap: .cghidEventTap)
+                e?.postToPid(target.processIdentifier)
             }
         }
         post(KeyLayout.shared.code("g") ?? 5, [.maskCommand, .maskAlternate])
