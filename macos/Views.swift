@@ -642,6 +642,14 @@ struct ItemRow: View {
 struct SettingsPage: View {
     @EnvironmentObject var m: Model
     var body: some View {
+        // Автозапуск могли поменять в Системных настройках: сверяемся при показе и возвращении в «Мостик».
+        content
+            .onAppear { m.loginItem = LoginItem.enabled }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                m.loginItem = LoginItem.enabled
+            }
+    }
+    var content: some View {
         PageScroll {
             Card(title: "Файлы") {
                 Row(icon: "tray.and.arrow.down", title: "Папка для принятых файлов", subtitle: m.downloadDir + " / имя устройства · ID") {
@@ -665,6 +673,24 @@ struct SettingsPage: View {
                             .buttonStyle(.borderless).help("Больше не показывать устройствам")
                     }
                 }
+            }
+            Card(title: "Mac", subtitle: "Быстрый получатель — единственное избранное устройство на связи (★), иначе единственное на связи. Без него появится выбор.") {
+                SwitchRow(title: "Открывать «Мостик» при входе в систему",
+                          subtitle: !LoginItem.supported ? "Нужна macOS 13 или новее"
+                            : LoginItem.pending ? "Ждёт разрешения: Системные настройки → Основные → Объекты входа"
+                            : "Служба и значок в строке меню запускаются сами",
+                          isOn: m.loginItem) { on in
+                    if let error = LoginItem.set(on) { m.notify("Автозапуск", error) }
+                    m.loginItem = LoginItem.enabled
+                }
+                SwitchRow(title: "Горячие клавиши",
+                          subtitle: Hotkeys.keys.map(\.title).joined(separator: "\n")
+                            + (m.hotkeysBusy.isEmpty ? "" : "\nЗаняты другой программой: " + m.hotkeysBusy.map { String($0.prefix(3)) }.joined(separator: ", ")),
+                          isOn: m.hotkeysOn) { m.hotkeysOn = $0 }
+                SwitchRow(title: "Заряд устройства в строке меню",
+                          subtitle: "Процент быстрого получателя рядом со значком; файлы, брошенные на значок, уходят ему", isOn: m.batteryInBar) { m.batteryInBar = $0 }
+                SwitchRow(title: "Предупреждать о низком заряде",
+                          subtitle: "Уведомление, когда у устройства 15 % и оно не заряжается", last: true, isOn: m.batteryWarn) { m.batteryWarn = $0 }
             }
             Card(title: "Продолжить на устройстве") {
                 SwitchRow(title: "Предлагать открытые PDF, видео и музыку",
