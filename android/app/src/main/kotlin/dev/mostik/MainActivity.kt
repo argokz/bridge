@@ -186,7 +186,7 @@ internal val requestedTab = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
                                     if (d.connected && d.scan) OutlinedButton({ c.startActivity(ScanActivity.intent(c, d.id)) }, Modifier.fillMaxWidth()) {
                                         Text("Отсканировать документ на «${d.name}»")
                                     }
-                                    if (d.model == "Linux") EdgeControl(d)
+                                    if (d.model == "Linux" || d.model == "macOS") EdgeControl(d)
                                     AutoClipRow(d)
                                     PcFolders(d)
                                     FilesRow(d)

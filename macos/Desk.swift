@@ -519,6 +519,7 @@ final class DeskInput {
     }
     private func post(_ e: CGEvent?) {
         guard let e = e else { return }
+        e.setIntegerValueField(.eventSourceUserData, value: injectedMark)
         if e.type != .scrollWheel && e.type != .keyDown && e.type != .keyUp && e.type != .flagsChanged { pos = e.location }
         e.post(tap: .cghidEventTap)
     }
@@ -708,11 +709,16 @@ final class KeyLayout {
     static let shared = KeyLayout()
     private let lock = NSLock()
     private var map: [Character: CGKeyCode] = [:]
+    private var chars: [CGKeyCode: Character] = [:]
+    /// То же с ⌘: у раскладок вроде «Dvorak – QWERTY ⌘» сочетания берутся из другого ряда.
+    private var commandChars: [CGKeyCode: Character] = [:]
     private var observing = false
 
     /// На главном потоке.
     func refresh() {
         var m: [Character: CGKeyCode] = [:]
+        var back: [CGKeyCode: Character] = [:]
+        var backCommand: [CGKeyCode: Character] = [:]
         if let src = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
            let raw = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData) {
             let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
@@ -727,11 +733,22 @@ final class KeyLayout {
                     guard st == noErr, len == 1, let s = String(utf16CodeUnits: chars, count: 1).first else { continue }
                     let c = Character(s.lowercased())
                     if m[c] == nil { m[c] = CGKeyCode(code) }
+                    back[CGKeyCode(code)] = c
+                    dead = 0
+                    var n = 0
+                    var withCommand = [UniChar](repeating: 0, count: 4)
+                    if UCKeyTranslate(layout, UInt16(code), UInt16(kUCKeyActionDown), UInt32(cmdKey >> 8), UInt32(LMGetKbdType()),
+                                      OptionBits(kUCKeyTranslateNoDeadKeysBit), &dead, 4, &n, &withCommand) == noErr, n == 1,
+                       let x = String(utf16CodeUnits: withCommand, count: 1).first {
+                        backCommand[CGKeyCode(code)] = Character(x.lowercased())
+                    }
                 }
             }
         }
         lock.lock()
         map = m
+        chars = back
+        commandChars = backCommand
         let first = !observing
         observing = true
         lock.unlock()
@@ -741,10 +758,21 @@ final class KeyLayout {
         }
     }
 
+    /// Латинский символ клавиши в текущей латинской раскладке (для сочетаний на устройстве).
+    func latin(_ code: CGKeyCode, command: Bool = false) -> Character? {
+        lock.lock()
+        let empty = chars.isEmpty
+        lock.unlock()
+        if empty && Thread.isMainThread { refresh() }
+        lock.lock()
+        defer { lock.unlock() }
+        return command ? commandChars[code] ?? chars[code] : chars[code]
+    }
+
     /// Код клавиши для сочетания. Русские буквы — как латинские на тех же местах (Ctrl+С → ⌘C).
     func code(_ ch: Character) -> CGKeyCode? {
         var s = String(ch).lowercased()
-        if let i = russian.firstIndex(of: Character(s)) { s = String(latin[i]) }
+        if let i = russian.firstIndex(of: Character(s)) { s = String(latinRow[i]) }
         guard s.count == 1, let c = s.first else { return nil }
         lock.lock()
         let found = map[c]
@@ -753,7 +781,7 @@ final class KeyLayout {
     }
 }
 
-private let latin = Array("qwertyuiop[]asdfghjkl;'zxcvbnm,.`")
+private let latinRow = Array("qwertyuiop[]asdfghjkl;'zxcvbnm,.`")
 private let russian = Array("йцукенгшщзхъфывапролджэячсмитьбюё")
 
 private let ansiCodes: [Character: CGKeyCode] = [

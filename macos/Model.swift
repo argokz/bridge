@@ -92,6 +92,19 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     @Published var screens: [String: ScreenState] = [:]
     lazy var screen = Screens(changed: { [weak self] in self?.screens = $0 },
                               notify: { [weak self] in self?.notify($0, $1) })
+    /// «Клавиатура и мышь»: край экрана → устройство, общий переключатель, готовые устройства и где сейчас курсор.
+    @Published var edgeSides: [String: String] {
+        didSet { UserDefaults.standard.set(edgeSides, forKey: "edgeSides"); updateEdges() }
+    }
+    @Published var edgeOn: Bool {
+        didSet { UserDefaults.standard.set(edgeOn, forKey: "edgeOn"); updateEdges() }
+    }
+    @Published var edgeReady: Set<String> = []
+    @Published var edgeActive: String?
+    lazy var edges = Edges(send: { [weak self] in self?.send("edge", $0, $1) },
+                           notify: { [weak self] in self?.notify($0, $1) },
+                           sendFiles: { [weak self] in self?.sendFiles($0, $1) },
+                           changed: { [weak self] in self?.edgeReady = $0; self?.edgeActive = $1 })
     /// Экран Mac на устройствах: устройство → режим (0 — второй экран, 1 — управление Mac).
     @Published var desks: [String: Int] = [:]
     lazy var desk = Desks(changed: { [weak self] in self?.desks = $0 },
@@ -134,6 +147,8 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     override init() {
         let d = UserDefaults.standard
         handoffOff = Set(d.stringArray(forKey: "handoffOff") ?? [])
+        edgeSides = d.dictionary(forKey: "edgeSides") as? [String: String] ?? [:]
+        edgeOn = d.object(forKey: "edgeOn") as? Bool ?? true
         presenceOff = Set(d.stringArray(forKey: "presenceOff") ?? [])
         if let data = d.data(forKey: "sharedFolders"), let list = try? JSONDecoder().decode([SharedFolder].self, from: data) {
             sharedFolders = list
@@ -167,6 +182,8 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         worker.terminationHandler = { [weak self] _ in
             DispatchQueue.main.async {
                 guard let self = self, !self.stopping else { return }
+                // Курсор не должен остаться спрятанным на устройстве.
+                self.edges.stop()
                 alert("Служба Мостика остановилась. Проверьте доступ к сети и порты 47820–47822.")
                 self.onQuit?()
             }
@@ -200,6 +217,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     func stop() {
         stopping = true
         desk.stopAll()
+        edges.stop()
         send("shutdown")
         input.fileHandleForWriting.closeFile()
     }
@@ -210,7 +228,10 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
             var data = try JSONSerialization.data(withJSONObject: command)
             data.append(10)
             try write(data)
-        } catch { alert("Не удалось передать команду") }
+        } catch {
+            // Пакеты перехода идут из перехвата событий: окно с ошибкой там остановило бы весь ввод.
+            if op != "edge" { alert("Не удалось передать команду") }
+        }
     }
     private func write(_ data: Data) throws {
         inputLock.lock()
@@ -260,6 +281,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
             return
         }
         if let n = e["notif"] as? Object { phoneNotif(n, source, name); return }
+        if let packet = e["edge"] as? String { edges.reply(source, packet); return }
         if let keys = e["notif_sync"] as? [String] { syncNotifs(source, Set(keys)); return }
         if let error = e["error"] as? String { notify("Мостик", error); return }
         if let clip = e["clip"] as? String {
@@ -287,6 +309,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         downloadDir = s["download_dir"] as? String ?? downloadDir
         let online = Set(devices.filter(\.connected).map(\.id))
         desk.keep(online)
+        updateEdges()
         if let o = offer, !online.contains(o.source) { offer = nil }
         transfers = transfers.filter { online.contains($0.value.source) }
         if let token = s["request_id"] as? String, let code = s["pairing_code"] as? String,
@@ -644,5 +667,30 @@ extension Model {
     func deskEnded(_ fp: String, _ reason: String, _ show: Bool) {
         send("desk-end", fp, reason)
         if show { notify("\(name(fp)): экран не показан", reason) }
+    }
+}
+
+// MARK: - Клавиатура и мышь Mac на устройстве
+
+extension Model {
+    func updateEdges() {
+        guard worker.isRunning else { return }
+        edges.update(devices: devices, sides: edgeSides, enabled: edgeOn)
+    }
+
+    func edgeSide(_ fp: String) -> EdgeSide? {
+        edgeSides.first { $0.value == fp }.flatMap { EdgeSide(rawValue: $0.key) }
+    }
+
+    /// Поставить устройство к краю (nil — убрать). Устройство, стоявшее там, встаёт на прежнее место этого (как в Linux).
+    func placeEdge(_ fp: String, _ side: EdgeSide?) {
+        var s = edgeSides
+        let old = s.first { $0.value == fp }?.key
+        s = s.filter { $0.value != fp }
+        if let side = side {
+            if let displaced = s[side.rawValue], let old = old { s[old] = displaced }
+            s[side.rawValue] = fp
+        }
+        edgeSides = s
     }
 }

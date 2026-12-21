@@ -254,6 +254,22 @@ struct DeviceCard: View {
                         }
                     }
                 }
+                if isAndroid(d) {
+                    let side = m.edgeSide(d.id)
+                    Row(icon: "keyboard", title: "Клавиатура и мышь",
+                        subtitle: side == nil ? "Поставьте устройство к краю экрана: курсор Mac перейдёт на него за этот край"
+                            : m.edgeActive == d.id ? "Сейчас мышь и клавиатура на устройстве · назад — обратно за край или Esc"
+                            : !m.edgeOn ? "\(side!.title) от Mac · выключено в настройках «Мостика»"
+                            : m.edgeReady.contains(d.id) ? "\(side!.title) от Mac · проведите мышью за край; файлы — бросьте на полосу у края"
+                            : "\(side!.title) от Mac · ждём устройство: включите на нём «Мостик · управление» и «Общая мышь и клавиатура» для этого Mac") {
+                        Picker("", selection: Binding(get: { side?.rawValue ?? "" }, set: { m.placeEdge(d.id, EdgeSide(rawValue: $0)) })) {
+                            Text("Не размещено").tag("")
+                            ForEach(EdgeSide.allCases) { Text($0.title).tag($0.rawValue) }
+                        }
+                        .labelsHidden()
+                        .frame(width: 150)
+                    }
+                }
                 if let mode = m.desks[d.id] {
                     Row(icon: "display.2", title: mode == 0 ? "Второй экран Mac" : "Управление Mac",
                         subtitle: mode == 0 ? "Монитор справа от основного показан на устройстве · перетащите туда окна"
@@ -640,6 +656,11 @@ struct SettingsPage: View {
                             .buttonStyle(.borderless).help("Больше не показывать устройствам")
                     }
                 }
+            }
+            Card(title: "Клавиатура и мышь", subtitle: "Устройство ставится к краю экрана в его карточке. Курсор, ушедший за этот край, управляет устройством без отладки; назад — обратно за край или Esc.") {
+                SwitchRow(title: "Общая мышь и клавиатура",
+                          subtitle: "На устройстве нужна служба «Мостик · управление» (специальные возможности Android), на Mac — «Универсальный доступ» для «Мостика»",
+                          last: true, isOn: m.edgeOn) { m.edgeOn = $0 }
             }
             Card(title: "Служба") {
                 Row(icon: "antenna.radiowaves.left.and.right", title: "Найти устройства", subtitle: "Обновить список устройств в сети") {

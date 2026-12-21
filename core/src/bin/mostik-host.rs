@@ -52,6 +52,8 @@ impl Events for Output {
             Event::DeskScroll { dx, dy } => json!({"desk_scroll":[dx, dy]}),
             Event::DeskPointer { dx, dy } => json!({"desk_pointer":[dx, dy]}),
             Event::DeskButton { button, down } => json!({"desk_button":[button, down]}),
+            // «Клавиатура и мышь»: ответы устройства (ready/off) на пакеты перехода через край.
+            Event::Edge { packet } => json!({"edge":packet}),
             _ => return,
         };
         println!("{}", json!({"from":source,"event":event}));
@@ -154,6 +156,11 @@ fn command(node: &Node, dav: Option<&dav::Gateway>, v: Value) -> Result<bool> {
         }
         "active" => {
             node.set_active(value == "yes");
+            true
+        }
+        // Пакеты перехода идут потоком: потерянный (устройство ушло) — не ошибка, следующий ping всё уточнит.
+        "edge" => {
+            let _ = node.send_edge(id, value);
             true
         }
         // Показ экрана закончен на Mac (закрыли или ошибка): планшет выходит из режима.
