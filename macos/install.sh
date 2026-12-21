@@ -13,8 +13,8 @@ fi
 app="$HOME/Applications/Мостик.app"
 mkdir -p "$app/Contents/MacOS"
 xcrun swiftc -swift-version 5 -O -target "$(uname -m)-apple-macos$MACOSX_DEPLOYMENT_TARGET" -framework AppKit -framework SwiftUI -framework UserNotifications -framework NetFS -framework QuickLookThumbnailing \
-  -framework VideoToolbox -framework CoreMedia -Xlinker -weak_framework -Xlinker ScreenCaptureKit -import-objc-header macos/VirtualDisplay.h \
-    macos/main.swift macos/Model.swift macos/Views.swift macos/Screen.swift macos/Desk.swift macos/Edge.swift -o "$app/Contents/MacOS/Mostik"
+  -framework VideoToolbox -framework CoreMedia -framework CoreAudio -framework AVFoundation -Xlinker -weak_framework -Xlinker ScreenCaptureKit -import-objc-header macos/VirtualDisplay.h \
+    macos/main.swift macos/Model.swift macos/Views.swift macos/Screen.swift macos/Desk.swift macos/Edge.swift macos/Audio.swift -o "$app/Contents/MacOS/Mostik"
 icon_tmp="$(mktemp -d)"
 trap 'rm -rf "$icon_tmp"' EXIT
 xcrun swiftc -swift-version 5 -O -target "$(uname -m)-apple-macos$MACOSX_DEPLOYMENT_TARGET" -framework AppKit macos/icon.swift -o "$icon_tmp/mkicon"

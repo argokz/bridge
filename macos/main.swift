@@ -166,6 +166,9 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
                         add(sub, "Экран устройства") { [weak self] in self?.model.screen.open(d) }
                     }
                 }
+                if d.audio && MacSound.supported {
+                    add(sub, model.soundTarget == id ? "Вернуть звук на Mac" : "Звук Mac на устройстве") { [weak self] in self?.model.toggleSound(id) }
+                }
                 if let mode = model.desks[id] {
                     add(sub, mode == 0 ? "Закрыть второй экран Mac" : "Закрыть управление Mac") { [weak self] in self?.model.desk.close(id) }
                 }

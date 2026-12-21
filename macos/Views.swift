@@ -254,6 +254,15 @@ struct DeviceCard: View {
                         }
                     }
                 }
+                if d.audio {
+                    let on = m.soundTarget == d.id
+                    Row(icon: on ? "speaker.wave.2.fill" : "speaker.wave.2", title: "Звук Mac на устройстве",
+                        subtitle: !MacSound.supported ? "Нужна macOS 14.2 или новее"
+                            : on ? "Звук Mac играет на устройстве · колонки Mac молчат"
+                            : "Всё, что играет на Mac, — из динамика или наушников устройства") {
+                        Button(on ? "Вернуть на Mac" : "Включить") { m.toggleSound(d.id) }.disabled(!MacSound.supported)
+                    }
+                }
                 if isAndroid(d) {
                     let side = m.edgeSide(d.id)
                     Row(icon: "keyboard", title: "Клавиатура и мышь",

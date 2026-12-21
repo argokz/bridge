@@ -18,7 +18,7 @@ let secretTypes: Set<String> = ["org.nspasteboard.ConcealedType", "org.nspastebo
 struct Device: Identifiable, Equatable {
     var id = "", name = "", model = "", addr = "", folder = ""
     var connected = false, paired = false, favorite = false, autoclip = false
-    var shelf = false, scan = false, presence = false, active = false, charging = false
+    var shelf = false, scan = false, presence = false, active = false, charging = false, audio = false
     var battery = -1, rtt = 0, files = 0, remoteFiles = 0
     init(_ o: Object) {
         id = o["id"] as? String ?? ""; name = o["name"] as? String ?? ""; model = o["model"] as? String ?? ""
@@ -28,6 +28,7 @@ struct Device: Identifiable, Equatable {
         shelf = o["shelf"] as? Bool ?? false; scan = o["scan"] as? Bool ?? false
         presence = o["presence"] as? Bool ?? false; active = o["active"] as? Bool ?? false
         charging = o["charging"] as? Bool ?? false
+        audio = o["audio"] as? Bool ?? false
         battery = o["battery"] as? Int ?? -1; rtt = o["rtt_ms"] as? Int ?? 0
         files = o["files"] as? Int ?? 0; remoteFiles = o["remote_files"] as? Int ?? 0
     }
@@ -92,6 +93,12 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     @Published var screens: [String: ScreenState] = [:]
     lazy var screen = Screens(changed: { [weak self] in self?.screens = $0 },
                               notify: { [weak self] in self?.notify($0, $1) })
+    /// «Звук Mac на устройстве»: куда идёт звук (одно устройство за раз).
+    @Published var soundTarget: String?
+    lazy var sound = MacSound(host: { [weak self] in self?.send($0, $1) },
+                              pcm: { [weak self] in self?.sendBinary(["op": "pcm", "id": $0], $1) },
+                              changed: { [weak self] in self?.soundTarget = $0 },
+                              failed: { [weak self] in self?.notify("\(self?.name($0) ?? ""): звук не включён", $1) })
     /// «Клавиатура и мышь»: край экрана → устройство, общий переключатель, готовые устройства и где сейчас курсор.
     @Published var edgeSides: [String: String] {
         didSet { UserDefaults.standard.set(edgeSides, forKey: "edgeSides"); updateEdges() }
@@ -184,6 +191,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
                 guard let self = self, !self.stopping else { return }
                 // Курсор не должен остаться спрятанным на устройстве.
                 self.edges.stop()
+                self.sound.stop(tell: false)
                 alert("Служба Мостика остановилась. Проверьте доступ к сети и порты 47820–47822.")
                 self.onQuit?()
             }
@@ -218,6 +226,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         stopping = true
         desk.stopAll()
         edges.stop()
+        sound.stop(tell: true)
         send("shutdown")
         input.fileHandleForWriting.closeFile()
     }
@@ -240,11 +249,16 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     }
     /// Кадр H.264 для устройства: строка-заголовок, за ней байты кадра.
     func sendFrame(_ id: String, _ frame: Data, _ pts: UInt64) {
-        guard worker.isRunning, !stopping, frame.count <= 8 << 20,
-              var data = try? JSONSerialization.data(withJSONObject: ["op": "frame", "id": id, "len": frame.count, "pts": pts] as [String: Any])
-        else { return }
+        sendBinary(["op": "frame", "id": id, "pts": pts], frame)
+    }
+    /// Строка-заголовок (с длиной), за ней байты: кадры видео и пакеты звука.
+    func sendBinary(_ header: [String: Any], _ payload: Data) {
+        var h = header
+        h["len"] = payload.count
+        guard worker.isRunning, !stopping, payload.count <= 8 << 20,
+              var data = try? JSONSerialization.data(withJSONObject: h) else { return }
         data.append(10)
-        data.append(frame)
+        data.append(payload)
         try? write(data)
     }
     func sendFolders() {
@@ -282,6 +296,17 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         }
         if let n = e["notif"] as? Object { phoneNotif(n, source, name); return }
         if let packet = e["edge"] as? String { edges.reply(source, packet); return }
+        if e["audio_stop"] as? Bool == true {
+            if sound.target == source {
+                sound.stop(tell: false)
+                if e["failed"] as? Bool == true {
+                    notify("\(name): звук не включён", "Устройство не на связи или не умеет играть звук компьютера")
+                } else {
+                    notify("Звук снова на Mac", "\(name) больше не играет звук Mac")
+                }
+            }
+            return
+        }
         if let keys = e["notif_sync"] as? [String] { syncNotifs(source, Set(keys)); return }
         if let error = e["error"] as? String { notify("Мостик", error); return }
         if let clip = e["clip"] as? String {
@@ -310,6 +335,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         let online = Set(devices.filter(\.connected).map(\.id))
         desk.keep(online)
         updateEdges()
+        if let t = sound.target, !online.contains(t) { sound.stop(tell: false) }
         if let o = offer, !online.contains(o.source) { offer = nil }
         transfers = transfers.filter { online.contains($0.value.source) }
         if let token = s["request_id"] as? String, let code = s["pairing_code"] as? String,
@@ -692,5 +718,27 @@ extension Model {
             s[side.rawValue] = fp
         }
         edgeSides = s
+    }
+}
+
+// MARK: - Звук Mac на устройстве
+
+extension Model {
+    /// Включить звук Mac на устройстве или вернуть его на колонки Mac.
+    func toggleSound(_ fp: String) {
+        if sound.target == fp {
+            sound.stop(tell: true)
+            return
+        }
+        do {
+            try sound.start(fp)
+            // Сообщаем, когда устройство точно согласилось (иначе за секунду придёт отказ).
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self = self, self.sound.target == fp else { return }
+                self.notify("Звук Mac на «\(self.name(fp))»", "Колонки Mac молчат. Вернуть — «Вернуть на Mac» в карточке устройства или «Вернуть на компьютер» на устройстве.")
+            }
+        } catch {
+            notify("\(name(fp)): звук не включён", error.localizedDescription)
+        }
     }
 }

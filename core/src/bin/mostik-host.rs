@@ -54,6 +54,8 @@ impl Events for Output {
             Event::DeskButton { button, down } => json!({"desk_button":[button, down]}),
             // «Клавиатура и мышь»: ответы устройства (ready/off) на пакеты перехода через край.
             Event::Edge { packet } => json!({"edge":packet}),
+            // Устройство вернуло звук (или связь прервалась): колонки Mac снова звучат.
+            Event::AudioStopped => json!({"audio_stop":true}),
             _ => return,
         };
         println!("{}", json!({"from":source,"event":event}));
@@ -159,6 +161,18 @@ fn command(node: &Node, dav: Option<&dav::Gateway>, v: Value) -> Result<bool> {
             true
         }
         // Пакеты перехода идут потоком: потерянный (устройство ушло) — не ошибка, следующий ping всё уточнит.
+        // «Звук Mac на устройстве»: 48 кГц стерео, пакеты приходят командой pcm.
+        "audio-start" => {
+            // Не вышло — одно событие с причиной (без общей ошибки): Mac вернёт звук на колонки.
+            if !node.audio_start(id.clone(), 48000, 2) {
+                println!("{}", json!({"from":id,"event":{"audio_stop":true,"failed":true}}));
+            }
+            true
+        }
+        "audio-stop" => {
+            node.audio_stop(id);
+            true
+        }
         "edge" => {
             let _ = node.send_edge(id, value);
             true
@@ -213,8 +227,8 @@ async fn main() -> Result<()> {
             break;
         }
         let v: Value = serde_json::from_str(&line)?;
-        // Кадр видео для планшета: за строкой-заголовком идут `len` байт H.264 (Annex-B).
-        if v["op"] == "frame" {
+        // Кадр видео (frame) или звук (pcm) для устройства: за строкой-заголовком идут `len` байт.
+        if v["op"] == "frame" || v["op"] == "pcm" {
             let len = v["len"].as_u64().unwrap_or(0) as usize;
             if len > MAX_FRAME {
                 // Ядро такой кадр всё равно не отправит: пропускаем, не сбивая разбор трубы.
@@ -224,7 +238,11 @@ async fn main() -> Result<()> {
             let mut data = vec![0u8; len];
             stdin.read_exact(&mut data)?;
             let id = v["id"].as_str().unwrap_or_default().to_owned();
-            node.desk_frame(id, data, v["pts"].as_u64().unwrap_or(0));
+            if v["op"] == "pcm" {
+                node.audio_push(id, data);
+            } else {
+                node.desk_frame(id, data, v["pts"].as_u64().unwrap_or(0));
+            }
             continue;
         }
         match command(&node, gateway.as_ref(), v) {
