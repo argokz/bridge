@@ -141,6 +141,9 @@ class LinkService : Service() {
         events.trySend("" to Event.ShelfChanged)
 
         registerReceiver(battery, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        // «Не беспокоить» на телефоне сменили — сообщить компьютерам, с которыми он синхронизируется.
+        registerReceiver(DndShare.changed, IntentFilter(android.app.NotificationManager.ACTION_INTERRUPTION_FILTER_CHANGED))
+        DndShare.publish(this)
         mediaObserver = AutoSync.observer(this, scope)
         runCatching { contentResolver.registerContentObserver(android.provider.MediaStore.Files.getContentUri("external"), true, mediaObserver!!) }
         registerReceiver(wakeUp, IntentFilter(Intent.ACTION_SCREEN_ON).apply {
@@ -165,7 +168,7 @@ class LinkService : Service() {
     }
 
     override fun onDestroy() {
-        runCatching { unregisterReceiver(battery); unregisterReceiver(wakeUp) }
+        runCatching { unregisterReceiver(battery); unregisterReceiver(wakeUp); unregisterReceiver(DndShare.changed) }
         mediaObserver?.let { runCatching { contentResolver.unregisterContentObserver(it) } }
         runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(netCb) }
         stopRing()
@@ -219,6 +222,7 @@ class LinkService : Service() {
             is Event.Continue -> if (!e.back && e.token != ContinueActivity.showing &&
                 (allowed(id, "handoff") || e.kind.toInt() == 0)) offerContinue(id, sender, e)
             is Event.ContinueTaken -> {}
+            is Event.Dnd -> if (Core.device(id)?.paired == true) withContext(Dispatchers.Main) { DndShare.remote(this@LinkService, id, e.on) }
             // «Отклонить» или «Ответить» с компьютера — только если звонки ему разрешены.
             is Event.CallControl -> if (Core.device(id)?.paired == true && allowed(id, "calls")) NotifService.call(e.action.toInt())
             // Кнопки и медиаклавиши компьютера → плеер телефона (только от сопряжённого).

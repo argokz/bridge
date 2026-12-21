@@ -202,8 +202,10 @@ fn command(node: &Node, dav: Option<&dav::Gateway>, v: Value) -> Result<bool> {
             true
         }
         "call-control" => node.call_control(id, field("action").parse()?),
+        // Список устройств, с которыми синхронизируется «Не беспокоить», — в поле to (JSON-массив).
         "dnd" => {
-            node.set_dnd(value == "yes");
+            let to: Vec<String> = serde_json::from_str(&field("to")).unwrap_or_default();
+            node.set_dnd(to, value == "yes");
             true
         }
         "audio-stop" => {

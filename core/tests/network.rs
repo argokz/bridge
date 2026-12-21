@@ -1150,7 +1150,8 @@ async fn phone_media_call_and_dnd_reach_peer_controls_come_back_and_state_replay
     wait(|| events(&pc).iter().any(|e| matches!(e, Event::Call { state, number, name } if *state == call::RINGING && number == "+77001234567" && name == "Мама"))).await;
     assert!(pc.node.call_control(tab.id(), call::REJECT));
     wait(|| events(&tab).iter().any(|e| matches!(e, Event::CallControl { action } if *action == call::REJECT))).await;
-    assert_eq!(pc.node.set_dnd(true), 1);
+    assert_eq!(pc.node.set_dnd(vec![], true), 0, "«Не беспокоить» — только тем, с кем синхронизация");
+    assert_eq!(pc.node.set_dnd(vec![tab.id()], true), 1);
     wait(|| events(&tab).iter().any(|e| matches!(e, Event::Dnd { on: true }))).await;
     // Переподключение: новому соединению — текущая музыка (с обложкой этого трека), звонок и «Не беспокоить».
     tab.node.media_update(vec![pc.id()], "Музыка".into(), "Третья".into(), "".into(), "".into(), 1, 0, true, vec![3; 10]);

@@ -280,6 +280,11 @@ struct DeviceCard: View {
                         .frame(width: 150)
                     }
                 }
+                if isAndroid(d) {
+                    SwitchRow(title: "«Не беспокоить» вместе с Mac",
+                              subtitle: "Включили на Mac — включится на устройстве, и наоборот (настройка — в «Мостик» → Настройки → Телефон на Mac)",
+                              isOn: m.dndDevices.contains(d.id)) { m.focus.set(d.id, $0) }
+                }
                 if let mode = m.desks[d.id] {
                     Row(icon: "display.2", title: mode == 0 ? "Второй экран Mac" : "Управление Mac",
                         subtitle: mode == 0 ? "Монитор справа от основного показан на устройстве · перетащите туда окна"
@@ -741,6 +746,16 @@ struct SettingsPage: View {
                 SwitchRow(title: "Музыка телефона в «Сейчас играет»",
                           subtitle: "Что играет на телефоне — в Пункте управления Mac; кнопки и медиаклавиши управляют плеером телефона. На телефоне нужен доступ к уведомлениям для «Мостика».",
                           isOn: m.phoneMediaOn) { m.phoneMediaOn = $0 }
+                Row(icon: "moon", title: "«Не беспокоить» вместе с телефоном",
+                    subtitle: m.dndDenied
+                        ? "Чтобы видеть «Фокус» Mac, дайте «Мостику» «Полный доступ к диску». Включается в карточке устройства."
+                        : "Включается в карточке устройства. На Mac «Фокус» от телефона включают Команды «\(FocusSync.onShortcut)» и «\(FocusSync.offShortcut)» (действие «Включить/выключить фокус»); на телефоне нужен «Доступ к режиму „Не беспокоить“».") {
+                    if m.dndDenied {
+                        Button("Открыть") {
+                            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!)
+                        }
+                    }
+                }
                 Row(icon: "phone", title: "Звонки телефона",
                     subtitle: "Входящий звонок — уведомление с «Отклонить» и «Ответить на телефоне». Включается на телефоне: «Мостик» → карточка Mac → «Звонки на …» (нужен доступ к уведомлениям).",
                     last: true) { EmptyView() }
