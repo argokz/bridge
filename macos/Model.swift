@@ -198,10 +198,18 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     }
     @Published var edgeReady: Set<String> = []
     @Published var edgeActive: String?
-    lazy var edges = Edges(send: { [weak self] in self?.send("edge", $0, $1) },
-                           notify: { [weak self] in self?.notify($0, $1) },
-                           sendFiles: { [weak self] in self?.sendFiles($0, $1) },
-                           changed: { [weak self] in self?.edgeReady = $0; self?.edgeActive = $1 })
+    lazy var edges: Edges = {
+        let e = Edges(send: { [weak self] in self?.send("edge", $0, $1) },
+                      notify: { [weak self] in self?.notify($0, $1) },
+                      sendFiles: { [weak self] in self?.sendFiles($0, $1) },
+                      changed: { [weak self] in self?.edgeReady = $0; self?.edgeActive = $1 })
+        e.access = { [weak self] ok in if self?.edgeDenied == ok { self?.edgeDenied = !ok } }
+        return e
+    }()
+    /// Перехват мыши не дали (нет «Универсального доступа»): курсор за край не уйдёт.
+    @Published var edgeDenied = false
+    /// Разрешения macOS для окна настроек: универсальный доступ, запись экрана, полный доступ к диску.
+    @Published var permissions = Permissions()
     /// Экран Mac на устройствах: устройство → режим (0 — второй экран, 1 — управление Mac).
     @Published var desks: [String: Int] = [:]
     lazy var desk = Desks(changed: { [weak self] in self?.desks = $0 },
@@ -947,5 +955,24 @@ extension Model {
         content.sound = first ? .default : nil
         if #available(macOS 12, *) { content.interruptionLevel = .timeSensitive }
         notices.add(UNNotificationRequest(identifier: id, content: content, trigger: nil), withCompletionHandler: nil)
+    }
+}
+
+// MARK: - Разрешения macOS
+
+struct Permissions: Equatable {
+    var accessibility = AXIsProcessTrusted()
+    var screen = CGPreflightScreenCaptureAccess()
+    var disk = FocusFile.read() != nil
+}
+
+extension Model {
+    func refreshPermissions() {
+        let now = Permissions()
+        if now != permissions { permissions = now }
+    }
+    /// Открыть нужный раздел «Конфиденциальность и безопасность».
+    func openPrivacy(_ pane: String) {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane)!)
     }
 }

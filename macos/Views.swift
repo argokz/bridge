@@ -267,7 +267,8 @@ struct DeviceCard: View {
                 if isAndroid(d) {
                     let side = m.edgeSide(d.id)
                     Row(icon: "keyboard", title: "Клавиатура и мышь",
-                        subtitle: side == nil ? "Поставьте устройство к краю экрана: курсор Mac перейдёт на него за этот край"
+                        subtitle: side != nil && m.edgeDenied ? "Не работает: дайте «Мостику» «Универсальный доступ» (Настройки → Конфиденциальность и безопасность)"
+                            : side == nil ? "Поставьте устройство к краю экрана: курсор Mac перейдёт на него за этот край"
                             : m.edgeActive == d.id ? "Сейчас мышь и клавиатура на устройстве · назад — обратно за край или Esc"
                             : !m.edgeOn ? "\(side!.title) от Mac · выключено в настройках «Мостика»"
                             : m.edgeReady.contains(d.id) ? "\(side!.title) от Mac · проведите мышью за край; файлы — бросьте на полосу у края"
@@ -278,6 +279,9 @@ struct DeviceCard: View {
                         }
                         .labelsHidden()
                         .frame(width: 150)
+                        if side != nil && m.edgeDenied {
+                            Button("Открыть") { m.openPrivacy("Privacy_Accessibility") }
+                        }
                     }
                 }
                 if isAndroid(d) {
@@ -676,13 +680,16 @@ struct SettingsPage: View {
     var body: some View {
         // Автозапуск могли поменять в Системных настройках: сверяемся при показе и возвращении в «Мостик».
         content
-            .onAppear { m.loginItem = LoginItem.enabled }
+            .onAppear { m.loginItem = LoginItem.enabled; m.refreshPermissions() }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 m.loginItem = LoginItem.enabled
+                m.refreshPermissions()
             }
     }
     var content: some View {
         PageScroll {
+            PermissionsCard()
+            PlacementCard()
             Card(title: "Файлы") {
                 Row(icon: "tray.and.arrow.down", title: "Папка для принятых файлов", subtitle: m.downloadDir + " / имя устройства · ID") {
                     Button { m.openFolder(m.downloadDir) } label: { Image(systemName: "folder") }.help("Открыть папку")
@@ -805,5 +812,85 @@ extension ShelfItem {
     /// Файл или картинка записи, если он есть на этом Mac.
     var localFile: URL? {
         ["file", "image"].contains(kind) && FileManager.default.fileExists(atPath: path) ? URL(fileURLWithPath: path) : nil
+    }
+}
+
+// MARK: - Разрешения и расположение
+
+/// Какие разрешения macOS есть у «Мостика» и что без них не работает.
+struct PermissionsCard: View {
+    @EnvironmentObject var m: Model
+    var body: some View {
+        let p = m.permissions
+        if !(p.accessibility && p.screen && p.disk) {
+            Card(title: "Разрешения macOS", subtitle: "Без них часть функций не работает. После выдачи перезапустите «Мостик». Нет «Мостика» в списке — «+» → Программы → «Мостик».") {
+                if !p.accessibility {
+                    Row(icon: "exclamationmark.triangle", title: "Универсальный доступ",
+                        subtitle: "Клавиатура и мышь на устройстве, второй экран (касания), блокировка, Quick Look в Просмотре") {
+                        Button("Открыть") { m.openPrivacy("Privacy_Accessibility") }
+                    }
+                }
+                if !p.screen {
+                    Row(icon: "exclamationmark.triangle", title: "Запись экрана и системного звука",
+                        subtitle: "Второй экран и «Управлять Mac» с планшета, звук Mac на устройстве") {
+                        Button("Открыть") { m.openPrivacy("Privacy_ScreenCapture") }
+                    }
+                }
+                if !p.disk {
+                    Row(icon: "exclamationmark.triangle", title: "Полный доступ к диску",
+                        subtitle: "«Не беспокоить» вместе с телефоном (видеть «Фокус» Mac)", last: true) {
+                        Button("Открыть") { m.openPrivacy("Privacy_AllFiles") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Расположение устройств вокруг экрана Mac (как в Linux): курсор уходит на устройство за этот край.
+struct PlacementCard: View {
+    @EnvironmentObject var m: Model
+    var body: some View {
+        Card(title: "Расположение устройств",
+             subtitle: "Где стоит устройство относительно экрана Mac. Курсор, ушедший за этот край, управляет им; файл, перетащенный к краю, уходит на него.") {
+            VStack(spacing: 8) {
+                tile(.top)
+                HStack(spacing: 8) {
+                    tile(.left)
+                    VStack(spacing: 2) {
+                        Image(systemName: "laptopcomputer").font(.title2)
+                        Text("Этот Mac").font(.headline)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 66)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.accentColor.opacity(0.12)))
+                    tile(.right)
+                }
+                tile(.bottom)
+                if m.edgeDenied && !m.edgeSides.isEmpty {
+                    Label("Курсор не перейдёт: нужен «Универсальный доступ» (см. «Разрешения macOS» выше)", systemImage: "exclamationmark.triangle")
+                        .font(.caption).foregroundColor(.orange)
+                }
+            }
+            .padding(12)
+        }
+    }
+
+    func tile(_ side: EdgeSide) -> some View {
+        let fp = m.edgeSides[side.rawValue]
+        let d = fp.flatMap { m.device($0) }
+        let status = d == nil ? "＋" : (d!.connected ? (m.edgeReady.contains(d!.id) ? "● " : "◐ ") : "○ ") + d!.name
+        return Menu {
+            Button("Никого") { if let fp = fp { m.placeEdge(fp, nil) } }
+            ForEach(m.paired.filter(isAndroid)) { dev in
+                Button(dev.name) { m.placeEdge(dev.id, side) }
+            }
+        } label: {
+            // Меню в стиле кнопки показывает одну строку: сторона и устройство вместе.
+            Text(side.title + ": " + status).lineLimit(1)
+        }
+        .menuStyle(.borderlessButton)
+        .frame(maxWidth: 220)
+        .background(RoundedRectangle(cornerRadius: 10).stroke(Color(nsColor: .separatorColor)))
+        .help(d == nil ? "Выберите устройство у этого края" : "● готово · ◐ ждём устройство · ○ не на связи")
     }
 }

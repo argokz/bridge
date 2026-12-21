@@ -175,6 +175,8 @@ final class Edges {
     private let sendFiles: (String, [String]) -> Void
     /// Готовые устройства и то, на котором сейчас курсор.
     private let changed: (Set<String>, String?) -> Void
+    /// Есть ли перехват событий (false — macOS не дала «Универсальный доступ»).
+    var access: (Bool) -> Void = { _ in }
 
     private var devices: [String: Device] = [:]
     private var sides: [String: String] = [:]
@@ -370,6 +372,7 @@ final class Edges {
             let edges = Unmanaged<Edges>.fromOpaque(info).takeUnretainedValue()
             return edges.handle(type, event).map { Unmanaged.passUnretained($0) }
         }, userInfo: me) else {
+            access(false)
             if !warned {
                 warned = true
                 _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
@@ -379,6 +382,7 @@ final class Edges {
             return
         }
         tap = port
+        access(true)
         tapSource = CFMachPortCreateRunLoopSource(nil, port, 0)
         CFRunLoopAddSource(CFRunLoopGetMain(), tapSource, .commonModes)
         CGEvent.tapEnable(tap: port, enable: true)

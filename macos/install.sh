@@ -34,9 +34,14 @@ xcrun swiftc -swift-version 5 -O -target "$(uname -m)-apple-macos$MACOSX_DEPLOYM
 install -m644 macos/Info.plist "$app/Contents/Info.plist"
 install -m644 macos/Mostik.sdef "$app/Contents/Resources/Mostik.sdef"
 plutil -lint "$app/Contents/Info.plist"
-codesign --force --sign - "$app/Contents/MacOS/mostik-host"
-codesign --force --sign - "$app/Contents/MacOS/mostik-native"
-codesign --force --sign - "$app"
+# Подпись: локальный сертификат (./macos/make-signing-cert.sh) — тогда разрешения macOS переживают пересборки;
+# без него — ad-hoc, и разрешения придётся выдавать заново после каждой сборки.
+sign="-"
+cert="$(security find-certificate -c "Мостик — локальная подпись" -Z "$HOME/Library/Keychains/login.keychain-db" 2>/dev/null | awk '/SHA-1 hash:/ {print $3; exit}')"
+if [[ -n "$cert" ]]; then sign="$cert"; else echo "Подпись ad-hoc: чтобы разрешения не слетали после пересборки, один раз запустите ./macos/make-signing-cert.sh"; fi
+codesign --force --sign "$sign" "$app/Contents/MacOS/mostik-host"
+codesign --force --sign "$sign" "$app/Contents/MacOS/mostik-native"
+codesign --force --sign "$sign" "$app"
 codesign --verify --deep "$app"
 # Расширение: папка для «Загрузить распакованное» и манифесты моста для найденных браузеров (как install.sh в Linux).
 ext_id=$(tr -d '[:space:]' < browser-extension/EXTENSION_ID)
