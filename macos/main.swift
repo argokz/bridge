@@ -26,6 +26,7 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
         model.onQuit = { NSApp.terminate(nil) }
         model.onPair = { [weak self] token, code, name in self?.pair(token, code, name) }
         model.onShowPhotos = { [weak self] in self?.show(.photos) }
+        model.onShowWindow = { [weak self] in self?.show(.devices) }
         model.start()
         // Число устройств на связи — рядом со значком; там же ждущие отправки файлы.
         model.$devices.receive(on: RunLoop.main).sink { [weak self] list in

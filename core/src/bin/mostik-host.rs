@@ -173,6 +173,11 @@ fn command(node: &Node, dav: Option<&dav::Gateway>, v: Value) -> Result<bool> {
             node.audio_stop(id);
             true
         }
+        // Расширение браузера: открытая вкладка — «Продолжить с Mac» на устройствах (пустая ссылка — снять).
+        "activity" => {
+            node.set_activity(value, field("title"));
+            true
+        }
         "edge" => {
             let _ = node.send_edge(id, value);
             true

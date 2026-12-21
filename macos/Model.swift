@@ -130,6 +130,12 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
 
     var onPair: ((String, String, String) -> Void)?
     var onQuit: (() -> Void)?
+    var onShowWindow: (() -> Void)?
+    /// Расширение браузера (через программу mostik-native).
+    lazy var browser = BrowserBridge { [weak self] in self?.browserRequest($0) ?? ["ok": false] }
+    private var browserSent: NSDictionary?
+    /// Служба прислала первое состояние: список устройств известен.
+    var hostReady = false
 
     let worker = Process()
     let input = Pipe()
@@ -182,6 +188,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         // Служба упала — запись в трубу не должна убивать приложение сигналом.
         signal(SIGPIPE, SIG_IGN)
         _ = desk
+        browser.start()
         worker.executableURL = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("mostik-host")
         worker.arguments = [Host.current().localizedName ?? "Mac"]
         worker.standardInput = input
@@ -226,6 +233,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         stopping = true
         desk.stopAll()
         edges.stop()
+        browser.stop()
         sound.stop(tell: true)
         send("shutdown")
         input.fileHandleForWriting.closeFile()
@@ -329,12 +337,19 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         }
     }
     func receiveState(_ s: Object) {
+        hostReady = true
         devices = (s["devices"] as? [Object] ?? []).map(Device.init)
         searching = s["searching"] as? Bool ?? false
         downloadDir = s["download_dir"] as? String ?? downloadDir
         let online = Set(devices.filter(\.connected).map(\.id))
         desk.keep(online)
         updateEdges()
+        // Расширению — только когда список устройств для него изменился.
+        let forBrowser = browserDevices as NSDictionary
+        if forBrowser != browserSent {
+            browserSent = forBrowser
+            browser.broadcast(browserDevices)
+        }
         if let t = sound.target, !online.contains(t) { sound.stop(tell: false) }
         if let o = offer, !online.contains(o.source) { offer = nil }
         transfers = transfers.filter { online.contains($0.value.source) }
