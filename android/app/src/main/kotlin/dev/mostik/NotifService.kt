@@ -13,7 +13,7 @@ import uniffi.mostik_core.NotifData
 class NotifService : NotificationListenerService() {
     companion object {
         @Volatile private var inst: NotifService? = null
-        fun snapshot() { inst?.let { s -> s.scope.launch { s.sync() } } }
+        fun snapshot() { inst?.let { s -> s.scope.launch { s.sync(); MediaShare.refresh() } } }
         fun dismiss(key: String) { inst?.let { s -> s.scope.launch { if (s.find(key) != null) s.cancelNotification(key) } } }
         fun action(key: String, i: Int) { inst?.perform(key, i, null) }
         fun reply(key: String, i: Int, text: String) { inst?.perform(key, i, text) }
@@ -22,9 +22,10 @@ class NotifService : NotificationListenerService() {
     private val pending = mutableMapOf<String, Job>()
     private val sent = mutableMapOf<String, MutableMap<String, Int>>()
 
-    override fun onListenerConnected() { inst = this; sync() }
-    override fun onListenerDisconnected() { inst = null }
-    override fun onDestroy() { if (inst === this) inst = null; scope.cancel(); super.onDestroy() }
+    // Доступ к уведомлениям даёт и доступ к плеерам: «Сейчас играет» для компьютера (MediaShare).
+    override fun onListenerConnected() { inst = this; sync(); MediaShare.start(this) }
+    override fun onListenerDisconnected() { inst = null; MediaShare.stop() }
+    override fun onDestroy() { if (inst === this) inst = null; MediaShare.stop(); scope.cancel(); super.onDestroy() }
 
     private fun find(key: String) = runCatching { getActiveNotifications(arrayOf(key)).firstOrNull() }.getOrNull()
         ?.takeIf { toData(it) != null }

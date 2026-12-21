@@ -119,6 +119,25 @@ impl Book {
         Path::new(&root).join(format!("{} · {}", files::sanitize(&r.name), &r.fp[..10]))
     }
 }
+impl Node {
+    /// Соседям с mostik/13, которых пропускает `to`.
+    fn to_phone_peers(&self, m: Msg, to: impl Fn(&str) -> bool) -> u32 {
+        let links: Vec<_> = self.h.registry.lock().unwrap().links.values().cloned().collect();
+        links
+            .iter()
+            .filter(|l| to(&l.fp))
+            .filter(|l| l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.phone) && l.send(m.clone()))
+            .count() as u32
+    }
+}
+/// Состояние телефона для новых соседей (mostik/13).
+#[derive(Default)]
+struct PhoneState {
+    /// Что играет, когда отправлено и кому можно.
+    media: Option<(Msg, std::time::Instant, std::collections::HashSet<String>)>,
+    call: Option<Msg>,
+    dnd: Option<bool>,
+}
 fn valid_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit())
 }
@@ -144,6 +163,8 @@ pub(crate) struct Peer {
     pub scan: bool,
     /// Сосед сообщает, работают ли за ним (протокол mostik/12).
     pub presence: bool,
+    /// Сосед понимает музыку, звонки и «Не беспокоить» (протокол mostik/13).
+    pub phone: bool,
     /// За соседом сейчас работают.
     active: bool,
     /// Доступ к файлам соседа, который он дал нам.
@@ -295,6 +316,8 @@ struct Hub {
     scan: AtomicBool,
     /// Работают ли сейчас за этим устройством (сообщаем соседям mostik/12).
     active: AtomicBool,
+    /// Последние «что играет», звонок и «Не беспокоить» этого устройства: новый сосед получает их сразу (mostik/13).
+    phone_state: Mutex<PhoneState>,
     shutdown: Notify,
 }
 impl Hub {
@@ -551,6 +574,7 @@ impl Node {
             stop: AtomicBool::new(false),
             scan: AtomicBool::new(true),
             active: AtomicBool::new(false),
+            phone_state: Mutex::default(),
             shutdown: Notify::new(),
         });
         {
@@ -1142,6 +1166,56 @@ impl Node {
             .filter(|l| l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.presence) && l.send(Msg::Active { active }))
             .count() as u32
     }
+    /// Устройство: что сейчас играет (пустой app — ничего) — только соседям из `to` (кому пользователь разрешил).
+    /// art — обложка; пустая — та же, что уже была у этого трека (та же программа, название и исполнитель).
+    #[allow(clippy::too_many_arguments)]
+    pub fn media_update(&self, to: Vec<String>, app: String, title: String, artist: String, album: String, duration_ms: u64, position_ms: u64, playing: bool, art: Vec<u8>) -> u32 {
+        let cut = |s: String| s.chars().take(300).collect::<String>();
+        let art = if art.len() > msg::MAX_ART { Vec::new() } else { art };
+        let m = Msg::Media { app: cut(app), title: cut(title), artist: cut(artist), album: cut(album), duration_ms, position_ms, playing, art };
+        let to: std::collections::HashSet<String> = to.into_iter().collect();
+        let mut st = self.h.phone_state.lock().unwrap();
+        // Новому соседу — с обложкой, если она уже была у этого же трека.
+        let keep = match (st.media.as_ref().map(|s| &s.0), &m) {
+            (Some(Msg::Media { app: pa, title: pt, artist: pr, art: a, .. }), Msg::Media { app, title, artist, art, .. })
+                if art.is_empty() && pa == app && pt == title && pr == artist => a.clone(),
+            _ => Vec::new(),
+        };
+        let mut saved = m.clone();
+        if let Msg::Media { art, .. } = &mut saved {
+            if art.is_empty() {
+                *art = keep;
+            }
+        }
+        st.media = Some((saved, std::time::Instant::now(), to.clone()));
+        // Рассылка под тем же замком, что и повтор новым соседям: порядок не путается.
+        self.to_phone_peers(m, |fp| to.contains(fp))
+    }
+    /// Компьютер: управление плеером устройства (msg::media::*).
+    pub fn media_control(&self, fp: String, action: u8, position_ms: u64) -> bool {
+        action <= msg::media::SEEK && self.to_phone_peers(Msg::MediaControl { action, position_ms }, |f| f == fp) > 0
+    }
+    /// Устройство: состояние звонка (msg::call::IDLE, RINGING, OFFHOOK).
+    pub fn call_update(&self, state: u8, number: String, name: String) -> u32 {
+        if state > msg::call::OFFHOOK {
+            return 0;
+        }
+        let m = Msg::Call { state, number: number.chars().take(64).collect(), name: label(&name) };
+        let mut st = self.h.phone_state.lock().unwrap();
+        // Закончившийся звонок новым соседям не нужен.
+        st.call = (state != msg::call::IDLE).then(|| m.clone());
+        self.to_phone_peers(m, |_| true)
+    }
+    /// Компьютер: ответ на звонок (msg::call::REJECT, SILENCE, ANSWER).
+    pub fn call_control(&self, fp: String, action: u8) -> bool {
+        action <= msg::call::ANSWER && self.to_phone_peers(Msg::CallControl { action }, |f| f == fp) > 0
+    }
+    /// «Не беспокоить» здесь включили или выключили: сообщить соседям.
+    pub fn set_dnd(&self, on: bool) -> u32 {
+        let mut st = self.h.phone_state.lock().unwrap();
+        st.dnd = Some(on);
+        self.to_phone_peers(Msg::Dnd { on }, |_| true)
+    }
     pub fn request_scan(&self, fp: String) -> bool {
         self.h.link(&fp).is_some_and(|l| {
             l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.scan) && l.send(Msg::ScanRequest)
@@ -1574,13 +1648,14 @@ async fn session(
             .and_then(|v| v.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
         let protocol = negotiated.as_ref().and_then(|d| d.protocol.as_deref());
         st.peer = Some(Peer {
-            shelf: matches!(protocol, Some(tls::SHELF | tls::EDGE | tls::FILES | tls::CONTINUE | tls::AUDIO | tls::SCAN | tls::PRESENCE)),
-            edge: matches!(protocol, Some(tls::EDGE | tls::FILES | tls::CONTINUE | tls::AUDIO | tls::SCAN | tls::PRESENCE)),
-            files: matches!(protocol, Some(tls::FILES | tls::CONTINUE | tls::AUDIO | tls::SCAN | tls::PRESENCE)),
-            cont: matches!(protocol, Some(tls::CONTINUE | tls::AUDIO | tls::SCAN | tls::PRESENCE)),
-            audio: matches!(protocol, Some(tls::AUDIO | tls::SCAN | tls::PRESENCE)),
-            scan: matches!(protocol, Some(tls::SCAN | tls::PRESENCE)),
-            presence: protocol == Some(tls::PRESENCE),
+            shelf: matches!(protocol, Some(tls::SHELF | tls::EDGE | tls::FILES | tls::CONTINUE | tls::AUDIO | tls::SCAN | tls::PRESENCE | tls::PHONE)),
+            edge: matches!(protocol, Some(tls::EDGE | tls::FILES | tls::CONTINUE | tls::AUDIO | tls::SCAN | tls::PRESENCE | tls::PHONE)),
+            files: matches!(protocol, Some(tls::FILES | tls::CONTINUE | tls::AUDIO | tls::SCAN | tls::PRESENCE | tls::PHONE)),
+            cont: matches!(protocol, Some(tls::CONTINUE | tls::AUDIO | tls::SCAN | tls::PRESENCE | tls::PHONE)),
+            audio: matches!(protocol, Some(tls::AUDIO | tls::SCAN | tls::PRESENCE | tls::PHONE)),
+            scan: matches!(protocol, Some(tls::SCAN | tls::PRESENCE | tls::PHONE)),
+            presence: matches!(protocol, Some(tls::PRESENCE | tls::PHONE)),
+            phone: protocol == Some(tls::PHONE),
             active: false,
             remote_files: 0,
             conn_id: cid,
@@ -1613,6 +1688,29 @@ async fn session(
     l.offer_files();
     if l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.presence) {
         l.send(Msg::Active { active: h.active.load(Ordering::Acquire) });
+    }
+    if l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.phone) {
+        // Под замком: обновление, пришедшее одновременно, не обгонит повтор (порядок для этого соседа сохранится).
+        let st = h.phone_state.lock().unwrap();
+        if let Some((m, at, to)) = &st.media {
+            if to.contains(&l.fp) {
+                let mut m = m.clone();
+                // Трек играл всё это время: позиция ушла вперёд.
+                if let Msg::Media { position_ms, duration_ms, playing: true, .. } = &mut m {
+                    *position_ms += at.elapsed().as_millis() as u64;
+                    if *duration_ms > 0 {
+                        *position_ms = (*position_ms).min(*duration_ms);
+                    }
+                }
+                l.send(m);
+            }
+        }
+        if let Some(m) = &st.call {
+            l.send(m.clone());
+        }
+        if let Some(on) = st.dnd {
+            l.send(Msg::Dnd { on });
+        }
     }
     h.emit();
     h.flush_notes(&l);
@@ -1724,6 +1822,32 @@ fn dispatch(h: &Hub, l: &Arc<Inner>, cid: u64, m: Msg) {
                 p.remote_files = mode.min(crate::fs::WRITE);
             }
             h.emit();
+        }
+        Msg::Media { app, title, artist, album, duration_ms, position_ms, playing, art } => {
+            if l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.conn_id == cid && p.phone) && art.len() <= msg::MAX_ART {
+                l.emit(Event::Media { app: label(&app), title: label(&title), artist: label(&artist), album: label(&album), duration_ms, position_ms, playing, art });
+            }
+        }
+        Msg::MediaControl { action, position_ms } => {
+            if l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.conn_id == cid && p.phone) && action <= msg::media::SEEK {
+                l.emit(Event::MediaControl { action, position_ms });
+            }
+        }
+        Msg::Call { state, number, name } => {
+            if l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.conn_id == cid && p.phone) && state <= msg::call::OFFHOOK {
+                let number: String = number.chars().filter(|c| c.is_ascii_digit() || matches!(c, '+' | '*' | '#')).take(32).collect();
+                l.emit(Event::Call { state, number, name: label(&name) });
+            }
+        }
+        Msg::CallControl { action } => {
+            if l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.conn_id == cid && p.phone) && action <= msg::call::ANSWER {
+                l.emit(Event::CallControl { action });
+            }
+        }
+        Msg::Dnd { on } => {
+            if l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.conn_id == cid && p.phone) {
+                l.emit(Event::Dnd { on });
+            }
         }
         Msg::Active { active } => {
             if let Some(p) = l.st.lock().unwrap().peer.as_mut().filter(|p| p.conn_id == cid && p.presence) {

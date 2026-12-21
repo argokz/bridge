@@ -98,6 +98,17 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     @Published var batteryInBar: Bool { didSet { UserDefaults.standard.set(batteryInBar, forKey: "batteryInBar") } }
     @Published var batteryWarn: Bool { didSet { UserDefaults.standard.set(batteryWarn, forKey: "batteryWarn") } }
     @Published var loginItem = LoginItem.enabled
+    /// Музыка телефона в «Сейчас играет» Mac (mostik/13).
+    @Published var phoneMediaOn: Bool {
+        didSet { UserDefaults.standard.set(phoneMediaOn, forKey: "phoneMediaOn"); nowPlaying.enabled = phoneMediaOn }
+    }
+    lazy var nowPlaying: PhoneNowPlaying = {
+        let p = PhoneNowPlaying { [weak self] fp, action, position in
+            self?.sendWith("media-control", fp, "", ["action": "\(action)", "position": position])
+        }
+        p.enabled = phoneMediaOn
+        return p
+    }()
     /// Выделенный файл в «Фото» или «Полке» и то, что сейчас открыто в Quick Look (пробел).
     @Published var selectedFile: URL?
     @Published var previewURL: URL?
@@ -228,6 +239,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         edgeOn = d.object(forKey: "edgeOn") as? Bool ?? true
         continueOn = d.object(forKey: "continueOn") as? Bool ?? true
         hotkeysOn = d.object(forKey: "hotkeysOn") as? Bool ?? true
+        phoneMediaOn = d.object(forKey: "phoneMediaOn") as? Bool ?? true
         awayDevice = d.string(forKey: "awayDevice") ?? ""
         awayDelay = d.object(forKey: "awayDelay") as? Int ?? 60
         batteryInBar = d.object(forKey: "batteryInBar") as? Bool ?? true
@@ -383,6 +395,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         }
         if let n = e["notif"] as? Object { phoneNotif(n, source, name); return }
         if let packet = e["edge"] as? String { edges.reply(source, packet); return }
+        if let media = e["media"] as? Object { nowPlaying.update(device: source, media); return }
         if let opened = e["continue_taken"] as? String { cont.taken(opened); return }
         if let b = e["continue_back"] as? Object {
             MacContinue.openBack(kind: (b["kind"] as? NSNumber)?.intValue ?? 0, path: b["path"] as? String ?? "",
@@ -430,6 +443,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         desk.keep(online)
         updateEdges()
         watchBattery()
+        nowPlaying.keep(online)
         updateAway()
         // Расширению — только когда список устройств для него изменился.
         let forBrowser = browserDevices as NSDictionary

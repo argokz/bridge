@@ -203,6 +203,7 @@ internal val requestedTab = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
                                             if (!c.prefs().getBoolean("handoff:${d.id}", true)) c.getSystemService(android.app.NotificationManager::class.java).cancel(8)
                                         }
                                         Toggle("Передавать уведомления", "notices:${d.id}", false) { NotifService.snapshot() }
+                                        Toggle("Музыка в «Сейчас играет» на «${d.name}»", "media:${d.id}", true) { MediaShare.changed(d.id) }
                                         Toggle("Разрешить звуковой поиск", "ring:${d.id}", false)
                                         SmartFolders(d)
                                         if (d.connected) TextButton({ Core.node?.requestClip(d.id) }) { Text("Запросить буфер") }

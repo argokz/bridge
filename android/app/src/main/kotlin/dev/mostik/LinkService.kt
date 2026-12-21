@@ -219,6 +219,10 @@ class LinkService : Service() {
             is Event.Continue -> if (!e.back && e.token != ContinueActivity.showing &&
                 (allowed(id, "handoff") || e.kind.toInt() == 0)) offerContinue(id, sender, e)
             is Event.ContinueTaken -> {}
+            // Кнопки и медиаклавиши компьютера → плеер телефона (только от сопряжённого).
+            is Event.MediaControl -> if (Core.device(id)?.paired == true && allowed(id, "media")) withContext(Dispatchers.Main) {
+                MediaShare.control(e.action.toInt(), e.positionMs.toLong())
+            }
             is Event.AudioStart -> playSound(id, sender, e.rate.toInt(), e.channels.toInt())
             is Event.AudioStopped -> if (sound?.fp == id) stopSound()
             is Event.ScanRequest -> {
