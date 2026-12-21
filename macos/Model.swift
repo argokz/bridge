@@ -98,6 +98,20 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     @Published var batteryInBar: Bool { didSet { UserDefaults.standard.set(batteryInBar, forKey: "batteryInBar") } }
     @Published var batteryWarn: Bool { didSet { UserDefaults.standard.set(batteryWarn, forKey: "batteryWarn") } }
     @Published var loginItem = LoginItem.enabled
+    /// Выделенный файл в «Фото» или «Полке» и то, что сейчас открыто в Quick Look (пробел).
+    @Published var selectedFile: URL?
+    @Published var previewURL: URL?
+    /// Файлы открытой страницы: пробел просматривает только выделенное из них.
+    var previewList: [URL] = []
+    /// Выделить файл (клик): фокус уходит из полей ввода, иначе пробел напечатается в поиске.
+    func select(_ url: URL) {
+        NSApp.keyWindow?.makeFirstResponder(nil)
+        selectedFile = url
+    }
+    func preview(_ url: URL) {
+        select(url)
+        previewURL = url
+    }
     /// Блокировать Mac, когда это устройство ушло со связи ("" — выключено), и через сколько секунд.
     @Published var awayDevice: String { didSet { UserDefaults.standard.set(awayDevice, forKey: "awayDevice"); updateAway() } }
     @Published var awayDelay: Int { didSet { UserDefaults.standard.set(awayDelay, forKey: "awayDelay"); updateAway() } }

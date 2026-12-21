@@ -47,6 +47,20 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
         model.onPair = { [weak self] token, code, name in self?.pair(token, code, name) }
         model.onShowPhotos = { [weak self] in self?.show(.photos) }
         model.onShowWindow = { [weak self] in self?.show(.devices) }
+        // Пробел в окне «Мостика» — Quick Look выделенного файла (как в Finder), если не набирают текст.
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            // Не перехватываем: удержание (повтор), набор текста и кнопки или переключатели с фокусом клавиатуры.
+            guard let self = self, e.keyCode == 49, !e.isARepeat, e.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+                  let w = self.window, w.isKeyWindow, !(w.firstResponder is NSText), !(w.firstResponder is NSControl) else { return e }
+            if self.model.previewURL != nil {
+                self.model.previewURL = nil
+                return nil
+            }
+            guard let url = self.model.selectedFile, self.model.previewList.contains(url),
+                  FileManager.default.fileExists(atPath: url.path) else { return e }
+            self.model.previewURL = url
+            return nil
+        }
         model.start()
         // Рядом со значком — заряд быстрого устройства или число устройств на связи; там же ждущие отправки файлы.
         model.$devices.combineLatest(model.$batteryInBar).receive(on: RunLoop.main).sink { [weak self] list, battery in

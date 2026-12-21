@@ -1,4 +1,5 @@
 import AppKit
+import QuickLook
 import QuickLookThumbnailing
 import SwiftUI
 import UniformTypeIdentifiers
@@ -398,6 +399,11 @@ struct PhotosPage: View {
             }
         }
         .navigationTitle("Фото")
+        // Пробел — Quick Look выделенного снимка, стрелки внутри листают остальные.
+        .quickLookPreview($m.previewURL, in: photos.map { URL(fileURLWithPath: $0.path) })
+        .onAppear { m.previewList = photos.map { URL(fileURLWithPath: $0.path) } }
+        .onChange(of: photos) { m.previewList = $0.map { URL(fileURLWithPath: $0.path) } }
+        .onDisappear { m.selectedFile = nil; m.previewURL = nil; m.previewList = [] }
         .toolbar {
             ToolbarItem {
                 Button { NSWorkspace.shared.open(albumsDir) } label: { Label("Открыть папку", systemImage: "folder") }
@@ -436,6 +442,7 @@ struct Thumbnail: View {
 struct PhotoTile: View {
     @EnvironmentObject var m: Model
     let p: Photo
+    var url: URL { URL(fileURLWithPath: p.path) }
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Thumbnail(path: p.path)
@@ -443,6 +450,7 @@ struct PhotoTile: View {
                 .frame(maxWidth: .infinity)
                 .clipped()
                 .cornerRadius(8)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.accentColor, lineWidth: m.selectedFile == url ? 3 : 0))
                 .overlay(alignment: .bottomTrailing) {
                     if p.video { Image(systemName: "play.circle.fill").font(.title2).foregroundColor(.white).shadow(radius: 3).padding(6) }
                 }
@@ -450,14 +458,19 @@ struct PhotoTile: View {
             Text("\(p.device) · \(p.album)").font(.caption2).foregroundColor(.secondary).lineLimit(1)
         }
         .contentShape(Rectangle())
-        .onTapGesture { NSWorkspace.shared.open(URL(fileURLWithPath: p.path)) }
+        // Как в Finder: клик — выделить сразу, двойной — открыть, пробел — просмотр.
+        .onTapGesture {
+            m.select(url)
+            if NSApp.currentEvent?.clickCount == 2 { NSWorkspace.shared.open(url) }
+        }
         .onDrag { NSItemProvider(contentsOf: URL(fileURLWithPath: p.path)) ?? NSItemProvider() }
         .contextMenu {
-            Button("Открыть") { NSWorkspace.shared.open(URL(fileURLWithPath: p.path)) }
+            Button("Просмотр") { m.preview(url) }
+            Button("Открыть") { NSWorkspace.shared.open(url) }
             if !p.video { Button("Копировать") { m.copyImage(p.path) } }
             Button("Показать в Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p.path)]) }
         }
-        .help("Клик — открыть, перетащите в любую программу или папку")
+        .help("Двойной клик — открыть, пробел — просмотр, перетащите в любую программу или папку")
     }
 }
 
@@ -531,6 +544,15 @@ struct ShelfPage: View {
             }
         }
         .navigationTitle(title)
+        .quickLookPreview($m.previewURL, in: shown.compactMap { $0.localFile })
+        .onAppear { m.previewList = shown.compactMap { $0.localFile } }
+        .onChange(of: shown.map(\.id)) { _ in
+            // Поиск или удаление убрали выделенное из списка — снимаем выделение.
+            let list = shown.compactMap { $0.localFile }
+            m.previewList = list
+            if let s = m.selectedFile, !list.contains(s) { m.selectedFile = nil }
+        }
+        .onDisappear { m.selectedFile = nil; m.previewURL = nil; m.previewList = [] }
     }
 
     var composer: some View {
@@ -580,9 +602,7 @@ struct ItemRow: View {
         if i.kind == "page", let host = URL(string: i.path)?.host { s += " · " + host.replacingOccurrences(of: "www.", with: "") }
         return s
     }
-    var fileURL: URL? {
-        ["file", "image"].contains(i.kind) && FileManager.default.fileExists(atPath: i.path) ? URL(fileURLWithPath: i.path) : nil
-    }
+    var fileURL: URL? { i.localFile }
     var openURL: URL? {
         switch i.kind {
         case "link": return URL(string: i.text)
@@ -614,6 +634,7 @@ struct ItemRow: View {
                         Button { m.copyText(i.kind == "page" ? i.path : i.text) } label: { Image(systemName: "doc.on.doc") }.help("Копировать")
                     }
                     if let f = fileURL {
+                        Button { m.preview(f) } label: { Image(systemName: "eye") }.help("Просмотр (пробел)")
                         Button { NSWorkspace.shared.activateFileViewerSelecting([f]) } label: { Image(systemName: "folder") }.help("Показать в Finder")
                     }
                     if let u = openURL {
@@ -630,7 +651,13 @@ struct ItemRow: View {
                 .buttonStyle(.borderless)
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(fileURL != nil && m.selectedFile == fileURL ? Color.accentColor.opacity(0.15) : Color.clear)
             .contentShape(Rectangle())
+            // Файл: клик — выделить сразу (пробел — просмотр), двойной клик — открыть.
+            .onTapGesture {
+                if let f = fileURL { m.select(f) }
+                if NSApp.currentEvent?.clickCount == 2, let u = openURL { NSWorkspace.shared.open(u) }
+            }
             .onDrag { fileURL.flatMap { NSItemProvider(contentsOf: $0) } ?? NSItemProvider(object: i.text as NSString) }
             if !last { Divider().padding(.leading, 46) }
         }
@@ -748,5 +775,12 @@ struct SettingsPage: View {
         for url in panel.urls where !m.sharedFolders.contains(where: { $0.path == url.path }) {
             m.sharedFolders.append(SharedFolder(name: FileManager.default.displayName(atPath: url.path), path: url.path))
         }
+    }
+}
+
+extension ShelfItem {
+    /// Файл или картинка записи, если он есть на этом Mac.
+    var localFile: URL? {
+        ["file", "image"].contains(kind) && FileManager.default.fileExists(atPath: path) ? URL(fileURLWithPath: path) : nil
     }
 }

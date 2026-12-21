@@ -12,7 +12,7 @@ if [[ "$(uname -m)" != arm64 || ! -x "$host" ]]; then
 fi
 app="$HOME/Applications/Мостик.app"
 mkdir -p "$app/Contents/MacOS"
-xcrun swiftc -swift-version 5 -O -target "$(uname -m)-apple-macos$MACOSX_DEPLOYMENT_TARGET" -framework AppKit -framework SwiftUI -framework UserNotifications -framework NetFS -framework QuickLookThumbnailing \
+xcrun swiftc -swift-version 5 -O -target "$(uname -m)-apple-macos$MACOSX_DEPLOYMENT_TARGET" -framework AppKit -framework SwiftUI -framework UserNotifications -framework NetFS -framework QuickLookThumbnailing -framework QuickLook \
   -framework VideoToolbox -framework CoreMedia -framework CoreAudio -framework AVFoundation -framework ServiceManagement -framework Carbon -framework IOKit -Xlinker -weak_framework -Xlinker ScreenCaptureKit -import-objc-header macos/VirtualDisplay.h \
     macos/main.swift macos/Model.swift macos/Views.swift macos/Screen.swift macos/Desk.swift macos/Edge.swift macos/Audio.swift macos/Browser.swift macos/Continue.swift macos/Quick.swift macos/Automation.swift macos/Lock.swift -o "$app/Contents/MacOS/Mostik"
 icon_tmp="$(mktemp -d)"
