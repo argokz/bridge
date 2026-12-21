@@ -18,6 +18,11 @@ dav = ["dep:dav-server", "dep:hyper", "dep:hyper-util", "dep:futures-util"]
 name = "uniffi-bindgen"
 required-features = ["cli"]
 
+# Служба приложения macOS: файлы устройств открываются в Finder через WebDAV-шлюз.
+[[bin]]
+name = "mostik-host"
+required-features = ["dav"]
+
 [[example]]
 name = "peer"
 

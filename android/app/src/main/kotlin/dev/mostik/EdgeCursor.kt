@@ -107,7 +107,7 @@ internal class EdgeSession(private val c: Context) {
     }
     private fun permitted(id:String): Boolean {
         val d = Core.device(id) ?: return false
-        return d.paired && d.connected && d.model=="Linux" && c.allowed(id,"edge") &&
+        return d.paired && d.connected && (d.model=="Linux" || d.model=="macOS") && c.allowed(id,"edge") &&
             !lock.isKeyguardLocked && power.isInteractive && EdgeInput.current.value!=null
     }
     @Suppress("DEPRECATION")

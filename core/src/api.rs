@@ -98,8 +98,8 @@ pub enum Event {
     /// 2 — видео, 3 — звук (position — мс). Файл читается как "/.mostik-continue/<token>".
     /// back — сосед вернул мой же файл: path — путь здесь.
     Continue { kind: u8, title: String, name: String, token: String, size: u64, position: u64, playing: bool, back: bool, path: String },
-    /// Сосед открыл то, что я предложил.
-    ContinueTaken { token: String },
+    /// Сосед открыл то, что я предложил; path — какой это файл здесь.
+    ContinueTaken { token: String, path: String },
     ShelfChanged,
     State {
         state: StateInfo,
@@ -132,6 +132,16 @@ pub enum Event {
     },
     /// Звук остановлен: соседом, связь прервалась или здесь.
     AudioStopped,
+    /// mostik/13: на соседе играет (пустой app — ничего). art — обложка; пустая — та же, что была у этого трека.
+    Media { app: String, title: String, artist: String, album: String, duration_ms: u64, position_ms: u64, playing: bool, art: Vec<u8> },
+    /// mostik/13: сосед просит управлять моим плеером (msg::media::*).
+    MediaControl { action: u8, position_ms: u64 },
+    /// mostik/13: звонок на соседе (msg::call::IDLE, RINGING, OFFHOOK).
+    Call { state: u8, number: String, name: String },
+    /// mostik/13: сосед отвечает на мой звонок (msg::call::REJECT, SILENCE, ANSWER).
+    CallControl { action: u8 },
+    /// mostik/13: у соседа включили или выключили «Не беспокоить».
+    Dnd { on: bool },
     /// Устройство: ПК просит отсканировать документ и прислать PDF.
     ScanRequest,
     DeskTouch {

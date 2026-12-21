@@ -178,15 +178,15 @@ internal val requestedTab = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
                                             }, Modifier.weight(1f)) { Text("Буфер →") }
                                         }
                                     }
-                                    // Экран компьютера: только для ПК с Linux (GNOME), пока на связи.
-                                    if (d.connected && d.model == "Linux") Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    // Экран компьютера: ПК с Linux (GNOME) или Mac, пока на связи.
+                                    if (d.connected && (d.model == "Linux" || d.model == "macOS")) Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                         OutlinedButton({ DeskActivity.start(c, d.id, 0) }, Modifier.weight(1f)) { Text("Второй экран") }
-                                        OutlinedButton({ DeskActivity.start(c, d.id, 1) }, Modifier.weight(1f)) { Text("Управлять ПК") }
+                                        OutlinedButton({ DeskActivity.start(c, d.id, 1) }, Modifier.weight(1f)) { Text(if (d.model == "macOS") "Управлять Mac" else "Управлять ПК") }
                                     }
                                     if (d.connected && d.scan) OutlinedButton({ c.startActivity(ScanActivity.intent(c, d.id)) }, Modifier.fillMaxWidth()) {
                                         Text("Отсканировать документ на «${d.name}»")
                                     }
-                                    if (d.model == "Linux") EdgeControl(d)
+                                    if (d.model == "Linux" || d.model == "macOS") EdgeControl(d)
                                     AutoClipRow(d)
                                     PcFolders(d)
                                     FilesRow(d)
@@ -203,6 +203,9 @@ internal val requestedTab = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
                                             if (!c.prefs().getBoolean("handoff:${d.id}", true)) c.getSystemService(android.app.NotificationManager::class.java).cancel(8)
                                         }
                                         Toggle("Передавать уведомления", "notices:${d.id}", false) { NotifService.snapshot() }
+                                        Toggle("Музыка в «Сейчас играет» на «${d.name}»", "media:${d.id}", true) { MediaShare.changed(d.id) }
+                                        Toggle("Звонки на «${d.name}»: кто звонит, отклонить, ответить", "calls:${d.id}", false) { NotifService.callsChanged(d.id) }
+                                        Toggle("«Не беспокоить» вместе с «${d.name}»", "dnd:${d.id}", false) { DndShare.publish(c) }
                                         Toggle("Разрешить звуковой поиск", "ring:${d.id}", false)
                                         SmartFolders(d)
                                         if (d.connected) TextButton({ Core.node?.requestClip(d.id) }) { Text("Запросить буфер") }

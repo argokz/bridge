@@ -980,7 +980,7 @@ async fn continue_offers_one_file_by_grant_and_comes_back_with_new_position() {
     assert!(stolen.read(&path, 0, 1).await.is_err(), "чужой токен не работает");
 
     assert!(tab.node.continue_taken(pc.id(), token.clone()));
-    wait(|| pc.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::ContinueTaken { token: t } if *t == token))).await;
+    wait(|| pc.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::ContinueTaken { token: t, .. } if *t == token))).await;
     assert!(tab.node.continue_back(pc.id(), 1, token.clone(), 15, false));
     wait(|| pc.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e,
         Event::Continue { back: true, position: 15, path, .. } if *path == doc.to_string_lossy()))).await;
@@ -1125,4 +1125,50 @@ async fn presence_reaches_peer_now_and_after_reconnect() {
     tab.node = launch(&tab.dir, "Планшет", "127.0.0.1:0", tab.log.clone()).unwrap();
     assert_eq!(tab.node.set_active(true), 0, "ещё не на связи");
     wait(|| seen(&pc, &tab) == Some((true, true))).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn phone_media_call_and_dnd_reach_peer_controls_come_back_and_state_replays() {
+    let pc = TestNode::new("Mac");
+    let mut tab = TestNode::new("Телефон");
+    pair(&tab, &pc).await;
+    let events = |n: &TestNode| n.log.0.lock().unwrap().iter().map(|(_, e)| e.clone()).collect::<Vec<_>>();
+    // Что играет — с обложкой при смене трека; дальше без неё.
+    assert_eq!(tab.node.media_update(vec![pc.id()], "Музыка".into(), "Песня".into(), "Группа".into(), "Альбом".into(), 200_000, 5_000, true, vec![7; 1000]), 1);
+    wait(|| events(&pc).iter().any(|e| matches!(e, Event::Media { title, playing: true, art, .. } if title == "Песня" && art.len() == 1000))).await;
+    // Не разрешённому устройству — не уходит.
+    assert_eq!(tab.node.media_update(vec![], "Музыка".into(), "Тайная".into(), "".into(), "".into(), 1, 0, true, vec![]), 0);
+    // Слишком большая обложка не уходит, а трек — уходит.
+    tab.node.media_update(vec![pc.id()], "Музыка".into(), "Другая".into(), "".into(), "".into(), 1, 0, false, vec![0; (256 << 10) + 1]);
+    wait(|| events(&pc).iter().any(|e| matches!(e, Event::Media { title, art, .. } if title == "Другая" && art.is_empty()))).await;
+    // Управление плеером и звонком — обратно на телефон; неизвестные коды отбрасываются здесь же.
+    assert!(pc.node.media_control(tab.id(), media::NEXT, 0));
+    assert!(!pc.node.media_control(tab.id(), 99, 0));
+    wait(|| events(&tab).iter().any(|e| matches!(e, Event::MediaControl { action, .. } if *action == media::NEXT))).await;
+    assert_eq!(tab.node.call_update(vec![], call::RINGING, "1".into(), "".into()), 0, "звонки — только разрешённым");
+    assert_eq!(tab.node.call_update(vec![pc.id()], call::RINGING, "+7 (700) 123-45-67".into(), "Мама\u{202e}".into()), 1);
+    wait(|| events(&pc).iter().any(|e| matches!(e, Event::Call { state, number, name } if *state == call::RINGING && number == "+77001234567" && name == "Мама"))).await;
+    assert!(pc.node.call_control(tab.id(), call::REJECT));
+    wait(|| events(&tab).iter().any(|e| matches!(e, Event::CallControl { action } if *action == call::REJECT))).await;
+    assert_eq!(pc.node.set_dnd(vec![], true), 0, "«Не беспокоить» — только тем, с кем синхронизация");
+    assert_eq!(pc.node.set_dnd(vec![tab.id()], true), 1);
+    wait(|| events(&tab).iter().any(|e| matches!(e, Event::Dnd { on: true }))).await;
+    // Переподключение: новому соединению — текущая музыка (с обложкой этого трека), звонок и «Не беспокоить».
+    tab.node.media_update(vec![pc.id()], "Музыка".into(), "Третья".into(), "".into(), "".into(), 1, 0, true, vec![3; 10]);
+    tab.node.media_update(vec![pc.id()], "Музыка".into(), "Третья".into(), "".into(), "".into(), 1, 500, false, vec![]);
+    wait(|| events(&pc).iter().any(|e| matches!(e, Event::Media { title, playing: false, .. } if title == "Третья"))).await;
+    tab.node.shutdown();
+    wait(|| !pc.connected(&tab)).await;
+    pc.log.0.lock().unwrap().clear();
+    tab.node = launch(&tab.dir, "Телефон", "127.0.0.1:0", tab.log.clone()).unwrap();
+    tab.node.media_update(vec![pc.id()], "Музыка".into(), "Третья".into(), "".into(), "".into(), 600_000, 1_000, true, vec![9; 10]);
+    sleep(Duration::from_millis(50)).await;
+    tab.node.call_update(vec![pc.id()], call::OFFHOOK, "123".into(), "".into());
+    wait(|| pc.connected(&tab)).await;
+    // Играющий трек при повторе — с позицией, ушедшей вперёд за время до подключения.
+    wait(|| events(&pc).iter().any(|e| matches!(e, Event::Media { title, art, position_ms, .. } if title == "Третья" && art == &vec![9u8; 10] && *position_ms > 1_000))
+        && events(&pc).iter().any(|e| matches!(e, Event::Call { state, .. } if *state == call::OFFHOOK))).await;
+    // Закончившийся звонок новым соседям не повторяется.
+    tab.node.call_update(vec![pc.id()], call::IDLE, "".into(), "".into());
+    wait(|| events(&pc).iter().any(|e| matches!(e, Event::Call { state, .. } if *state == call::IDLE))).await;
 }

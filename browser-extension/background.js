@@ -3,6 +3,8 @@ const HOST = 'dev.mostik';
 let port = null;
 let devices = [];
 let lastError = '';
+// false — у компьютера нет веб-камеры из устройства (Mac): кнопка «Камера» скрыта.
+let camera = true;
 let seq = 0;
 const waiting = new Map();
 
@@ -13,6 +15,7 @@ function connect() {
     if (m.devices) {
       devices = m.devices;
       lastError = m.error || '';
+      camera = m.camera !== false;
       rebuildMenus();
     }
     if (m.id != null && waiting.has(m.id)) {
@@ -52,9 +55,10 @@ async function refresh() {
   if (r.devices) {
     devices = r.devices;
     lastError = r.error || '';
+    camera = r.camera !== false;
     rebuildMenus();
   }
-  return {devices, error: lastError};
+  return {devices, error: lastError, camera};
 }
 
 const CONTEXTS = ['page', 'link', 'selection', 'image', 'video'];

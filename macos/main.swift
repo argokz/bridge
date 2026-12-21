@@ -1,151 +1,202 @@
 import AppKit
-import Foundation
-import UserNotifications
+import Combine
+import PDFKit
+import SwiftUI
 
-// Интерфейс живёт в строке меню. Команды и события передаются только через две трубы.
-typealias Object = [String: Any]
+// «Мостик» для macOS: окно (Views.swift), меню в строке меню и служба mostik-host (Model.swift).
 
-final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    let worker = Process()
-    let input = Pipe()
-    let output = Pipe()
+final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
+    let model = Model()
+    let nav = Navigation()
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    var state: Object = [:]
-    var offers: [String: (URL, String, Date)] = [:]
-    var shelf: Object = [:]
-    var cards: [Object] { shelf["items"] as? [Object] ?? [] }
-    var devices: [Object] { state["devices"] as? [Object] ?? [] }
+    var window: NSWindow?
     var pendingFiles: [String] = []
     var pendingText: String?
-    var prompted: String?
-    var stopping = false
-    let notices = UNUserNotificationCenter.current()
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // mostik://… — до запуска окна, чтобы адрес, которым открыли приложение, не потерялся.
+        NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(openURL(_:reply:)),
+                                                     forEventClass: AEEventClass(kInternetEventClass), andEventID: AEEventID(kAEGetURL))
+    }
+    @objc func openURL(_ event: NSAppleEventDescriptor, reply: NSAppleEventDescriptor) {
+        guard let text = event.paramDescriptor(forKeyword: keyDirectObject)?.stringValue, let url = URL(string: text) else { return }
+        // Приложение только что запущено адресом: ждём, пока нужное устройство выйдет на связь (до 10 с).
+        let to = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "to" }?.value
+        func run(_ tries: Int) {
+            let ready: Bool
+            if model.hostReady, case .success(let d) = Automation.device(model, to), d.connected { ready = true } else { ready = false }
+            if ready || tries == 0 { Automation.open(url, self) } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { run(tries - 1) }
+            }
+        }
+        run(40)
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.servicesProvider = self
-        item.button?.title = "Мостик"
+        NSApp.mainMenu = mainMenu()
+        if let button = item.button {
+            button.image = bridgeGlyph()
+            button.imagePosition = .imageLeading
+            button.toolTip = "Мостик · бросьте сюда файлы, чтобы отправить"
+            button.addSubview(StatusDropView(button: button) { [weak self] in self?.quickSend($0) })
+        }
         let menu = NSMenu()
         menu.delegate = self
         item.menu = menu
-        notices.requestAuthorization(options: [.alert, .sound]) { _,_ in }
-        worker.executableURL = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("mostik-host")
-        worker.arguments = [Host.current().localizedName ?? "Mac"]
-        worker.standardInput = input
-        worker.standardOutput = output
-        worker.terminationHandler = { [weak self] _ in
-            DispatchQueue.main.async {
-                guard let self = self, !self.stopping else { return }
-                self.alert("Служба Мостика остановилась. Проверьте доступ к сети и порты 47820–47821.")
-                NSApp.terminate(nil)
+        model.onQuit = { NSApp.terminate(nil) }
+        model.onPair = { [weak self] token, code, name in self?.pair(token, code, name) }
+        model.onShowPhotos = { [weak self] in self?.show(.photos) }
+        model.onShowWindow = { [weak self] in self?.show(.devices) }
+        // Пробел в окне «Мостика» — Quick Look выделенного файла (как в Finder), если не набирают текст.
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            // Не перехватываем: удержание (повтор), набор текста и кнопки или переключатели с фокусом клавиатуры.
+            guard let self = self, e.keyCode == 49, !e.isARepeat, e.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+                  let w = self.window, w.isKeyWindow, !(w.firstResponder is NSText), !(w.firstResponder is NSControl) else { return e }
+            if self.model.previewURL != nil {
+                self.model.previewURL = nil
+                return nil
             }
+            guard let url = self.model.selectedFile, self.model.previewList.contains(url),
+                  FileManager.default.fileExists(atPath: url.path) else { return e }
+            self.model.previewURL = url
+            return nil
         }
-        do { try worker.run() } catch {
-            alert("Не удалось запустить Мостик. \(error.localizedDescription)")
-            NSApp.terminate(nil)
-            return
+        model.start()
+        // Рядом со значком — заряд быстрого устройства или число устройств на связи; там же ждущие отправки файлы.
+        model.$devices.combineLatest(model.$batteryInBar).receive(on: RunLoop.main).sink { [weak self] list, battery in
+            guard let self = self else { return }
+            let count = list.filter { $0.paired && $0.connected }.count
+            self.item.button?.title = self.barTitle(count: count, battery: battery)
+            if count > 0 && (!self.pendingFiles.isEmpty || self.pendingText != nil) { self.chooseTarget() }
+        }.store(in: &subscriptions)
+        model.$hotkeysOn.receive(on: RunLoop.main).sink { [weak self] on in
+            guard let self = self else { return }
+            self.hotkeys.setEnabled(on)
+            self.model.hotkeysBusy = on ? self.hotkeys.busy : []
+            // При запуске не напоминаем каждый раз: занятые видны в настройках. Сообщаем, когда включили сами.
+            defer { self.hotkeysStarted = true }
+            if on && self.hotkeysStarted && !self.hotkeys.busy.isEmpty {
+                self.model.notify("Сочетания заняты другой программой", self.hotkeys.busy.joined(separator: "\n"))
+            }
+        }.store(in: &subscriptions)
+        show(.devices)
+    }
+    var subscriptions: Set<AnyCancellable> = []
+    lazy var hotkeys = Hotkeys { [weak self] in self?.hotkey($0) }
+    var hotkeysStarted = false
+
+    /// « 52%» у быстрого устройства (⚡ — заряжается); иначе число устройств на связи.
+    func barTitle(count: Int, battery: Bool) -> String {
+        if battery, let d = model.quickTarget, d.battery >= 0 {
+            return " \(d.battery)%" + (d.charging ? "⚡︎" : "")
         }
-        send("shelf")
-        DispatchQueue.global(qos: .userInitiated).async {
-            var buffer = Data()
-            while true {
-                let chunk = self.output.fileHandleForReading.availableData
-                if chunk.isEmpty { break }
-                buffer.append(chunk)
-                while let i = buffer.firstIndex(of: 10) {
-                    let line = buffer.prefix(upTo: i)
-                    if let message = (try? JSONSerialization.jsonObject(with: Data(line))) as? Object {
-                        DispatchQueue.main.async { self.receive(message) }
+        return count > 0 ? " \(count)" : ""
+    }
+
+    /// Файлы на значок или ⌃⌥S: быстрому устройству сразу, иначе — выбор получателя.
+    func quickSend(_ paths: [String]) {
+        guard !paths.isEmpty else { return }
+        if let d = model.quickTarget {
+            model.sendFiles(d.id, paths)
+            model.notify("Отправляю на «\(d.name)»", paths.count == 1 ? (paths[0] as NSString).lastPathComponent : "Файлов: \(paths.count)")
+        } else {
+            pendingFiles.append(contentsOf: paths)
+            chooseTarget()
+        }
+    }
+
+    func hotkey(_ id: UInt32) {
+        let target = model.quickTarget
+        switch id {
+        case 1:
+            if let d = target {
+                if model.clipboard(d.id, quiet: true) { model.notify("Буфер → «\(d.name)»", "") }
+                else { model.notify("Мостик", "В буфере нет текста или картинки") }
+            } else if !model.paired.contains(where: \.connected) {
+                model.notify("Мостик", "Нет устройства на связи")
+            } else if let text = NSPasteboard.general.string(forType: .string) {
+                pendingText = text
+                chooseTarget()
+            } else {
+                model.notify("Мостик", "Отметьте одно устройство избранным (★), чтобы ⌃⌥C знало, куда отправить")
+            }
+        case 2:
+            guard let d = target else {
+                model.notify("Мостик", model.paired.contains(where: \.connected)
+                    ? "Отметьте одно устройство избранным (★), чтобы ⌃⌥V знало, у кого забрать буфер" : "Нет устройства на связи")
+                return
+            }
+            model.send("request", d.id)
+            model.notify("Буфер «\(d.name)»", "Подтвердите передачу на устройстве — текст появится в буфере Mac")
+        case 3:
+            DispatchQueue.global(qos: .userInitiated).async {
+                let paths = finderSelection()
+                DispatchQueue.main.async {
+                    guard let paths = paths else {
+                        self.model.notify("Разрешите «Мостику» управлять Finder",
+                                          "Системные настройки → Конфиденциальность и безопасность → Автоматизация → «Мостик» → Finder")
+                        return
                     }
-                    buffer.removeSubrange(...i)
+                    if paths.isEmpty { self.model.notify("Мостик", "Выделите файлы в Finder") } else { self.quickSend(paths) }
                 }
             }
+        default:
+            break
         }
     }
-    func applicationWillTerminate(_ notification: Notification) {
-        stopping = true
-        send("shutdown")
-        input.fileHandleForWriting.closeFile()
+
+    func applicationWillTerminate(_ notification: Notification) { model.stop() }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        show(nil)
+        return true
     }
-    func send(_ op: String, _ id: String = "", _ value: String = "") {
-        guard worker.isRunning else { return }
-        do {
-            var data = try JSONSerialization.data(withJSONObject: ["op": op, "id": id, "value": value])
-            data.append(10)
-            try input.fileHandleForWriting.write(contentsOf: data)
-        } catch { alert("Не удалось передать команду") }
+
+    // MARK: Окно
+
+    func show(_ page: Page?) {
+        if let page = page { nav.page = page }
+        if window == nil {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 980, height: 680),
+                             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                             backing: .buffered, defer: false)
+            w.title = "Мостик"
+            w.isReleasedWhenClosed = false
+            w.delegate = self
+            w.setFrameAutosaveName("Mostik")
+            w.contentView = NSHostingView(rootView: MainView().environmentObject(model).environmentObject(nav))
+            if !w.setFrameUsingName("Mostik") { w.center() }
+            window = w
+        }
+        // Пока окно открыто, «Мостик» — обычное приложение: значок в Dock и в ⌘-Tab.
+        NSApp.setActivationPolicy(.regular)
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
-    @discardableResult func alert(_ text: String, confirm: String? = nil) -> Bool {
+    func windowWillClose(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+    }
+
+    // MARK: Сопряжение
+
+    func pair(_ token: String, _ code: String, _ name: String) {
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
-        a.messageText = text
-        a.addButton(withTitle: confirm ?? "OK")
-        if confirm != nil { a.addButton(withTitle: "Отмена") }
-        return a.runModal() == .alertFirstButtonReturn
+        a.messageText = "Подключить «\(name)»?"
+        a.informativeText = "Сравните код на обоих устройствах. Подтверждайте только свои устройства."
+        let label = NSTextField(labelWithString: code.count == 6 ? "\(code.prefix(3)) \(code.suffix(3))" : code)
+        label.font = .monospacedDigitSystemFont(ofSize: 34, weight: .semibold)
+        label.alignment = .center
+        label.frame = NSRect(x: 0, y: 0, width: 260, height: 44)
+        a.accessoryView = label
+        a.addButton(withTitle: "Совпадает")
+        a.addButton(withTitle: "Отклонить")
+        let ok = a.runModal() == .alertFirstButtonReturn
+        if model.prompted == token { model.send("consent", token, ok ? "yes" : "no") }
     }
-    func notify(_ title: String, _ text: String, _ key: String = UUID().uuidString) {
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = text
-        notices.add(UNNotificationRequest(identifier: key, content: content, trigger: nil), withCompletionHandler: nil)
-    }
-    func receive(_ message: Object) {
-        guard let e = message["event"] as? Object, let source = message["from"] as? String else { return }
-        if e["refresh_shelf"] as? Bool == true { send("shelf"); return }
-        if let data = e["shelf"] as? Object { shelf = data; return }
-        if let s = e["state"] as? Object {
-            state = s
-            let online = Set(devices.compactMap { $0["connected"] as? Bool == true ? $0["id"] as? String : nil })
-            offers = offers.filter { online.contains($0.key) }
-            let count = devices.filter { $0["connected"] as? Bool == true }.count
-            item.button?.title = count > 0 ? "Мостик · \(count)" : "Мостик"
-            if let token = s["request_id"] as? String, let code = s["pairing_code"] as? String,
-               let name = s["pairing_name"] as? String, token != prompted {
-                prompted = token
-                let ok = alert("Сопряжение с «\(name)»\nКод \(code) совпадает на обоих экранах?", confirm: "Совпадает")
-                if state["request_id"] as? String == token { send("consent", token, ok ? "yes" : "no") }
-            }
-            if count > 0 && (!pendingFiles.isEmpty || pendingText != nil) { chooseTarget() }
-            return
-        }
-        let name = devices.first { $0["id"] as? String == source }?["name"] as? String ?? "Мостик"
-        let key = source + "/" + (e["key"] as? String ?? "")
-        if let activity = e["handoff"] as? String {
-            offers[source] = nil
-            if let url = URL(string: activity), ["http", "https"].contains(url.scheme ?? ""), let host = url.host {
-                offers[source] = (url, host, Date())
-            }
-            return
-        }
-        if let path = e["clip_image"] as? String, let image = NSImage(contentsOfFile: path) {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.writeObjects([image])
-            return
-        }
-        if let error = e["error"] as? String { notify("Мостик", error) }
-        else if let clip = e["clip"] as? String {
-            send("received-clip", source, clip)
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(clip, forType: .string)
-        } else if e["request"] as? Bool == true, alert("Передать текст из буфера на «\(name)»?", confirm: "Передать") {
-            clipboard(source)
-        } else if let link = e["url"] as? String, let url = URL(string: link),
-                  alert("Открыть ссылку от \(name)?\n\(link)", confirm: "Открыть") {
-            NSWorkspace.shared.open(url)
-        } else if let title = e["title"] as? String {
-            notify("\(title) · \(name)", e["text"] as? String ?? "", key)
-        } else if let remove = e["remove"] as? String {
-            notices.removeDeliveredNotifications(withIdentifiers: [source + "/" + remove])
-        } else if e["ok"] as? Bool == true {
-            let path = e["path"] as? String
-            let incoming = e["incoming"] as? Bool == true
-            if let path = path { send(incoming ? "received-file" : "sent-file", source, path) }
-            notify((!incoming ? "Отправлено · " : "Получено · ") + name, path ?? (e["name"] as? String ?? ""))
-        }
-    }
-    func clipboard(_ id: String) {
-        if let text = NSPasteboard.general.string(forType: .string) { send("clip", id, text) }
-        else { alert("В буфере нет текста") }
-    }
+
+    // MARK: Отправка из Finder и других программ
+
     func application(_ sender: NSApplication, openFiles filenames: [String]) {
         pendingFiles.append(contentsOf: filenames)
         sender.reply(toOpenOrPrint: .success)
@@ -153,157 +204,283 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     @objc func share(_ board: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
         let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-        if !urls.isEmpty { pendingFiles.append(contentsOf: urls.map { $0.path }) }
+        // Файлы из Finder («Отправить через Мостик») — быстрому получателю, как брошенные на значок.
+        if !urls.isEmpty { quickSend(urls.map(\.path)); return }
         else if let text = board.string(forType: .string) { pendingText = text }
         else { error.pointee = "Не удалось прочитать текст или файлы" as NSString; return }
         chooseTarget()
     }
+    // MARK: Скан с телефона в папку или документ
+
+    /// Устройство со сканером: быстрый получатель, единственное на связи или выбор.
+    func scanDevice() -> Device? {
+        let able = model.paired.filter { $0.connected && $0.scan }
+        if let q = model.quickTarget, able.contains(q) { return q }
+        if able.count == 1 { return able[0] }
+        guard !able.isEmpty else {
+            model.notify("Мостик", "Нет устройства со сканером на связи")
+            return nil
+        }
+        let a = NSAlert()
+        a.messageText = "Каким устройством отсканировать?"
+        let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 320, height: 28))
+        for d in able { picker.addItem(withTitle: d.label) }
+        a.accessoryView = picker
+        a.addButton(withTitle: "Отсканировать")
+        a.addButton(withTitle: "Отмена")
+        NSApp.activate(ignoringOtherApps: true)
+        return a.runModal() == .alertFirstButtonReturn ? able[picker.indexOfSelectedItem] : nil
+    }
+
+    /// Finder → Службы → «Отсканировать на телефоне сюда»: PDF ляжет в выбранную папку (или рядом с файлом).
+    @objc func scanHere(_ board: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        guard let url = (board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL])?.first else {
+            error.pointee = "Выберите папку или файл в Finder" as NSString
+            return
+        }
+        var dir: ObjCBool = false
+        FileManager.default.fileExists(atPath: url.path, isDirectory: &dir)
+        let folder = dir.boolValue ? url : url.deletingLastPathComponent()
+        guard FileManager.default.isWritableFile(atPath: folder.path) else {
+            error.pointee = "В эту папку нельзя записать" as NSString
+            return
+        }
+        guard let d = scanDevice() else { return }
+        let token = model.scan(d.id) { [weak self] path in
+            let from = URL(fileURLWithPath: path)
+            var to = folder.appendingPathComponent(from.lastPathComponent)
+            var n = 2
+            while FileManager.default.fileExists(atPath: to.path) {
+                to = folder.appendingPathComponent("\(from.deletingPathExtension().lastPathComponent) \(n).\(from.pathExtension)")
+                n += 1
+            }
+            do {
+                try FileManager.default.moveItem(at: from, to: to)
+                NSWorkspace.shared.activateFileViewerSelecting([to])
+                return to.path
+            } catch {
+                self?.model.notify("Скан не перенесён в папку", "\(error.localizedDescription). Он в папке приёма.")
+                NSWorkspace.shared.activateFileViewerSelecting([from])
+                return path
+            }
+        }
+        guard token != nil else {
+            error.pointee = "С этого устройства скан уже ждут" as NSString
+            return
+        }
+        model.notify("Снимите документ на «\(d.name)»", "PDF появится в папке «\(folder.lastPathComponent)»")
+    }
+
+    /// Службы → «Вставить скан с телефона»: документ ждёт, пока телефон пришлёт PDF (до 5 минут), и вставляет его.
+    @objc func insertScan(_ board: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        // Программа ждёт ответа 300 с с момента вызова — считаем от него (выбор устройства тоже в счёт).
+        let start = Date()
+        guard let d = scanDevice() else {
+            error.pointee = "Нет устройства со сканером" as NSString
+            return
+        }
+        var result: String?
+        var waiting = true
+        guard let token = model.scan(d.id, then: { path in
+            result = path
+            waiting = false
+            return path
+        }) else {
+            error.pointee = "С этого устройства скан уже ждут" as NSString
+            return
+        }
+        model.notify("Снимите документ на «\(d.name)»", "Скан вставится туда, где стоит курсор")
+        // Служба должна ответить сразу, поэтому ждём здесь, не останавливая «Мостик» (события идут дальше).
+        let deadline = start.addingTimeInterval(280)
+        while waiting && Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.2))
+        }
+        guard let path = result, let pdf = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+            model.dropScan(d.id, token)
+            error.pointee = "Скан не пришёл" as NSString
+            return
+        }
+        board.clearContents()
+        board.setData(pdf, forType: .pdf)
+        // Для программ, которые вставляют только картинки: первая страница в 200 dpi (а не 72 — мелкий текст читается).
+        if let tiff = firstPageImage(pdf) { board.setData(tiff, forType: .tiff) }
+    }
+
     func chooseTarget() {
-        let available = devices.filter { $0["paired"] as? Bool == true && (pendingText == nil || $0["connected"] as? Bool == true) }
         guard !pendingFiles.isEmpty || pendingText != nil else { return }
+        let available = model.paired.filter { pendingText == nil || $0.connected }
         guard !available.isEmpty else {
-            notify("Мостик", "Откройте меню Мостика и подключите устройство. Затем выберите получателя.")
+            model.notify("Мостик", "Подключите устройство в окне «Мостика». Затем выберите получателя.")
+            show(.devices)
             return
         }
         let text = pendingText
-        pendingText = nil
         let paths = pendingFiles
+        pendingText = nil
         pendingFiles = []
         let a = NSAlert()
         a.messageText = paths.isEmpty ? "Кому отправить текст?" : "Кому отправить? Файлов · \(paths.count)"
         let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 320, height: 28))
-        for d in available { picker.addItem(withTitle: label(d) + (d["connected"] as? Bool == true ? "" : " · в очередь")) }
+        for d in available { picker.addItem(withTitle: d.label + (d.connected ? "" : " · в очередь")) }
         a.accessoryView = picker
         a.addButton(withTitle: "Отправить")
         a.addButton(withTitle: "Отмена")
         NSApp.activate(ignoringOtherApps: true)
-        if a.runModal() == .alertFirstButtonReturn, let fp = available[picker.indexOfSelectedItem]["id"] as? String {
-            for path in paths { send("file", fp, path) }
-            if let text = text { send("clip", fp, text) }
+        if a.runModal() == .alertFirstButtonReturn {
+            let fp = available[picker.indexOfSelectedItem].id
+            model.sendFiles(fp, paths)
+            if let text = text { model.send("clip", fp, text) }
         }
     }
-    func label(_ d: Object) -> String {
-        let name = d["name"] as? String ?? ""
-        return (d["favorite"] as? Bool == true ? "★ " : "") + name + " · " + String((d["id"] as? String ?? "").prefix(6))
-    }
-    func add(_ m: NSMenu, _ title: String, _ op: String, _ fp: String = "") {
-        let entry = m.addItem(withTitle: title, action: #selector(performItem(_:)), keyEquivalent: "")
+
+    // MARK: Меню в строке меню
+
+    func add(_ m: NSMenu, _ title: String, _ action: @escaping () -> Void) {
+        let entry = m.addItem(withTitle: title, action: #selector(runMenuAction(_:)), keyEquivalent: "")
         entry.target = self
-        entry.representedObject = [op, fp]
+        entry.representedObject = Action(action)
     }
+    @objc func runMenuAction(_ item: NSMenuItem) { (item.representedObject as? Action)?.run() }
+
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        add(menu, "Обновить устройства", "refresh")
-        for section in 0...2 {
-            let history = section == 1
-            let title = ["Общая полка", "История буфера", "Лента"][section]
-            let group = NSMenu(title: title)
-            menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = group
-            if history {
-                let enabled = shelf["history"] as? Bool == true
-                add(group, enabled ? "Отключить и очистить…" : "Сохранять текст из Мостика", enabled ? "history-off" : "history-on")
-            }
-            let entries = cards.filter { section == 2 || (["image", "clip"].contains($0["kind"] as? String ?? "") == history) }
-            for entry in entries {
-                guard let key = entry["id"] as? String, let text = entry["text"] as? String else { continue }
-                let pin = entry["pinned"] as? Bool == true
-                let pending = entry["pending"] as? Bool == true
-                let preview = String(text.prefix(52)).replacingOccurrences(of: "\n", with: " ")
-                let actions = NSMenu()
-                let prefix = pin ? "★ " : (pending ? "◷ " : "")
-                group.addItem(withTitle: prefix + preview, action: nil, keyEquivalent: "").submenu = actions
-                if let peer = devices.first(where: { ($0["id"] as? String) == (entry["peer"] as? String) }) {
-                    let direction = entry["incoming"] as? Bool == true ? "От " : "Для "
-                    actions.addItem(withTitle: direction + label(peer), action: nil, keyEquivalent: "")
-                }
-                let file = entry["kind"] as? String == "file"
-                add(actions, file ? "Показать в Finder" : "Копировать", "use", key)
-                if !pending { add(actions, pin ? "Открепить" : "Закрепить", "pin", key) }
-                add(actions, "Убрать здесь", "remove", key)
-            }
-            if entries.isEmpty { group.addItem(withTitle: "Здесь пока пусто", action: nil, keyEquivalent: "") }
+        add(menu, "Открыть Мостик") { [weak self] in self?.show(.devices) }
+        menu.addItem(.separator())
+        if let o = model.offer {
+            add(menu, "Продолжить · \(o.title)") { [weak self] in self?.model.takeOffer() }
         }
-        if !pendingFiles.isEmpty || pendingText != nil { add(menu, "Отменить отправку · \(pendingFiles.count)", "cancel") }
-        for d in devices {
-            guard let fp = d["id"] as? String else { continue }
-            if d["paired"] as? Bool != true { add(menu, "Подключить · " + label(d), "pair", fp); continue }
-            let online = d["connected"] as? Bool == true
-            let row = menu.addItem(withTitle: label(d) + (online ? " · на связи" : " · нет связи"), action: nil, keyEquivalent: "")
+        for d in model.paired {
+            let row = menu.addItem(withTitle: d.label + (d.connected ? "" : " · нет связи"), action: nil, keyEquivalent: "")
+            row.image = NSImage(systemSymbolName: d.connected ? "circle.fill" : "circle", accessibilityDescription: nil)
             let sub = NSMenu()
             row.submenu = sub
-            let favorite = d["favorite"] as? Bool == true
-            add(sub, favorite ? "Убрать из избранного" : "В избранное", favorite ? "unstar" : "star", fp)
-            add(sub, "Текст буфера на полку…", "note", fp)
-            add(sub, online ? "Отправить файлы…" : "Файлы в очередь…", "select", fp)
-            if online {
-                if let offer = offers[fp], Date().timeIntervalSince(offer.2) < 900 {
-                    add(sub, "Продолжить · " + offer.1, "continue", fp)
+            let id = d.id
+            add(sub, d.connected ? "Отправить файлы…" : "Файлы в очередь…") { [weak self] in self?.model.pickFiles(id) }
+            if d.connected {
+                add(sub, "Отправить буфер") { [weak self] in self?.model.clipboard(id) }
+                add(sub, "Запросить буфер") { [weak self] in self?.model.send("request", id) }
+                if d.remoteFiles > 0 { add(sub, "Файлы устройства") { [weak self] in self?.model.openFiles(id) } }
+                if isAndroid(d) {
+                    switch model.screens[id] {
+                    case .open:
+                        add(sub, "Показать экран устройства") { [weak self] in self?.model.screen.open(d) }
+                        add(sub, "Закрыть экран устройства") { [weak self] in self?.model.screen.close(id) }
+                    case .connecting:
+                        add(sub, "Экран: подключение… (отменить)") { [weak self] in self?.model.screen.close(id) }
+                    case nil:
+                        add(sub, "Экран устройства") { [weak self] in self?.model.screen.open(d) }
+                    }
                 }
-                add(sub, "Отправить буфер", "clipboard", fp)
-                add(sub, "Запросить буфер", "request", fp)
-                add(sub, "Найти устройство", "ring", fp)
+                if d.audio && MacSound.supported {
+                    add(sub, model.soundTarget == id ? "Вернуть звук на Mac" : "Звук Mac на устройстве") { [weak self] in self?.model.toggleSound(id) }
+                }
+                if let mode = model.desks[id] {
+                    add(sub, mode == 0 ? "Закрыть второй экран Mac" : "Закрыть управление Mac") { [weak self] in self?.model.desk.close(id) }
+                }
+                if d.scan { add(sub, "Отсканировать") { [weak self] in self?.model.scan(id) } }
+                add(sub, "Найти устройство") { [weak self] in self?.model.send("ring", id) }
             }
-            add(sub, "Открыть входящие", "open", fp)
-            add(sub, "Выбрать папку…", "folder", fp)
-            add(sub, "Сбросить папку", "reset", fp)
-            add(sub, "Забыть устройство", "forget", fp)
+            sub.addItem(.separator())
+            add(sub, "Автобуфер") { [weak self] in self?.model.setAutoclip(id, !d.autoclip) }
+            sub.items.last?.state = d.autoclip ? .on : .off
+            add(sub, "Открыть входящие") { [weak self] in self?.model.openFolder(d.folder) }
+        }
+        if !model.nearby.isEmpty {
+            menu.addItem(.separator())
+            for d in model.nearby {
+                let id = d.id
+                add(menu, "Подключить · \(d.name)") { [weak self] in self?.model.send("pair", id) }
+            }
+        }
+        if !pendingFiles.isEmpty || pendingText != nil {
+            add(menu, "Отменить отправку · \(pendingFiles.count)") { [weak self] in self?.pendingFiles = []; self?.pendingText = nil }
         }
         menu.addItem(.separator())
-        add(menu, "Общая папка приёма…", "folder")
-        add(menu, "Выйти", "quit")
+        add(menu, "Фото") { [weak self] in self?.show(.photos) }
+        add(menu, "Полка") { [weak self] in self?.show(.shelf) }
+        add(menu, "История буфера") { [weak self] in self?.show(.history) }
+        add(menu, "Найти устройства") { [weak self] in self?.model.send("refresh") }
+        menu.addItem(.separator())
+        add(menu, "Выйти из Мостика") { NSApp.terminate(nil) }
     }
-    @objc func performItem(_ item: NSMenuItem) {
-        guard let cmd = item.representedObject as? [String] else { return }
-        let id = cmd[1]
-        switch cmd[0] {
-        case "select", "folder":
-            let panel = NSOpenPanel()
-            let folder = cmd[0] == "folder"
-            panel.canChooseDirectories = folder
-            panel.canChooseFiles = !folder
-            panel.allowsMultipleSelection = !folder
-            panel.canCreateDirectories = folder
-            NSApp.activate(ignoringOtherApps: true)
-            if panel.runModal() == .OK {
-                for url in panel.urls { send(folder ? "folder" : "file", id, url.path) }
-            }
-        case "continue":
-            if let offer = offers.removeValue(forKey: id), Date().timeIntervalSince(offer.2) < 900,
-               alert(offer.0.absoluteString, confirm: "Открыть") { NSWorkspace.shared.open(offer.0) }
-        case "star", "unstar": send("favorite", id, cmd[0] == "star" ? "yes" : "no")
-        case "history-off":
-            if alert("Удалить историю буфера на этом Mac, включая закреплённые?", confirm: "Отключить") { send("edit", "", cmd[0]) }
-        case "history-on", "pin", "remove": send("edit", id, cmd[0])
-        case "note":
-            if let text = NSPasteboard.general.string(forType: .string),
-               alert("Добавить текст на полку выбранного устройства?", confirm: "Добавить") { send("note", id, text) }
-        case "use":
-            guard let card = cards.first(where: { $0["id"] as? String == id }) else { return }
-            if let path = card["path"] as? String, !path.isEmpty {
-                if card["kind"] as? String == "image", let image = NSImage(contentsOfFile: path) {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.writeObjects([image])
-                } else {
-                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
-                }
-            } else if let text = card["text"] as? String {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(text, forType: .string)
-            }
-        case "clipboard": clipboard(id)
-        case "cancel": pendingFiles = []; pendingText = nil
-        case "open":
-            if let path = devices.first(where: { $0["id"] as? String == id })?["folder"] as? String {
-                let url = URL(fileURLWithPath: path, isDirectory: true)
-                try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-                NSWorkspace.shared.open(url)
-            }
-        case "reset": send("folder", id)
-        case "forget": if alert("Забыть устройство и отменить его очередь?", confirm: "Забыть") { send("forget", id) }
-        case "quit": NSApp.terminate(nil)
-        default: send(cmd[0], id)
+}
+
+/// Мост из значка приложения (android/.../drawable/ic.xml) — шаблон для строки меню, сам красится под тему.
+func bridgeGlyph() -> NSImage {
+    let image = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { rect in
+        let path = NSBezierPath()
+        path.appendRect(NSRect(x: 3, y: 16, width: 18, height: 2))
+        path.appendRect(NSRect(x: 11, y: 10, width: 2, height: 6))
+        path.move(to: NSPoint(x: 5, y: 16))
+        path.line(to: NSPoint(x: 5, y: 9))
+        path.curve(to: NSPoint(x: 12, y: 4), controlPoint1: NSPoint(x: 5, y: 6.2), controlPoint2: NSPoint(x: 8.1, y: 4))
+        path.curve(to: NSPoint(x: 19, y: 9), controlPoint1: NSPoint(x: 15.9, y: 4), controlPoint2: NSPoint(x: 19, y: 6.2))
+        path.line(to: NSPoint(x: 19, y: 16))
+        path.line(to: NSPoint(x: 17, y: 16))
+        path.line(to: NSPoint(x: 17, y: 9.5))
+        path.curve(to: NSPoint(x: 12, y: 6), controlPoint1: NSPoint(x: 17, y: 7.6), controlPoint2: NSPoint(x: 14.8, y: 6))
+        path.curve(to: NSPoint(x: 7, y: 9.5), controlPoint1: NSPoint(x: 9.2, y: 6), controlPoint2: NSPoint(x: 7, y: 7.6))
+        path.line(to: NSPoint(x: 7, y: 16))
+        path.close()
+        // Глиф 24×24 → 18×18.
+        let t = AffineTransform(scale: rect.width / 24)
+        path.transform(using: t)
+        NSColor.black.setFill()
+        path.fill()
+        return true
+    }
+    image.isTemplate = true
+    return image
+}
+
+/// Главное меню: без «Правки» в полях ввода не работают ⌘C, ⌘V и ⌘A.
+func mainMenu() -> NSMenu {
+    let main = NSMenu()
+    func submenu(_ title: String, _ items: [(String, Selector?, String)]) -> NSMenu {
+        let m = NSMenu(title: title)
+        for (name, action, key) in items {
+            if name == "-" { m.addItem(.separator()); continue }
+            m.addItem(withTitle: name, action: action, keyEquivalent: key)
         }
+        main.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = m
+        return m
     }
+    _ = submenu("Мостик", [("О Мостике", #selector(NSApplication.orderFrontStandardAboutPanel(_:)), ""), ("-", nil, ""),
+                            ("Скрыть Мостик", #selector(NSApplication.hide(_:)), "h"), ("-", nil, ""),
+                            ("Выйти из Мостика", #selector(NSApplication.terminate(_:)), "q")])
+    _ = submenu("Правка", [("Отменить", Selector(("undo:")), "z"), ("Повторить", Selector(("redo:")), "Z"), ("-", nil, ""),
+                            ("Вырезать", #selector(NSText.cut(_:)), "x"), ("Копировать", #selector(NSText.copy(_:)), "c"),
+                            ("Вставить", #selector(NSText.paste(_:)), "v"), ("Выделить всё", #selector(NSText.selectAll(_:)), "a")])
+    let window = submenu("Окно", [("Свернуть", #selector(NSWindow.performMiniaturize(_:)), "m"),
+                                  ("Закрыть", #selector(NSWindow.performClose(_:)), "w")])
+    NSApp.windowsMenu = window
+    return main
+}
+
+/// Первая страница PDF картинкой 200 dpi.
+func firstPageImage(_ pdf: Data) -> Data? {
+    // Документ держим до конца: страница ссылается на него слабо.
+    guard let doc = PDFDocument(data: pdf), let page = doc.page(at: 0) else { return nil }
+    defer { withExtendedLifetime(doc) {} }
+    let box = page.bounds(for: .mediaBox)
+    let scale: CGFloat = 200 / 72
+    guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(box.width * scale), pixelsHigh: Int(box.height * scale),
+                                     bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                     colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+          let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = ctx
+    NSColor.white.setFill()
+    NSRect(x: 0, y: 0, width: rep.pixelsWide, height: rep.pixelsHigh).fill()
+    ctx.cgContext.scaleBy(x: scale, y: scale)
+    page.draw(with: .mediaBox, to: ctx.cgContext)
+    NSGraphicsContext.restoreGraphicsState()
+    return rep.tiffRepresentation
+}
+
+final class Action: NSObject {
+    let run: () -> Void
+    init(_ run: @escaping () -> Void) { self.run = run }
 }
 
 let app = NSApplication.shared
