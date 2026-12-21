@@ -23,6 +23,7 @@ async function render() {
     const screen = el('button', '', 'Экран');
     const camera = el('button', '', 'Камера');
     camera.title = 'Камера устройства как веб-камера ПК (повторно — выключить)';
+    camera.hidden = s.camera === false;
     page.disabled = screen.disabled = camera.disabled = !d.connected;
     const status = el('span');
     page.onclick = async () => {

@@ -1,0 +1,708 @@
+import AppKit
+import Carbon
+import Foundation
+
+// «Клавиатура и мышь» (как linux/mostik-edges): устройство стоит у края экрана Mac. Курсор, ушедший за этот край,
+// переходит на устройство: Mac прячет и замораживает свой курсор и шлёт устройству движения, нажатия, прокрутку
+// и клавиши текстовыми пакетами. На устройстве их выполняет служба специальных возможностей «Мостик · управление»
+// (без отладки). Назад — движением обратно за край или клавишей Esc. Файл, перетащенный на полосу у края, уходит на устройство.
+//
+// Пакеты: «действие токен значения…». Mac → устройство: ping токен L|R|T|B, enter, leave, bye, move x y, down x y,
+// up x y, back x y, scroll x y сдвиг, key код_Linux символ ctrl. Устройство → Mac: ready токен ширина высота, off токен.
+
+/// Свои события (второй экран) помечены, чтобы переход через край их не ловил.
+let injectedMark: Int64 = 0x4D4F5354
+
+enum EdgeSide: String, CaseIterable, Identifiable {
+    case left, right, top, bottom
+    var id: String { rawValue }
+    var letter: String { ["left": "L", "right": "R", "top": "T", "bottom": "B"][rawValue]! }
+    var title: String { ["left": "Слева", "right": "Справа", "top": "Сверху", "bottom": "Снизу"][rawValue]! }
+    var vertical: Bool { self == .left || self == .right }
+    var arrow: String { ["left": "← ", "right": "→ ", "top": "↑ ", "bottom": "↓ "][rawValue]! }
+}
+
+/// Отрезок края экрана, за который можно уйти: линия `axis`, от `a` до `b` (координаты CG, y вниз).
+struct EdgeSegment: Equatable {
+    let side: EdgeSide
+    let axis: CGFloat
+    let a: CGFloat
+    let b: CGFloat
+}
+
+/// Края мониторов без соседей; углы (32 пт) не трогаем — там активные углы и Dock. Как segments() в Linux.
+func edgeSegments(_ zones: [CGRect], _ side: EdgeSide) -> [EdgeSegment] {
+    var out: [EdgeSegment] = []
+    for z in zones {
+        let axis: CGFloat
+        switch side {
+        case .left: axis = z.minX
+        case .right: axis = z.maxX
+        case .top: axis = z.minY
+        case .bottom: axis = z.maxY
+        }
+        var parts = side.vertical ? [(z.minY, z.maxY)] : [(z.minX, z.maxX)]
+        for o in zones {
+            let near: CGFloat
+            switch side {
+            case .left: near = o.maxX
+            case .right: near = o.minX
+            case .top: near = o.maxY
+            case .bottom: near = o.minY
+            }
+            guard near == axis else { continue }
+            let (a, b) = side.vertical ? (o.minY, o.maxY) : (o.minX, o.maxX)
+            parts = parts.flatMap { i, j in [(i, min(j, a)), (max(i, b), j)].filter { $0.1 > $0.0 } }
+        }
+        for (a, b) in parts where b - a > 96 {
+            out.append(EdgeSegment(side: side, axis: axis, a: a + 32, b: b - 33))
+        }
+    }
+    return out
+}
+
+/// Одно устройство у одного края: токен сеанса, размер его экрана, положение курсора на нём.
+final class EdgePeer {
+    let id: String
+    let name: String
+    let side: EdgeSide
+    let token: String
+    var w = 0, h = 0
+    var x = 0.0, y = 0.0
+    var ack: TimeInterval = 0
+    var nextPing: TimeInterval = 0
+    var nextMove: TimeInterval = 0
+    var dirty = false
+    var buttons = 0
+    private let send: (String, String) -> Void
+
+    init(id: String, name: String, side: EdgeSide, send: @escaping (String, String) -> Void) {
+        self.id = id
+        self.name = name
+        self.side = side
+        self.send = send
+        var raw = [UInt8](repeating: 0, count: 8)
+        _ = SecRandomCopyBytes(kSecRandomDefault, raw.count, &raw)
+        token = raw.map { String(format: "%02x", $0) }.joined()
+    }
+
+    func packet(_ action: String, _ values: Any...) {
+        send(id, ([action, token] + values.map { "\($0)" }).joined(separator: " "))
+    }
+
+    func flush() {
+        guard dirty else { return }
+        packet("move", Int(x), Int(y))
+        dirty = false
+    }
+
+    func button(left: Bool, down: Bool) {
+        flush()
+        if left {
+            buttons = down ? 1 : 0
+            packet(down ? "down" : "up", Int(x), Int(y))
+        } else if down {
+            packet("back", Int(x), Int(y))
+        }
+    }
+
+    func scroll(_ amount: Int) {
+        flush()
+        packet("scroll", Int(x), Int(y), max(-450, min(450, amount)))
+    }
+
+    func enter(_ s: EdgeSegment, _ pos: CGPoint) {
+        packet("enter")
+        let k = (side.vertical ? pos.y - s.a : pos.x - s.a) / max(s.b - s.a, 1)
+        let f = Double(max(0, min(1, k)))
+        switch side {
+        case .right: x = 4; y = f * Double(h - 1)
+        case .left: x = Double(w - 5); y = f * Double(h - 1)
+        case .bottom: y = 4; x = f * Double(w - 1)
+        case .top: y = Double(h - 5); x = f * Double(w - 1)
+        }
+        _ = motion(0, 0)
+    }
+
+    /// false — курсор ушёл обратно за край (без нажатой кнопки): вернуть его Mac.
+    func motion(_ dx: Double, _ dy: Double) -> Bool {
+        let nx = x + dx, ny = y + dy
+        let back: Bool
+        switch side {
+        case .right: back = nx < 0
+        case .left: back = nx >= Double(w)
+        case .top: back = ny >= Double(h)
+        case .bottom: back = ny < 0
+        }
+        if buttons == 0 && back { return false }
+        x = max(0, min(Double(w - 1), nx))
+        y = max(0, min(Double(h - 1), ny))
+        dirty = true
+        let now = CACurrentMediaTime()
+        if now >= nextMove {
+            flush()
+            nextMove = now + 0.012
+        }
+        return true
+    }
+
+    /// Куда вернуть курсор Mac: напротив того места, где он ушёл с устройства.
+    func returnPoint(_ s: EdgeSegment) -> CGPoint {
+        let f = side.vertical ? y / Double(max(h - 1, 1)) : x / Double(max(w - 1, 1))
+        let along = s.a + (s.b - s.a) * CGFloat(f)
+        switch side {
+        case .right: return CGPoint(x: s.axis - 16, y: along)
+        case .left: return CGPoint(x: s.axis + 16, y: along)
+        case .bottom: return CGPoint(x: along, y: s.axis - 16)
+        case .top: return CGPoint(x: along, y: s.axis + 16)
+        }
+    }
+
+    func leave() {
+        dirty = false
+        buttons = 0
+        packet("leave")
+    }
+
+    func close() { packet("bye") }
+}
+
+/// Все устройства у краёв. Только главный поток: перехват событий висит на главном цикле.
+final class Edges {
+    /// Отправить пакет устройству.
+    private let send: (String, String) -> Void
+    private let notify: (String, String) -> Void
+    private let sendFiles: (String, [String]) -> Void
+    /// Готовые устройства и то, на котором сейчас курсор.
+    private let changed: (Set<String>, String?) -> Void
+
+    private var devices: [String: Device] = [:]
+    private var sides: [String: String] = [:]
+    private var enabled = true
+    private var locked = false
+    private var targets: [EdgeSide: String] = [:]
+    /// Адреса устройств при подключении: сменился адрес — сеанс начинается заново (как в Linux).
+    private var addrs: [String: String] = [:]
+    private var ready: [EdgeSide: EdgePeer] = [:]
+    private var pending: [EdgeSide: EdgePeer] = [:]
+    private var segments: [EdgeSegment] = []
+    private var active: EdgePeer?
+    private var activeSegment: EdgeSegment?
+    private var pauseUntil: TimeInterval = 0
+    private var timer: Timer?
+    private var tap: CFMachPort?
+    private var tapSource: CFRunLoopSource?
+    private var tapRetry: TimeInterval = 0
+    private var warned = false
+    private var cursorHidden = false
+    /// Клавиши, нажатие которых ушло на устройство: их отпускание Mac тоже не увидит.
+    private var swallowed: Set<Int64> = []
+    private var deadState: UInt32 = 0
+    /// Точек экрана на точку курсора Mac там, откуда ушли (Retina — 2).
+    private var scale = 2.0
+    private var scrollAcc = 0.0
+    private var scrollAt: TimeInterval = 0
+    private var flushQueued = false
+    private var strips: [EdgeStrip] = []
+    private var dragCount = 0
+    private var dragging = false
+    private var publishedReady: Set<String> = []
+    private var publishedActive: String?
+
+    init(send: @escaping (String, String) -> Void, notify: @escaping (String, String) -> Void,
+         sendFiles: @escaping (String, [String]) -> Void, changed: @escaping (Set<String>, String?) -> Void) {
+        self.send = send
+        self.notify = notify
+        self.sendFiles = sendFiles
+        self.changed = changed
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.release()
+            self?.rebuild()
+        }
+        // Экран заблокирован — ввод на устройство не идёт (как в Linux); после разблокировки всё возвращается само.
+        let center = DistributedNotificationCenter.default()
+        center.addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+            self?.locked = true
+            self?.apply()
+        }
+        center.addObserver(forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+            self?.locked = false
+            self?.apply()
+        }
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        locked = session?["CGSSessionScreenIsLocked"] as? Bool ?? false
+    }
+
+    /// Новое состояние: устройства на связи, расположение, общий переключатель.
+    func update(devices list: [Device], sides: [String: String], enabled: Bool) {
+        devices = Dictionary(list.filter { $0.paired && $0.connected }.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        self.sides = sides
+        self.enabled = enabled
+        apply()
+    }
+
+    private func apply() {
+        var edges: [EdgeSide: String] = [:]
+        if enabled && !locked {
+            for (key, fp) in sides { if let side = EdgeSide(rawValue: key), devices[fp] != nil { edges[side] = fp } }
+        }
+        if edges == targets && edges.values.allSatisfy({ addrs[$0] == devices[$0]?.addr }) { return }
+        stop()
+        targets = edges
+        addrs = edges.values.reduce(into: [:]) { $0[$1] = devices[$1]?.addr ?? "" }
+        for (side, fp) in edges { pending[side] = EdgePeer(id: fp, name: devices[fp]?.name ?? "", side: side, send: send) }
+        if !edges.isEmpty {
+            // Во всех режимах цикла: и пока открыто меню или окно с вопросом, устройство должно получать ping.
+            let t = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in self?.tick() }
+            RunLoop.main.add(t, forMode: .common)
+            timer = t
+        }
+        rebuild()
+    }
+
+    /// Всё выключить (выход из приложения, блокировка, смена расположения).
+    func stop() {
+        release()
+        timer?.invalidate()
+        timer = nil
+        for p in Array(ready.values) + Array(pending.values) { p.close() }
+        ready.removeAll()
+        pending.removeAll()
+        targets.removeAll()
+        removeTap()
+        hideStrips()
+        segments.removeAll()
+        publish()
+    }
+
+    /// Ответ устройства.
+    func reply(_ fp: String, _ packet: String) {
+        let f = packet.split(separator: " ").map(String.init)
+        guard f.count >= 2 else { return }
+        for side in targets.keys {
+            guard let p = ready[side] ?? pending[side], p.id == fp, p.token == f[1] else { continue }
+            if f[0] == "off" {
+                if ready[side] != nil { disconnect(side) }
+                return
+            }
+            guard f[0] == "ready", f.count == 4, let w = Int(f[2]), let h = Int(f[3]),
+                  (100...16000).contains(w), (100...16000).contains(h) else { return }
+            p.ack = CACurrentMediaTime()
+            if w != p.w || h != p.h {
+                if active === p { release() }
+                p.w = w
+                p.h = h
+            }
+            if pending[side] != nil {
+                ready[side] = pending.removeValue(forKey: side)
+                p.nextPing = 0
+                rebuild()
+            }
+            return
+        }
+    }
+
+    private func disconnect(_ side: EdgeSide) {
+        guard let p = ready.removeValue(forKey: side) else { return }
+        if active === p { release() }
+        p.close()
+        pending[side] = EdgePeer(id: p.id, name: p.name, side: side, send: send)
+        rebuild()
+    }
+
+    private func tick() {
+        let now = CACurrentMediaTime()
+        for side in Array(targets.keys) {
+            if let p = ready[side] {
+                if now - p.ack > 1.8 { disconnect(side); continue }
+                if now >= p.nextPing {
+                    p.packet("ping", side.letter)
+                    // Устройство могло начать сеанс заново (служба перезапустилась): напомнить, что курсор на нём.
+                    if active === p { p.packet("enter") }
+                    p.nextPing = now + 0.55
+                }
+            } else if let p = pending[side], now >= p.nextPing {
+                p.packet("ping", side.letter)
+                p.nextPing = now + 2
+            }
+        }
+        if tap == nil && !targets.isEmpty && now >= tapRetry { installTap() }
+        if active != nil, now - scrollAt >= 0.16 { flushScroll() }
+    }
+
+    /// Края с готовыми устройствами и перехват событий, пока есть кого ждать.
+    private func rebuild() {
+        let zones = displays()
+        segments = ready.keys.flatMap { edgeSegments(zones, $0) }
+        if targets.isEmpty { removeTap() } else if tap == nil { installTap() }
+        hideStrips()
+        publish()
+    }
+
+    private func displays() -> [CGRect] {
+        var count: UInt32 = 0
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        guard CGGetActiveDisplayList(16, &ids, &count) == .success else { return [] }
+        return ids.prefix(Int(count)).filter { CGDisplayMirrorsDisplay($0) == kCGNullDirectDisplay }.map(CGDisplayBounds)
+    }
+
+    private func publish() {
+        let r = Set(ready.values.map(\.id))
+        let a = active?.id
+        guard r != publishedReady || a != publishedActive else { return }
+        publishedReady = r
+        publishedActive = a
+        changed(r, a)
+    }
+
+    // MARK: Перехват событий
+
+    private func installTap() {
+        tapRetry = CACurrentMediaTime() + 3
+        let types: [CGEventType] = [.mouseMoved, .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+                                    .otherMouseDown, .otherMouseUp, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+                                    .scrollWheel, .keyDown, .keyUp, .flagsChanged]
+        let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                                           eventsOfInterest: mask, callback: { _, type, event, info in
+            guard let info = info else { return Unmanaged.passUnretained(event) }
+            let edges = Unmanaged<Edges>.fromOpaque(info).takeUnretainedValue()
+            return edges.handle(type, event).map { Unmanaged.passUnretained($0) }
+        }, userInfo: me) else {
+            if !warned {
+                warned = true
+                _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+                notify("Разрешите «Мостику» Универсальный доступ",
+                       "Без него мышь и клавиатура Mac не перейдут на устройство: Системные настройки → Конфиденциальность и безопасность → Универсальный доступ.")
+            }
+            return
+        }
+        tap = port
+        tapSource = CFMachPortCreateRunLoopSource(nil, port, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), tapSource, .commonModes)
+        CGEvent.tapEnable(tap: port, enable: true)
+    }
+
+    private func removeTap() {
+        if let s = tapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), s, .commonModes) }
+        if let t = tap { CGEvent.tapEnable(tap: t, enable: false); CFMachPortInvalidate(t) }
+        tap = nil
+        tapSource = nil
+    }
+
+    private func handle(_ type: CGEventType, _ e: CGEvent) -> CGEvent? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let t = tap { CGEvent.tapEnable(tap: t, enable: true) }
+            return e
+        }
+        if e.getIntegerValueField(.eventSourceUserData) == injectedMark { return e }
+        guard let p = active else { return idle(type, e) }
+        switch type {
+        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            let dx = e.getDoubleValueField(.mouseEventDeltaX) * scale
+            let dy = e.getDoubleValueField(.mouseEventDeltaY) * scale
+            if !p.motion(dx, dy) {
+                release()
+                return nil
+            }
+            if p.dirty && !flushQueued {
+                flushQueued = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(13)) { [weak self] in
+                    self?.flushQueued = false
+                    self?.active?.flush()
+                }
+            }
+        case .leftMouseDown: p.button(left: true, down: true)
+        case .leftMouseUp: p.button(left: true, down: false)
+        case .rightMouseDown: p.button(left: false, down: true)
+        case .scrollWheel:
+            if e.getIntegerValueField(.scrollWheelEventIsContinuous) != 0 {
+                scrollAcc += e.getDoubleValueField(.scrollWheelEventPointDeltaAxis1) * 2.5
+            } else {
+                scrollAcc += Double(e.getIntegerValueField(.scrollWheelEventDeltaAxis1)) * 190
+            }
+            if CACurrentMediaTime() - scrollAt >= 0.16 { flushScroll() }
+        case .keyDown:
+            let code = e.getIntegerValueField(.keyboardEventKeycode)
+            swallowed.insert(code)
+            if code == 53 {
+                release()
+                return nil
+            }
+            if let (keys, ctrl) = translate(e) {
+                for (linux, unicode) in keys { p.packet("key", linux, unicode, ctrl ? 1 : 0) }
+            }
+        case .keyUp:
+            let code = e.getIntegerValueField(.keyboardEventKeycode)
+            return swallowed.remove(code) != nil ? nil : e
+        case .flagsChanged:
+            // Модификаторы видят и программы Mac: так их состояние не залипнет после возврата.
+            return e
+        default:
+            break
+        }
+        return nil
+    }
+
+    /// Курсор на Mac: переход за край и полосы для файлов при перетаскивании.
+    private func idle(_ type: CGEventType, _ e: CGEvent) -> CGEvent? {
+        switch type {
+        case .mouseMoved:
+            guard CACurrentMediaTime() >= pauseUntil else { return e }
+            let pos = e.location
+            let dx = e.getDoubleValueField(.mouseEventDeltaX)
+            let dy = e.getDoubleValueField(.mouseEventDeltaY)
+            for s in segments {
+                let along = s.side.vertical ? pos.y : pos.x
+                guard along >= s.a && along <= s.b else { continue }
+                let out: Bool
+                switch s.side {
+                case .right: out = pos.x >= s.axis - 1.5 && dx > 0
+                case .left: out = pos.x <= s.axis + 0.5 && dx < 0
+                case .bottom: out = pos.y >= s.axis - 1.5 && dy > 0
+                case .top: out = pos.y <= s.axis + 0.5 && dy < 0
+                }
+                if out, let p = ready[s.side] {
+                    enter(p, s, pos)
+                    return nil
+                }
+            }
+        case .keyUp:
+            // Отпускание клавиши, нажатой на устройстве до возврата: Mac его не ждёт.
+            if swallowed.remove(e.getIntegerValueField(.keyboardEventKeycode)) != nil { return nil }
+        case .leftMouseDown:
+            dragCount = NSPasteboard(name: .drag).changeCount
+        case .leftMouseDragged:
+            // Началось перетаскивание (буфер перетаскивания сменился): показать полосы у краёв с устройствами.
+            if !dragging && NSPasteboard(name: .drag).changeCount != dragCount {
+                dragging = true
+                showStrips()
+            }
+        case .leftMouseUp:
+            if dragging {
+                dragging = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                    if self?.dragging == false { self?.hideStrips() }
+                }
+            }
+        default:
+            break
+        }
+        return e
+    }
+
+    private func enter(_ p: EdgePeer, _ s: EdgeSegment, _ pos: CGPoint) {
+        active = p
+        activeSegment = s
+        scrollAcc = 0
+        scrollAt = CACurrentMediaTime()
+        deadState = 0
+        var display: CGDirectDisplayID = 0
+        var found: UInt32 = 0
+        CGGetDisplaysWithPoint(pos, 1, &display, &found)
+        let screen = NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display }
+        scale = Double(screen?.backingScaleFactor ?? 2)
+        p.enter(s, pos)
+        // Курсор Mac стоит на месте и не виден; движения мыши идут устройству. Отводим его от края,
+        // чтобы у края не выезжали Dock и строка меню.
+        CGAssociateMouseAndMouseCursorPosition(0)
+        CGWarpMouseCursorPosition(p.returnPoint(s))
+        hideCursor(true)
+        publish()
+    }
+
+    /// Вернуть ввод Mac.
+    func release() {
+        guard let p = active else { return }
+        active = nil
+        p.leave()
+        if let s = activeSegment { CGWarpMouseCursorPosition(p.returnPoint(s)) }
+        activeSegment = nil
+        CGAssociateMouseAndMouseCursorPosition(1)
+        hideCursor(false)
+        pauseUntil = CACurrentMediaTime() + 0.2
+        scrollAcc = 0
+        publish()
+    }
+
+    private func flushScroll() {
+        scrollAt = CACurrentMediaTime()
+        guard let p = active, abs(scrollAcc) >= 12 else { return }
+        p.scroll(Int(scrollAcc))
+        scrollAcc = 0
+    }
+
+    private func hideCursor(_ hide: Bool) {
+        guard hide != cursorHidden else { return }
+        cursorHidden = hide
+        if hide {
+            allowBackgroundCursor()
+            CGDisplayHideCursor(CGMainDisplayID())
+        } else {
+            CGDisplayShowCursor(CGMainDisplayID())
+        }
+    }
+
+    // MARK: Клавиши
+
+    /// Клавиша Mac → код Linux (его понимает устройство для правки текста и сочетаний) и символ в текущей раскладке.
+    private func translate(_ e: CGEvent) -> ([(Int, Int)], Bool)? {
+        let code = Int(e.getIntegerValueField(.keyboardEventKeycode))
+        if (54...63).contains(code) { return nil }
+        let flags = e.flags
+        let command = flags.contains(.maskCommand)
+        let ctrl = command || flags.contains(.maskControl)
+        // Сочетание не печатает символ: начатый акцент не должен лечь на следующую букву.
+        if ctrl { deadState = 0 }
+        // ⌘← и ⌘→ на Mac — к началу и концу строки.
+        if command && code == 123 { return ([(102, 0)], false) }
+        if command && code == 124 { return ([(107, 0)], false) }
+        var linux = macToLinux[code] ?? 0
+        if linux == 0, let ch = KeyLayout.shared.latin(CGKeyCode(code), command: ctrl) { linux = letterToLinux[ch] ?? 0 }
+        let text = ctrl ? [] : characters(code, flags)
+        if linux == 0 && text.isEmpty { return nil }
+        // Акцент, не сложившийся со следующей клавишей, приходит вместе с ней: оба символа по очереди.
+        var keys = [(linux, text.first ?? 0)]
+        keys += text.dropFirst().map { (0, $0) }
+        return (keys, ctrl)
+    }
+
+    /// Символ клавиши в текущей раскладке Mac с Shift, Option и Caps Lock; мёртвые клавиши (акценты) складываются.
+    private func characters(_ code: Int, _ flags: CGEventFlags) -> [Int] {
+        // Не у всех источников ввода есть таблица клавиш (например, японский ввод): тогда латинская раскладка.
+        var raw = TISCopyCurrentKeyboardLayoutInputSource().flatMap { TISGetInputSourceProperty($0.takeRetainedValue(), kTISPropertyUnicodeKeyLayoutData) }
+        if raw == nil {
+            raw = TISCopyCurrentASCIICapableKeyboardLayoutInputSource().flatMap { TISGetInputSourceProperty($0.takeRetainedValue(), kTISPropertyUnicodeKeyLayoutData) }
+        }
+        guard let raw = raw else { return [] }
+        var mods: UInt32 = 0
+        if flags.contains(.maskShift) { mods |= UInt32(shiftKey >> 8) }
+        if flags.contains(.maskAlphaShift) { mods |= UInt32(alphaLock >> 8) }
+        if flags.contains(.maskAlternate) { mods |= UInt32(optionKey >> 8) }
+        let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
+        var len = 0
+        var chars = [UniChar](repeating: 0, count: 4)
+        let status = data.withUnsafeBytes { buf -> OSStatus in
+            guard let layout = buf.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return -1 }
+            return UCKeyTranslate(layout, UInt16(code), UInt16(kUCKeyActionDown), mods, UInt32(LMGetKbdType()),
+                                  0, &deadState, 4, &len, &chars)
+        }
+        guard status == noErr, len > 0 else { return [] }
+        return String(utf16CodeUnits: chars, count: len).unicodeScalars.map { Int($0.value) }
+    }
+
+    // MARK: Полосы для файлов
+
+    private func showStrips() {
+        hideStrips()
+        let zones = displays()
+        for (side, fp) in targets {
+            let name = devices[fp]?.name ?? "устройство"
+            for s in edgeSegments(zones, side) {
+                strips.append(EdgeStrip(segment: s, title: side.arrow + name) { [weak self] paths in
+                    guard let self = self, self.targets[side] == fp else { return }
+                    self.sendFiles(fp, paths)
+                    self.notify(name, paths.count == 1 ? "Файл в очереди" : "В очереди файлов: \(paths.count)")
+                })
+            }
+        }
+    }
+
+    private func hideStrips() {
+        strips.forEach { $0.close() }
+        strips.removeAll()
+    }
+}
+
+/// Полоса у края экрана, на которую бросают файлы для устройства. Видна только во время перетаскивания.
+final class EdgeStrip: NSWindow {
+    private let drop: ([String]) -> Void
+
+    init(segment s: EdgeSegment, title: String, drop: @escaping ([String]) -> Void) {
+        self.drop = drop
+        let width: CGFloat = 62
+        var r: CGRect
+        switch s.side {
+        case .right: r = CGRect(x: s.axis - width, y: s.a, width: width, height: s.b - s.a)
+        case .left: r = CGRect(x: s.axis, y: s.a, width: width, height: s.b - s.a)
+        case .bottom: r = CGRect(x: s.a, y: s.axis - width, width: s.b - s.a, height: width)
+        case .top: r = CGRect(x: s.a, y: s.axis, width: s.b - s.a, height: width)
+        }
+        // Координаты CG (y вниз от верха основного экрана) → AppKit (y вверх от низа).
+        let top = NSScreen.screens.first?.frame.maxY ?? 0
+        r.origin.y = top - r.maxY
+        super.init(contentRect: r, styleMask: .borderless, backing: .buffered, defer: false)
+        isReleasedWhenClosed = false
+        level = .statusBar
+        isOpaque = false
+        backgroundColor = .clear
+        collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        let view = StripView(title: title, vertical: s.side.vertical) { [weak self] in self?.drop($0) }
+        view.frame = CGRect(origin: .zero, size: r.size)
+        contentView = view
+        orderFrontRegardless()
+    }
+}
+
+private final class StripView: NSView {
+    private let label: NSTextField
+    private let onDrop: ([String]) -> Void
+    private var hot = false { didSet { needsDisplay = true } }
+
+    init(title: String, vertical: Bool, drop: @escaping ([String]) -> Void) {
+        onDrop = drop
+        label = NSTextField(labelWithString: title)
+        super.init(frame: .zero)
+        label.font = .boldSystemFont(ofSize: 14)
+        label.textColor = .white
+        label.alignment = .center
+        if vertical { label.frameCenterRotation = 90 }
+        addSubview(label)
+        registerForDraggedTypes([.fileURL])
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override func layout() {
+        super.layout()
+        label.sizeToFit()
+        label.setFrameOrigin(CGPoint(x: (bounds.width - label.frame.width) / 2, y: (bounds.height - label.frame.height) / 2))
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor(red: 0, green: hot ? 0.66 : 0.46, blue: hot ? 0.59 : 0.42, alpha: 0.95).setFill()
+        bounds.fill()
+    }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { hot = true; return .copy }
+    override func draggingExited(_ sender: NSDraggingInfo?) { hot = false }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        hot = false
+        let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        var isDir: ObjCBool = false
+        let paths = urls.map(\.path).filter { FileManager.default.fileExists(atPath: $0, isDirectory: &isDir) && !isDir.boolValue }
+        guard !paths.isEmpty else { return false }
+        onDrop(paths)
+        return true
+    }
+}
+
+/// Курсор прячется, даже когда «Мостик» не активное приложение (как у Barrier/Synergy).
+private func allowBackgroundCursor() {
+    typealias Conn = @convention(c) () -> Int32
+    typealias SetProp = @convention(c) (Int32, Int32, CFString, CFTypeRef) -> Int32
+    guard let h = dlopen(nil, RTLD_NOW),
+          let c = dlsym(h, "_CGSDefaultConnection"), let s = dlsym(h, "CGSSetConnectionProperty") else { return }
+    let conn = unsafeBitCast(c, to: Conn.self)()
+    _ = unsafeBitCast(s, to: SetProp.self)(conn, conn, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+}
+
+/// Служебные клавиши Mac (kVK_*) → коды Linux (evdev), которые понимает устройство.
+private let macToLinux: [Int: Int] = [
+    51: 14, 117: 111, 123: 105, 124: 106, 126: 103, 125: 108, 115: 102, 119: 107,
+    36: 28, 76: 96, 48: 15, 53: 1, 116: 104, 121: 109,
+]
+
+/// Латинская буква на клавише → код Linux: для сочетаний (⌘A, ⌘C, ⌘V, ⌘X) на любой латинской раскладке.
+private let letterToLinux: [Character: Int] = [
+    "a": 30, "b": 48, "c": 46, "d": 32, "e": 18, "f": 33, "g": 34, "h": 35, "i": 23, "j": 36, "k": 37, "l": 38, "m": 50,
+    "n": 49, "o": 24, "p": 25, "q": 16, "r": 19, "s": 31, "t": 20, "u": 22, "v": 47, "w": 17, "x": 45, "y": 21, "z": 44,
+]

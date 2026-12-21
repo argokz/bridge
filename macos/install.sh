@@ -7,16 +7,47 @@ export MACOSX_DEPLOYMENT_TARGET=12.0
 host="macos/mostik-host-arm64"
 if [[ "$(uname -m)" != arm64 || ! -x "$host" ]]; then
     command -v cargo >/dev/null || { echo "Для сборки из исходников требуется Rust с Cargo"; exit 1; }
-    cargo build --locked --release -p mostik-core --bin mostik-host
+    cargo build --locked --release -p mostik-core --bin mostik-host --features dav
     host=target/release/mostik-host
 fi
 app="$HOME/Applications/Мостик.app"
 mkdir -p "$app/Contents/MacOS"
-xcrun swiftc -swift-version 5 -O -framework AppKit -framework UserNotifications macos/main.swift -o "$app/Contents/MacOS/Mostik"
+xcrun swiftc -swift-version 5 -O -target "$(uname -m)-apple-macos$MACOSX_DEPLOYMENT_TARGET" -framework AppKit -framework SwiftUI -framework UserNotifications -framework NetFS -framework QuickLookThumbnailing \
+  -framework VideoToolbox -framework CoreMedia -framework CoreAudio -framework AVFoundation -Xlinker -weak_framework -Xlinker ScreenCaptureKit -import-objc-header macos/VirtualDisplay.h \
+    macos/main.swift macos/Model.swift macos/Views.swift macos/Screen.swift macos/Desk.swift macos/Edge.swift macos/Audio.swift macos/Browser.swift -o "$app/Contents/MacOS/Mostik"
+icon_tmp="$(mktemp -d)"
+trap 'rm -rf "$icon_tmp"' EXIT
+xcrun swiftc -swift-version 5 -O -target "$(uname -m)-apple-macos$MACOSX_DEPLOYMENT_TARGET" -framework AppKit macos/icon.swift -o "$icon_tmp/mkicon"
+"$icon_tmp/mkicon" "$icon_tmp/icon.png"
+mkdir -p "$icon_tmp/AppIcon.iconset" "$app/Contents/Resources"
+for s in 16 32 128 256 512; do
+    sips -z $s $s "$icon_tmp/icon.png" --out "$icon_tmp/AppIcon.iconset/icon_${s}x${s}.png" >/dev/null
+    sips -z $((s * 2)) $((s * 2)) "$icon_tmp/icon.png" --out "$icon_tmp/AppIcon.iconset/icon_${s}x${s}@2x.png" >/dev/null
+done
+iconutil -c icns "$icon_tmp/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
 install -m755 "$host" "$app/Contents/MacOS/mostik-host"
+# Мост браузерного расширения: его запускает браузер, он передаёт запросы запущенному «Мостику».
+xcrun swiftc -swift-version 5 -O -target "$(uname -m)-apple-macos$MACOSX_DEPLOYMENT_TARGET" -framework AppKit macos/native.swift -o "$app/Contents/MacOS/mostik-native"
 install -m644 macos/Info.plist "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - "$app/Contents/MacOS/mostik-host"
+codesign --force --sign - "$app/Contents/MacOS/mostik-native"
 codesign --force --sign - "$app"
 codesign --verify --deep "$app"
+# Расширение: папка для «Загрузить распакованное» и манифесты моста для найденных браузеров (как install.sh в Linux).
+ext_id=$(tr -d '[:space:]' < browser-extension/EXTENSION_ID)
+share="$HOME/Library/Application Support/Mostik/browser-extension"
+mkdir -p "$share" && cp browser-extension/*.{json,js,html,png} "$share/"
+native="$app/Contents/MacOS/mostik-native"
+for dir in "Google/Chrome" "Google/Chrome Beta" "Chromium" "BraveSoftware/Brave-Browser" "Microsoft Edge" "Vivaldi" "Yandex/YandexBrowser" "Arc/User Data"; do
+    base="$HOME/Library/Application Support/$dir"
+    [[ -d "$base" ]] || continue
+    mkdir -p "$base/NativeMessagingHosts"
+    printf '{"name":"dev.mostik","description":"Мостик","path":"%s","type":"stdio","allowed_origins":["chrome-extension://%s/"]}\n' \
+        "$native" "$ext_id" > "$base/NativeMessagingHosts/dev.mostik.json"
+done
+# Firefox ищет мосты здесь, даже если сам эту папку не создал.
+mkdir -p "$HOME/Library/Application Support/Mozilla/NativeMessagingHosts"
+printf '{"name":"dev.mostik","description":"Мостик","path":"%s","type":"stdio","allowed_extensions":["mostik@mostik.dev"]}\n' \
+    "$native" > "$HOME/Library/Application Support/Mozilla/NativeMessagingHosts/dev.mostik.json"
 open "$app"

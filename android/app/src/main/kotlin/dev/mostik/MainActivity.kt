@@ -178,15 +178,15 @@ internal val requestedTab = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
                                             }, Modifier.weight(1f)) { Text("Буфер →") }
                                         }
                                     }
-                                    // Экран компьютера: только для ПК с Linux (GNOME), пока на связи.
-                                    if (d.connected && d.model == "Linux") Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    // Экран компьютера: ПК с Linux (GNOME) или Mac, пока на связи.
+                                    if (d.connected && (d.model == "Linux" || d.model == "macOS")) Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                         OutlinedButton({ DeskActivity.start(c, d.id, 0) }, Modifier.weight(1f)) { Text("Второй экран") }
-                                        OutlinedButton({ DeskActivity.start(c, d.id, 1) }, Modifier.weight(1f)) { Text("Управлять ПК") }
+                                        OutlinedButton({ DeskActivity.start(c, d.id, 1) }, Modifier.weight(1f)) { Text(if (d.model == "macOS") "Управлять Mac" else "Управлять ПК") }
                                     }
                                     if (d.connected && d.scan) OutlinedButton({ c.startActivity(ScanActivity.intent(c, d.id)) }, Modifier.fillMaxWidth()) {
                                         Text("Отсканировать документ на «${d.name}»")
                                     }
-                                    if (d.model == "Linux") EdgeControl(d)
+                                    if (d.model == "Linux" || d.model == "macOS") EdgeControl(d)
                                     AutoClipRow(d)
                                     PcFolders(d)
                                     FilesRow(d)
