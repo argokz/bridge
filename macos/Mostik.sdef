@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE dictionary SYSTEM "file://localhost/System/Library/DTDs/sdef.dtd">
+<!-- Команды AppleScript «Мостика». to — имя устройства или начало его ID; без него — быстрый получатель
+     (единственное избранное на связи, иначе единственное на связи). -->
+<dictionary title="Мостик">
+    <suite name="Standard Suite" code="????" description="Стандартные команды.">
+        <command name="quit" code="aevtquit" description="Выйти из «Мостика».">
+            <cocoa class="NSQuitCommand"/>
+        </command>
+        <!-- Без этого класса после любой команды «Мостик» перестаёт выходить по Apple Event (в том числе при выходе из системы). -->
+        <class name="application" code="capp" description="Мостик.">
+            <cocoa class="NSApplication"/>
+            <responds-to command="quit">
+                <cocoa method="handleQuitScriptCommand:"/>
+            </responds-to>
+        </class>
+    </suite>
+    <suite name="Мостик" code="Mstk" description="Отправка на телефон и планшет.">
+        <command name="send files" code="MstkSndF" description="Отправить файлы на устройство (не на связи — в очередь).">
+            <cocoa class="MostikSendFiles"/>
+            <direct-parameter description="Файлы.">
+                <type type="file" list="yes"/>
+                <type type="file"/>
+            </direct-parameter>
+            <parameter name="to" code="Dvce" type="text" optional="yes" description="Устройство.">
+                <cocoa key="to"/>
+            </parameter>
+            <result type="boolean" description="Отправлено ли."/>
+        </command>
+        <command name="send text" code="MstkSndT" description="Положить текст в буфер устройства.">
+            <cocoa class="MostikSendText"/>
+            <direct-parameter type="text" description="Текст."/>
+            <parameter name="to" code="Dvce" type="text" optional="yes" description="Устройство.">
+                <cocoa key="to"/>
+            </parameter>
+            <result type="boolean" description="Отправлено ли."/>
+        </command>
+        <command name="send clipboard" code="MstkSndC" description="Отправить буфер Mac (текст или картинку) на устройство.">
+            <cocoa class="MostikSendClipboard"/>
+            <parameter name="to" code="Dvce" type="text" optional="yes" description="Устройство.">
+                <cocoa key="to"/>
+            </parameter>
+            <result type="boolean" description="Отправлено ли."/>
+        </command>
+        <command name="device names" code="MstkDevN" description="Имена сопряжённых устройств.">
+            <cocoa class="MostikDeviceNames"/>
+            <result description="Имена.">
+                <type type="text" list="yes"/>
+            </result>
+        </command>
+    </suite>
+</dictionary>
