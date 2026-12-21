@@ -10,7 +10,10 @@ if [[ "$(uname -m)" != arm64 || ! -x "$host" ]]; then
     cargo build --locked --release -p mostik-core --bin mostik-host --features dav
     host=target/release/mostik-host
 fi
-app="$HOME/Applications/Мостик.app"
+# В /Applications (администратору пароль не нужен): только там программу видно в списках «Конфиденциальность
+# и безопасность» — «Универсальный доступ», «Запись экрана», «Полный доступ к диску». Нет права — в ~/Applications.
+old="$HOME/Applications/Мостик.app"
+if [[ -w /Applications ]]; then app="/Applications/Мостик.app"; else app="$old"; fi
 mkdir -p "$app/Contents/MacOS"
 xcrun swiftc -swift-version 5 -O -target "$(uname -m)-apple-macos$MACOSX_DEPLOYMENT_TARGET" -framework AppKit -framework SwiftUI -framework UserNotifications -framework NetFS -framework QuickLookThumbnailing -framework QuickLook \
   -framework VideoToolbox -framework CoreMedia -framework CoreAudio -framework AVFoundation -framework ServiceManagement -framework Carbon -framework IOKit -framework PDFKit -framework MediaPlayer -Xlinker -weak_framework -Xlinker ScreenCaptureKit -import-objc-header macos/VirtualDisplay.h \
@@ -53,4 +56,13 @@ printf '{"name":"dev.mostik","description":"Мостик","path":"%s","type":"st
     "$native" > "$HOME/Library/Application Support/Mozilla/NativeMessagingHosts/dev.mostik.json"
 # Новые пункты «Служб» (отправка, скан в папку, вставка скана) — сразу, без перезагрузки.
 /System/Library/CoreServices/pbs -update 2>/dev/null || true
+# Старая копия в ~/Applications путала бы macOS (две программы с одним идентификатором): закрыть и убрать.
+if [[ "$app" != "$old" && -d "$old" ]]; then
+    pkill -f "$old/Contents/MacOS/" 2>/dev/null || true
+    sleep 1
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$old" 2>/dev/null || true
+    rm -rf "$old"
+    echo "Старая копия ~/Applications/Мостик.app убрана: «Мостик» теперь в /Applications."
+fi
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app" 2>/dev/null || true
 open "$app"
