@@ -13,6 +13,7 @@
 <key>LSUIElement</key><true/>
 <key>NSLocalNetworkUsageDescription</key><string>Поиск и прямое подключение к вашим устройствам для передачи файлов.</string>
 <key>NSAudioCaptureUsageDescription</key><string>Звук Mac играет на телефоне или планшете, пока вы это включили; колонки Mac в это время молчат.</string>
+<key>NSAppleEventsUsageDescription</key><string>Узнать, какой PDF или фильм открыт (Просмотр, QuickTime, VLC, Skim), чтобы предложить продолжить его на телефоне с того же места.</string>
 <key>NSDownloadsFolderUsageDescription</key><string>Сохранение принятых файлов в папке каждого отправителя.</string>
 <key>CFBundleDocumentTypes</key><array><dict>
 <key>CFBundleTypeName</key><string>Файлы</string>
