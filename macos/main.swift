@@ -12,6 +12,25 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
     var pendingFiles: [String] = []
     var pendingText: String?
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // mostik://… — до запуска окна, чтобы адрес, которым открыли приложение, не потерялся.
+        NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(openURL(_:reply:)),
+                                                     forEventClass: AEEventClass(kInternetEventClass), andEventID: AEEventID(kAEGetURL))
+    }
+    @objc func openURL(_ event: NSAppleEventDescriptor, reply: NSAppleEventDescriptor) {
+        guard let text = event.paramDescriptor(forKeyword: keyDirectObject)?.stringValue, let url = URL(string: text) else { return }
+        // Приложение только что запущено адресом: ждём, пока нужное устройство выйдет на связь (до 10 с).
+        let to = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "to" }?.value
+        func run(_ tries: Int) {
+            let ready: Bool
+            if model.hostReady, case .success(let d) = Automation.device(model, to), d.connected { ready = true } else { ready = false }
+            if ready || tries == 0 { Automation.open(url, self) } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { run(tries - 1) }
+            }
+        }
+        run(40)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.servicesProvider = self
         NSApp.mainMenu = mainMenu()
@@ -170,7 +189,8 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
     }
     @objc func share(_ board: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
         let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-        if !urls.isEmpty { pendingFiles.append(contentsOf: urls.map { $0.path }) }
+        // Файлы из Finder («Отправить через Мостик») — быстрому получателю, как брошенные на значок.
+        if !urls.isEmpty { quickSend(urls.map(\.path)); return }
         else if let text = board.string(forType: .string) { pendingText = text }
         else { error.pointee = "Не удалось прочитать текст или файлы" as NSString; return }
         chooseTarget()
