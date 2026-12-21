@@ -12,15 +12,25 @@ enum LoginItem {
         if #available(macOS 13, *) { return true }
         return false
     }
+    /// Включён или ждёт подтверждения в «Объектах входа» (тогда он уже зарегистрирован).
     static var enabled: Bool {
-        if #available(macOS 13, *) { return SMAppService.mainApp.status == .enabled }
+        if #available(macOS 13, *) { return [.enabled, .requiresApproval].contains(SMAppService.mainApp.status) }
+        return false
+    }
+    static var pending: Bool {
+        if #available(macOS 13, *) { return SMAppService.mainApp.status == .requiresApproval }
         return false
     }
     /// Включить или выключить; nil — получилось, иначе причина.
     static func set(_ on: Bool) -> String? {
         guard #available(macOS 13, *) else { return "Нужна macOS 13 или новее" }
         do {
-            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            if on {
+                try SMAppService.mainApp.register()
+            } else if [.enabled, .requiresApproval].contains(SMAppService.mainApp.status) {
+                // Уже убран (например, в Системных настройках) — выключать нечего.
+                try SMAppService.mainApp.unregister()
+            }
         } catch {
             return error.localizedDescription
         }
@@ -68,7 +78,8 @@ final class StatusDropView: NSView {
         button?.highlight(false)
         let paths = files(sender)
         guard !paths.isEmpty else { return false }
-        drop(paths)
+        // Выбор получателя — окно с вопросом: не держим им сеанс перетаскивания.
+        DispatchQueue.main.async { [drop] in drop(paths) }
         return true
     }
 }
@@ -88,6 +99,7 @@ final class Hotkeys {
         Key(id: 2, code: UInt32(kVK_ANSI_V), title: "⌃⌥V — забрать буфер устройства"),
         Key(id: 3, code: UInt32(kVK_ANSI_S), title: "⌃⌥S — отправить выделенное в Finder"),
     ]
+    static let signature = OSType(0x4D535448)
     private var refs: [EventHotKeyRef] = []
     private var handler: EventHandlerRef?
     private let action: (UInt32) -> Void
@@ -106,8 +118,10 @@ final class Hotkeys {
         InstallEventHandler(GetApplicationEventTarget(), { _, event, info in
             guard let event = event, let info = info else { return OSStatus(eventNotHandledErr) }
             var id = EventHotKeyID()
-            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
-                              MemoryLayout<EventHotKeyID>.size, nil, &id)
+            guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
+                                    MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr, id.signature == Hotkeys.signature else {
+                return OSStatus(eventNotHandledErr)
+            }
             let hotkeys = Unmanaged<Hotkeys>.fromOpaque(info).takeUnretainedValue()
             DispatchQueue.main.async { hotkeys.action(id.id) }
             return noErr
@@ -115,8 +129,9 @@ final class Hotkeys {
         busy = []
         for k in Hotkeys.keys {
             var ref: EventHotKeyRef?
-            let status = RegisterEventHotKey(k.code, UInt32(controlKey | optionKey), EventHotKeyID(signature: OSType(0x4D535448), id: k.id),
-                                             GetApplicationEventTarget(), 0, &ref)
+            // Исключительно: если сочетание уже занято другой программой, не делим его с ней, а сообщаем.
+            let status = RegisterEventHotKey(k.code, UInt32(controlKey | optionKey), EventHotKeyID(signature: Hotkeys.signature, id: k.id),
+                                             GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &ref)
             if status == noErr, let r = ref { refs.append(r) } else { busy.append(k.title) }
         }
     }
@@ -129,9 +144,10 @@ final class Hotkeys {
     }
 }
 
-/// Выделенные файлы в Finder (папки пропускаем). Не на главном потоке: AppleScript.
-func finderSelection() -> [String] {
-    let text = runAppleScript("""
+/// Выделенные файлы в Finder (папки пропускаем). nil — Finder не ответил (обычно нет разрешения на управление им).
+/// Не на главном потоке: в первый раз macOS ждёт ответа на вопрос о разрешении.
+func finderSelection() -> [String]? {
+    guard let text = runAppleScript("""
         if application id "com.apple.finder" is running then
         tell application id "com.apple.finder"
             set out to ""
@@ -144,7 +160,7 @@ func finderSelection() -> [String] {
         end tell
         end if
         return ""
-        """) ?? ""
+        """, timeout: 60) else { return nil }
     return text.split(separator: "\n").map(String.init).filter { path in
         var dir: ObjCBool = false
         return FileManager.default.fileExists(atPath: path, isDirectory: &dir) && !dir.boolValue
@@ -157,16 +173,22 @@ extension Model {
     /// Кому отправлять без вопроса: избранное устройство на связи, иначе единственное на связи.
     var quickTarget: Device? {
         let online = paired.filter(\.connected)
-        return online.first(where: \.favorite) ?? (online.count == 1 ? online.first : nil)
+        let favorites = online.filter(\.favorite)
+        // Несколько избранных на связи — не угадываем, спрашиваем.
+        if favorites.count == 1 { return favorites[0] }
+        return favorites.isEmpty && online.count == 1 ? online[0] : nil
     }
 
     /// Низкий заряд: предупредить один раз за разряд (до зарядки или выше 25 %).
     func watchBattery() {
         for d in devices where d.paired && d.connected && d.battery >= 0 {
-            if d.charging || d.battery > 25 {
-                lowBattery.remove(d.id)
-            } else if d.battery <= 15 && !lowBattery.contains(d.id) && batteryWarn {
-                lowBattery.insert(d.id)
+            // Зарядили (в том числе пока устройство было не на связи) — следующий разряд предупредим снова.
+            if d.charging || d.battery > 25 || (lowBattery[d.id].map { d.battery > $0 } ?? false) {
+                lowBattery[d.id] = nil
+            } else if let was = lowBattery[d.id] {
+                lowBattery[d.id] = min(was, d.battery)
+            } else if d.battery <= 15 && batteryWarn {
+                lowBattery[d.id] = d.battery
                 notify("«\(d.name)»: заряд \(d.battery) %", "Пора поставить на зарядку")
             }
         }

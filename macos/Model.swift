@@ -98,8 +98,10 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     @Published var batteryInBar: Bool { didSet { UserDefaults.standard.set(batteryInBar, forKey: "batteryInBar") } }
     @Published var batteryWarn: Bool { didSet { UserDefaults.standard.set(batteryWarn, forKey: "batteryWarn") } }
     @Published var loginItem = LoginItem.enabled
+    /// Сочетания, занятые другими программами (видны в настройках).
+    @Published var hotkeysBusy: [String] = []
     /// Устройства, о низком заряде которых уже предупредили.
-    var lowBattery: Set<String> = []
+    var lowBattery: [String: Int] = [:]
     /// «Продолжить на устройстве»: открытые PDF, видео и музыка предлагаются устройствам.
     @Published var continueOn: Bool {
         didSet { UserDefaults.standard.set(continueOn, forKey: "continueOn"); cont.setEnabled(continueOn) }
@@ -528,9 +530,12 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
 
     // MARK: Буфер
 
-    func clipboard(_ id: String) {
-        if let text = NSPasteboard.general.string(forType: .string) { send("clip", id, text) }
-        else if !sendImage(id) { alert("В буфере нет текста или картинки") }
+    /// Отправить буфер Mac. quiet — без окна с ошибкой (из горячей клавиши). false — нечего отправлять.
+    @discardableResult func clipboard(_ id: String, quiet: Bool = false) -> Bool {
+        if let text = NSPasteboard.general.string(forType: .string) { send("clip", id, text); return true }
+        if sendImage(id) { return true }
+        if !quiet { alert("В буфере нет текста или картинки") }
+        return false
     }
     /// Запись в буфер от имени Мостика: такое изменение автобуфер не отправит обратно.
     func setClipboard(_ write: (NSPasteboard) -> Void) {

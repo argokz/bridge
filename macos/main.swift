@@ -39,7 +39,10 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
         model.$hotkeysOn.receive(on: RunLoop.main).sink { [weak self] on in
             guard let self = self else { return }
             self.hotkeys.setEnabled(on)
-            if on && !self.hotkeys.busy.isEmpty {
+            self.model.hotkeysBusy = on ? self.hotkeys.busy : []
+            // При запуске не напоминаем каждый раз: занятые видны в настройках. Сообщаем, когда включили сами.
+            defer { self.hotkeysStarted = true }
+            if on && self.hotkeysStarted && !self.hotkeys.busy.isEmpty {
                 self.model.notify("Сочетания заняты другой программой", self.hotkeys.busy.joined(separator: "\n"))
             }
         }.store(in: &subscriptions)
@@ -47,6 +50,7 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
     }
     var subscriptions: Set<AnyCancellable> = []
     lazy var hotkeys = Hotkeys { [weak self] in self?.hotkey($0) }
+    var hotkeysStarted = false
 
     /// « 52%» у быстрого устройства (⚡ — заряжается); иначе число устройств на связи.
     func barTitle(count: Int, battery: Bool) -> String {
@@ -73,18 +77,20 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
         switch id {
         case 1:
             if let d = target {
-                model.clipboard(d.id)
-                model.notify("Буфер → «\(d.name)»", "")
+                if model.clipboard(d.id, quiet: true) { model.notify("Буфер → «\(d.name)»", "") }
+                else { model.notify("Мостик", "В буфере нет текста или картинки") }
+            } else if !model.paired.contains(where: \.connected) {
+                model.notify("Мостик", "Нет устройства на связи")
             } else if let text = NSPasteboard.general.string(forType: .string) {
                 pendingText = text
                 chooseTarget()
             } else {
-                model.notify("Мостик", "Нет устройства на связи")
+                model.notify("Мостик", "Отметьте одно устройство избранным (★), чтобы ⌃⌥C знало, куда отправить")
             }
         case 2:
             guard let d = target else {
                 model.notify("Мостик", model.paired.contains(where: \.connected)
-                    ? "Отметьте устройство избранным (★), чтобы ⌃⌥V знало, у кого забрать буфер" : "Нет устройства на связи")
+                    ? "Отметьте одно устройство избранным (★), чтобы ⌃⌥V знало, у кого забрать буфер" : "Нет устройства на связи")
                 return
             }
             model.send("request", d.id)
@@ -93,6 +99,11 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
             DispatchQueue.global(qos: .userInitiated).async {
                 let paths = finderSelection()
                 DispatchQueue.main.async {
+                    guard let paths = paths else {
+                        self.model.notify("Разрешите «Мостику» управлять Finder",
+                                          "Системные настройки → Конфиденциальность и безопасность → Автоматизация → «Мостик» → Finder")
+                        return
+                    }
                     if paths.isEmpty { self.model.notify("Мостик", "Выделите файлы в Finder") } else { self.quickSend(paths) }
                 }
             }
