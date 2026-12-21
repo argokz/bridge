@@ -205,6 +205,7 @@ internal val requestedTab = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
                                         Toggle("Передавать уведомления", "notices:${d.id}", false) { NotifService.snapshot() }
                                         Toggle("Музыка в «Сейчас играет» на «${d.name}»", "media:${d.id}", true) { MediaShare.changed(d.id) }
                                         Toggle("Звонки на «${d.name}»: кто звонит, отклонить, ответить", "calls:${d.id}", false) { NotifService.callsChanged(d.id) }
+                                        Toggle("«Не беспокоить» вместе с «${d.name}»", "dnd:${d.id}", false) { DndShare.publish(c) }
                                         Toggle("Разрешить звуковой поиск", "ring:${d.id}", false)
                                         SmartFolders(d)
                                         if (d.connected) TextButton({ Core.node?.requestClip(d.id) }) { Text("Запросить буфер") }

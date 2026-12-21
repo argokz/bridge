@@ -137,7 +137,8 @@ struct PhoneState {
     media: Option<(Msg, std::time::Instant, std::collections::HashSet<String>)>,
     /// Идущий звонок и кому можно о нём знать.
     call: Option<(Msg, std::collections::HashSet<String>)>,
-    dnd: Option<bool>,
+    /// «Не беспокоить» и с кем он синхронизируется.
+    dnd: Option<(bool, std::collections::HashSet<String>)>,
 }
 fn valid_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit())
@@ -1212,11 +1213,12 @@ impl Node {
     pub fn call_control(&self, fp: String, action: u8) -> bool {
         action <= msg::call::ANSWER && self.to_phone_peers(Msg::CallControl { action }, |f| f == fp) > 0
     }
-    /// «Не беспокоить» здесь включили или выключили: сообщить соседям.
-    pub fn set_dnd(&self, on: bool) -> u32 {
+    /// «Не беспокоить» здесь включили или выключили: сообщить соседям из `to` (с кем включена синхронизация).
+    pub fn set_dnd(&self, to: Vec<String>, on: bool) -> u32 {
+        let to: std::collections::HashSet<String> = to.into_iter().collect();
         let mut st = self.h.phone_state.lock().unwrap();
-        st.dnd = Some(on);
-        self.to_phone_peers(Msg::Dnd { on }, |_| true)
+        st.dnd = Some((on, to.clone()));
+        self.to_phone_peers(Msg::Dnd { on }, |fp| to.contains(fp))
     }
     pub fn request_scan(&self, fp: String) -> bool {
         self.h.link(&fp).is_some_and(|l| {
@@ -1712,8 +1714,10 @@ async fn session(
             Some((m, to)) if to.contains(&l.fp) => l.send(m.clone()),
             _ => l.send(Msg::Call { state: msg::call::IDLE, number: String::new(), name: String::new() }),
         };
-        if let Some(on) = st.dnd {
-            l.send(Msg::Dnd { on });
+        if let Some((on, to)) = &st.dnd {
+            if to.contains(&l.fp) {
+                l.send(Msg::Dnd { on: *on });
+            }
         }
     }
     h.emit();

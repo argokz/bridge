@@ -98,6 +98,22 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     @Published var batteryInBar: Bool { didSet { UserDefaults.standard.set(batteryInBar, forKey: "batteryInBar") } }
     @Published var batteryWarn: Bool { didSet { UserDefaults.standard.set(batteryWarn, forKey: "batteryWarn") } }
     @Published var loginItem = LoginItem.enabled
+    /// «Не беспокоить» вместе с телефоном (mostik/13).
+    @Published var dndDevices: Set<String> = []
+    @Published var dndDenied = false
+    lazy var focus: FocusSync = {
+        let f = FocusSync(send: { [weak self] to, on in
+            guard let data = try? JSONSerialization.data(withJSONObject: to), let json = String(data: data, encoding: .utf8) else { return }
+            self?.send("dnd", "", on ? "yes" : "no", ["to": json])
+        }, notify: { [weak self] in self?.notify($0, $1) })
+        f.changed = { [weak self, weak f] in
+            guard let f = f else { return }
+            self?.dndDevices = f.devices
+            self?.dndDenied = f.denied
+        }
+        f.changed()
+        return f
+    }()
     /// Музыка телефона в «Сейчас играет» Mac (mostik/13).
     @Published var phoneMediaOn: Bool {
         didSet { UserDefaults.standard.set(phoneMediaOn, forKey: "phoneMediaOn"); nowPlaying.enabled = phoneMediaOn }
@@ -294,6 +310,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         }
         send("shelf")
         sendFolders()
+        _ = focus
         cont.setEnabled(continueOn)
         DispatchQueue.global(qos: .userInitiated).async {
             var buffer = Data()
@@ -399,6 +416,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         if let packet = e["edge"] as? String { edges.reply(source, packet); return }
         if let media = e["media"] as? Object { nowPlaying.update(device: source, media); return }
         if let call = e["call"] as? Object { phoneCall(source, name, call); return }
+        if let on = e["dnd"] as? Bool { focus.remote(source, on); return }
         if let opened = e["continue_taken"] as? String { cont.taken(opened); return }
         if let b = e["continue_back"] as? Object {
             MacContinue.openBack(kind: (b["kind"] as? NSNumber)?.intValue ?? 0, path: b["path"] as? String ?? "",
