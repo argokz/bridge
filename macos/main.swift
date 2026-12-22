@@ -363,12 +363,12 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
                 if isAndroid(d) {
                     switch model.screens[id] {
                     case .open:
-                        add(sub, "Показать экран устройства") { [weak self] in self?.model.screen.open(d) }
-                        add(sub, "Закрыть экран устройства") { [weak self] in self?.model.screen.close(id) }
+                        add(sub, "Показать экран устройства") { [weak self] in self?.model.openScreen(d) }
+                        add(sub, "Закрыть экран устройства") { [weak self] in self?.model.closeScreen(id) }
                     case .connecting:
-                        add(sub, "Экран: подключение… (отменить)") { [weak self] in self?.model.screen.close(id) }
+                        add(sub, "Экран: подключение… (отменить)") { [weak self] in self?.model.closeScreen(id) }
                     case nil:
-                        add(sub, "Экран устройства") { [weak self] in self?.model.screen.open(d) }
+                        add(sub, "Экран устройства") { [weak self] in self?.model.openScreen(d) }
                     }
                 }
                 if d.audio && MacSound.supported {

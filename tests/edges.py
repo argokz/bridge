@@ -48,11 +48,12 @@ class Edges(unittest.TestCase):
         manager.pending = {"left":t}
         manager.targets = {"left":"x"}
         manager.rebuild = Mock()
+        manager.host = Mock()
         manager.tick()
         manager.reply("x",f"ready {t.token} 2800 1840")
         t.send.reset_mock()
         manager.tick()
-        t.send.assert_called_once_with("ping","L")
+        t.send.assert_called_once_with("ping","L",2,"-")
 
     def test_keyboard(self):
         t=edge["Tablet"]({"id":"x","name":"test"},Mock(),"right")
@@ -81,6 +82,72 @@ class Edges(unittest.TestCase):
             t.leave()
             self.assertFalse(t.keys or t.buttons)
             t.send.assert_called_with("leave")
+
+    def test_computer_gets_raw_input(self):
+        t=edge["Tablet"]({"id":"x","name":"test"},Mock(),"right")
+        t.w,t.h,t.x,t.y=1000,800,10,20
+        t.pc=True
+        t.send=Mock()
+        t.key(29,True); t.key(46,True); t.button(273,True); t.scroll(0,1); t.scroll(.001,0)
+        t.ping()
+        t.key(46,False); t.key(46,False)
+        self.assertEqual([c.args for c in t.send.call_args_list],[("kd",29),("kd",46),("button",273,1,10,20),
+            ("wheel",0,120),("ping","R",2,"29,46,273"),("ku",46)])
+
+    def host(self):
+        bus,sent=Mock(),[]
+        h=edge["Host"](bus,lambda fp,p: sent.append((fp,p)),lambda fp: fp=="mac",lambda: False,Mock(),Mock())
+        # Второй монитор справа, масштаб 2: 1920×1080 точек с x=1920, ниже первого на 200.
+        h.monitors=[(0,0,1920,1080,1.0,"DP-1"),(1920,200,1920,1080,2.0,"DP-2")]
+        h.session,h.streams="/s",{"DP-1":"/1","DP-2":"/2"}
+        h.log=[]
+        h.notify=lambda what,sig,*v: h.log.append((what,*v))
+        return h,sent
+
+    def test_host(self):
+        h,sent=self.host()
+        n="0123456789abcdef"
+        self.assertFalse(h.receive("mac",f"ready {n} 100 100"))
+        self.assertTrue(h.receive("evil",f"ping {n} L 2 -"))
+        self.assertTrue(h.receive("mac",f"ping {n} L"))          # старая версия без клавиш
+        self.assertEqual(sent,[("evil","off "+n),("mac","off "+n)])
+        h.receive("mac",f"kd {n} 30")
+        h.receive("mac",f"ping {n} L 2 -")
+        self.assertEqual(sent[-1],("mac",f"ready {n} 3840 1280 pc"))
+        h.receive("mac",f"kd {n} 30")
+        self.assertFalse(h.log)                                    # до enter ввод не принимается
+        h.receive("mac",f"enter {n}")
+        for p in ("move {} 10 20","move {} 1930 210","move {} 3000 0","button {} 272 1 5 5","wheel {} 0 -120",
+                  "kd {} 29","kd {} 46","kd {} 46","kd {} x","move {} 1"):
+            h.receive("mac",p.format(n))
+        self.assertEqual(h.log,[("PointerMotionAbsolute","/1",10,20),("PointerMotionAbsolute","/2",20,20),
+            ("PointerMotionAbsolute","/2",2160,0),("PointerMotionAbsolute","/1",5,5),("PointerButton",272,True),
+            ("PointerAxis",0,-10,2),("KeyboardKeycode",29,True),("KeyboardKeycode",46,True)])
+        h.log.clear()
+        h.receive("mac",f"ping {n} L 2 29,272")                    # отпускание «C» потерялось
+        self.assertEqual(h.log,[("KeyboardKeycode",46,False)])
+        h.log.clear()
+        h.receive("mac",f"leave {n}")
+        self.assertEqual(h.log,[("KeyboardKeycode",29,False),("PointerButton",272,False)])
+        self.assertIsNone(h.active)
+        h.idle.assert_called_once()
+        h.taken.assert_called_once()
+
+    def test_host_silence_and_close(self):
+        h,sent=self.host()
+        n="0123456789abcdef"
+        h.receive("mac",f"ping {n} L 2 -")
+        h.receive("mac",f"enter {n}")
+        h.tokens["mac"]=(n,h.tokens["mac"][1]-3)
+        h.tick()
+        self.assertIsNone(h.active)
+        self.assertEqual(sent[-1],("mac","off "+n))
+        h,sent=self.host()
+        h.receive("mac",f"ping {n} L 2 -")
+        h.receive("mac",f"enter {n}")
+        h.session_closed()
+        h.receive("mac",f"ping {n} L 2 -")
+        self.assertEqual(sent[-2:],[("mac","off "+n)]*2)          # прервали значком GNOME — не пускаем снова
 
 if __name__=="__main__":
     unittest.main()

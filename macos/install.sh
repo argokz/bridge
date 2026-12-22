@@ -10,11 +10,14 @@ if [[ "$(uname -m)" != arm64 || ! -x "$host" ]]; then
     cargo build --locked --release -p mostik-core --bin mostik-host --features dav
     host=target/release/mostik-host
 fi
-app="$HOME/Applications/Мостик.app"
+# В /Applications (администратору пароль не нужен): только там программу видно в списках «Конфиденциальность
+# и безопасность» — «Универсальный доступ», «Запись экрана», «Полный доступ к диску». Нет права — в ~/Applications.
+old="$HOME/Applications/Мостик.app"
+if [[ -w /Applications ]]; then app="/Applications/Мостик.app"; else app="$old"; fi
 mkdir -p "$app/Contents/MacOS"
 xcrun swiftc -swift-version 5 -O -target "$(uname -m)-apple-macos$MACOSX_DEPLOYMENT_TARGET" -framework AppKit -framework SwiftUI -framework UserNotifications -framework NetFS -framework QuickLookThumbnailing -framework QuickLook \
   -framework VideoToolbox -framework CoreMedia -framework CoreAudio -framework AVFoundation -framework ServiceManagement -framework Carbon -framework IOKit -framework PDFKit -framework MediaPlayer -Xlinker -weak_framework -Xlinker ScreenCaptureKit -import-objc-header macos/VirtualDisplay.h \
-    macos/main.swift macos/Model.swift macos/Views.swift macos/Screen.swift macos/Desk.swift macos/Edge.swift macos/Audio.swift macos/Browser.swift macos/Continue.swift macos/Quick.swift macos/Automation.swift macos/Lock.swift macos/Phone.swift macos/Focus.swift -o "$app/Contents/MacOS/Mostik"
+    macos/main.swift macos/Model.swift macos/Views.swift macos/Screen.swift macos/Desk.swift macos/Edge.swift macos/Audio.swift macos/Browser.swift macos/Continue.swift macos/Quick.swift macos/Automation.swift macos/Lock.swift macos/Phone.swift macos/Focus.swift macos/PhoneScreen.swift macos/EdgeHost.swift -o "$app/Contents/MacOS/Mostik"
 icon_tmp="$(mktemp -d)"
 trap 'rm -rf "$icon_tmp"' EXIT
 xcrun swiftc -swift-version 5 -O -target "$(uname -m)-apple-macos$MACOSX_DEPLOYMENT_TARGET" -framework AppKit macos/icon.swift -o "$icon_tmp/mkicon"
@@ -31,9 +34,14 @@ xcrun swiftc -swift-version 5 -O -target "$(uname -m)-apple-macos$MACOSX_DEPLOYM
 install -m644 macos/Info.plist "$app/Contents/Info.plist"
 install -m644 macos/Mostik.sdef "$app/Contents/Resources/Mostik.sdef"
 plutil -lint "$app/Contents/Info.plist"
-codesign --force --sign - "$app/Contents/MacOS/mostik-host"
-codesign --force --sign - "$app/Contents/MacOS/mostik-native"
-codesign --force --sign - "$app"
+# Подпись: локальный сертификат (./macos/make-signing-cert.sh) — тогда разрешения macOS переживают пересборки;
+# без него — ad-hoc, и разрешения придётся выдавать заново после каждой сборки.
+sign="-"
+cert="$(security find-certificate -c "Мостик — локальная подпись" -Z "$HOME/Library/Keychains/login.keychain-db" 2>/dev/null | awk '/SHA-1 hash:/ {print $3; exit}')"
+if [[ -n "$cert" ]]; then sign="$cert"; else echo "Подпись ad-hoc: чтобы разрешения не слетали после пересборки, один раз запустите ./macos/make-signing-cert.sh"; fi
+codesign --force --sign "$sign" "$app/Contents/MacOS/mostik-host"
+codesign --force --sign "$sign" "$app/Contents/MacOS/mostik-native"
+codesign --force --sign "$sign" "$app"
 codesign --verify --deep "$app"
 # Расширение: папка для «Загрузить распакованное» и манифесты моста для найденных браузеров (как install.sh в Linux).
 ext_id=$(tr -d '[:space:]' < browser-extension/EXTENSION_ID)
@@ -53,4 +61,13 @@ printf '{"name":"dev.mostik","description":"Мостик","path":"%s","type":"st
     "$native" > "$HOME/Library/Application Support/Mozilla/NativeMessagingHosts/dev.mostik.json"
 # Новые пункты «Служб» (отправка, скан в папку, вставка скана) — сразу, без перезагрузки.
 /System/Library/CoreServices/pbs -update 2>/dev/null || true
+# Старая копия в ~/Applications путала бы macOS (две программы с одним идентификатором): закрыть и убрать.
+if [[ "$app" != "$old" && -d "$old" ]]; then
+    pkill -f "$old/Contents/MacOS/" 2>/dev/null || true
+    sleep 1
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$old" 2>/dev/null || true
+    rm -rf "$old"
+    echo "Старая копия ~/Applications/Мостик.app убрана: «Мостик» теперь в /Applications."
+fi
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app" 2>/dev/null || true
 open "$app"

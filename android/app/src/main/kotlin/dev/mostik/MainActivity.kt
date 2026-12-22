@@ -206,6 +206,9 @@ internal val requestedTab = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
                                         Toggle("Музыка в «Сейчас играет» на «${d.name}»", "media:${d.id}", true) { MediaShare.changed(d.id) }
                                         Toggle("Звонки на «${d.name}»: кто звонит, отклонить, ответить", "calls:${d.id}", false) { NotifService.callsChanged(d.id) }
                                         Toggle("«Не беспокоить» вместе с «${d.name}»", "dnd:${d.id}", false) { DndShare.publish(c) }
+                                        Toggle("Показывать экран на «${d.name}» (каждый раз с вопросом)", "screen:${d.id}", true) {
+                                            if (!c.allowed(d.id, "screen")) ScreenShare.revoked(c, d.id)
+                                        }
                                         Toggle("Разрешить звуковой поиск", "ring:${d.id}", false)
                                         SmartFolders(d)
                                         if (d.connected) TextButton({ Core.node?.requestClip(d.id) }) { Text("Запросить буфер") }

@@ -51,12 +51,12 @@ class LinkService : Service() {
     companion object {
         const val TAG = "Mostik"
         private const val CH_LINK = "link"
-        private const val CH_ALERT = "alert"
+        internal const val CH_ALERT = "alert"
         private const val CH_FILES = "files"
         private const val CH_RECEIVED = "files_received"
         private const val ACT_STOP_RING = "dev.mostik.STOP_RING"
         private const val ACT_SOUND_BACK = "dev.mostik.SOUND_BACK"
-        private const val CH_SOUND = "pc_sound"
+        internal const val CH_SOUND = "pc_sound"
         private const val CH_PC_NOTIF = "pc_notifs"
         /** Уведомления ПК: id один, различаются тегом «pc:<устройство>:<ключ>». */
         private const val PC_NOTIF_ID = 20
@@ -174,6 +174,7 @@ class LinkService : Service() {
         stopRing()
         stopSound()
         edgeCursor.close()
+        ScreenShare.online(this, emptySet())
         Core.node = null
         AutoSync.reset()
         if (::node.isInitialized) node.shutdown()
@@ -229,6 +230,18 @@ class LinkService : Service() {
             is Event.MediaControl -> if (Core.device(id)?.paired == true && allowed(id, "media")) withContext(Dispatchers.Main) {
                 MediaShare.control(e.action.toInt(), e.positionMs.toLong())
             }
+            // Экран этого устройства на компьютере (режим 2): вопрос пользователю, показ, ввод с компьютера.
+            is Event.DeskRequest -> if (e.mode.toInt() == 2 && Core.device(id)?.paired == true) withContext(Dispatchers.Main) {
+                ScreenShare.request(this@LinkService, ScreenShare.Request(id, Core.device(id)?.name ?: sender,
+                    e.width.toInt(), e.height.toInt(), e.fps.toInt(), e.kbps.toInt()))
+            }
+            is Event.DeskStopped -> withContext(Dispatchers.Main) { ScreenShare.stopped(this@LinkService, id) }
+            is Event.DeskTouch -> withContext(Dispatchers.Main) {
+                ScreenService.current?.takeIf { it.request?.id == id && e.slot.toInt() == 0 }?.touch(e.phase.toInt(), e.x, e.y)
+            }
+            is Event.DeskKey -> withContext(Dispatchers.Main) {
+                ScreenService.current?.takeIf { it.request?.id == id }?.key(e.keysym.toLong(), e.down)
+            }
             is Event.AudioStart -> playSound(id, sender, e.rate.toInt(), e.channels.toInt())
             is Event.AudioStopped -> if (sound?.fp == id) stopSound()
             is Event.ScanRequest -> {
@@ -273,6 +286,8 @@ class LinkService : Service() {
             else -> "Ожидание подключения"
         }
         nm.notify(1, ongoing(text))
+        val ids = connected.map { it.id }.toSet()
+        scope.launch(Dispatchers.Main) { ScreenShare.online(this@LinkService, ids) }
         if (connected.any { d -> prev.devices.none { it.id == d.id && it.connected } }) {
             level = -2
             registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))?.let { battery.onReceive(this, it) }

@@ -10,6 +10,22 @@ use std::{
 /// Наибольший кадр от Swift (как в ядре: 4К I-кадр с запасом).
 const MAX_FRAME: usize = 8 << 20;
 struct Output;
+/// Экран устройства → Swift: строка-заголовок {"from","event":{"screen_frame":длина,"session"}}, за ней байты H.264.
+struct ScreenSink {
+    fp: String,
+    session: u64,
+}
+impl VideoSink for ScreenSink {
+    fn on_frame(&self, data: Vec<u8>, _pts_us: u64) {
+        use io::Write;
+        let head = json!({"from":self.fp,"event":{"screen_frame":data.len(),"session":self.session}});
+        let mut out = io::stdout().lock();
+        let _ = writeln!(out, "{head}").and_then(|_| out.write_all(&data)).and_then(|_| out.flush());
+    }
+    fn on_end(&self, reason: String) {
+        println!("{}", json!({"from":self.fp,"event":{"screen_end":reason,"session":self.session}}));
+    }
+}
 impl Events for Output {
     fn on_event(&self, source: String, e: Event) {
         let event = match e {
@@ -43,7 +59,8 @@ impl Events for Output {
                 incoming,
             } => json!({"progress":id,"name":name,"done":done,"total":total,"incoming":incoming}),
             // «Экран Mac на планшете»: запрос и ввод с планшета, кадры шлёт Swift (команда frame).
-            Event::DeskRequest { mode, width, height, fps, kbps } => {
+            // Режим 2 (экран самого устройства) — просьба к телефону, не к Mac.
+            Event::DeskRequest { mode, width, height, fps, kbps } if mode < 2 => {
                 json!({"desk":{"mode":mode,"width":width,"height":height,"fps":fps,"kbps":kbps}})
             }
             Event::DeskStopped => json!({"desk_stop":true}),
@@ -99,7 +116,7 @@ fn dav_token(dir: &std::path::Path) -> Result<String> {
     std::io::Write::write_all(&mut f, token.as_bytes())?;
     Ok(token)
 }
-fn command(node: &Node, dav: Option<&dav::Gateway>, v: Value) -> Result<bool> {
+fn command(node: &Arc<Node>, dav: Option<&dav::Gateway>, v: Value) -> Result<bool> {
     let field = |k: &str| v[k].as_str().unwrap_or_default().to_owned();
     let id = field("id");
     let value = field("value");
@@ -202,6 +219,30 @@ fn command(node: &Node, dav: Option<&dav::Gateway>, v: Value) -> Result<bool> {
             true
         }
         "call-control" => node.call_control(id, field("action").parse()?),
+        // Экран устройства в окне Mac (mostik/14): кадры и конец показа — через ScreenSink.
+        "screen-start" => {
+            let num = |k: &str| v[k].as_u64().unwrap_or(0);
+            let session = num("session");
+            let sink = Arc::new(ScreenSink { fp: id.clone(), session });
+            if !node.screen_start(id, num("width") as u32, num("height") as u32, num("fps") as u32, num("kbps") as u32, sink.clone()) {
+                sink.on_end("Устройство не на связи или его «Мостик» не умеет показывать экран".into());
+            }
+            true
+        }
+        "screen-stop" => {
+            node.desk_stop(id);
+            true
+        }
+        // Ввод идёт потоком: потерянный (устройство ушло) — не ошибка.
+        "screen-touch" => {
+            let num = |k: &str| v[k].as_f64().unwrap_or(0.0) as f32;
+            node.desk_touch(id, 0, v["phase"].as_u64().unwrap_or(2).min(2) as u8, num("x"), num("y"));
+            true
+        }
+        "screen-key" => {
+            node.desk_key(id, v["keysym"].as_u64().unwrap_or(0) as u32, v["down"] == true);
+            true
+        }
         // Список устройств, с которыми синхронизируется «Не беспокоить», — в поле to (JSON-массив).
         "dnd" => {
             let to: Vec<String> = serde_json::from_str(&field("to")).unwrap_or_default();

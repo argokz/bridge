@@ -193,7 +193,7 @@ extension Model {
             send("clip-image", id, file.path, ["mime": str("mime")])
         case "screen":
             guard isAndroid(d) else { return ["ok": false, "error": "Экран показывают только Android-устройства"] }
-            screen.open(d)
+            openScreen(d)
         case "input":
             onShowWindow?()
         default:

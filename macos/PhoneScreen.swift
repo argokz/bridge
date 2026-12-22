@@ -1,0 +1,462 @@
+import AppKit
+import AVFoundation
+import CoreMedia
+import Foundation
+
+// Экран устройства в окне Mac без отладки (протокол mostik/14). Mac просит — устройство спрашивает пользователя
+// (системный вопрос Android) и шлёт H.264 по соединению «Мостика». Мышь — палец, колесо и тачпад — прокрутка,
+// правая кнопка и Esc — «Назад», клавиатура печатает в активное поле. Управление выполняет служба
+// «Мостик · управление» на устройстве. scrcpy (Screen.swift) — запасной вариант с отладкой.
+
+/// Поток службы: строки JSON, а за заголовком кадра — столько байт, сколько в нём сказано.
+struct HostStream {
+    private var buffer = Data()
+    /// Кадр, байты которого ещё идут: устройство, номер показа, длина.
+    private var frame: (String, Int, Int)?
+
+    mutating func feed(_ chunk: Data, line: (Object) -> Void, frame deliver: (String, Int, Data) -> Void) {
+        buffer.append(chunk)
+        var i = buffer.startIndex
+        while true {
+            if let (fp, session, length) = frame {
+                guard buffer.endIndex - i >= length else { break }
+                deliver(fp, session, Data(buffer[i..<(i + length)]))
+                i += length
+                frame = nil
+                continue
+            }
+            guard let end = buffer[i...].firstIndex(of: 10) else { break }
+            let message = (try? JSONSerialization.jsonObject(with: Data(buffer[i..<end]))) as? Object
+            i = end + 1
+            guard let m = message else { continue }
+            if let e = m["event"] as? Object, let length = e["screen_frame"] as? Int {
+                frame = (m["from"] as? String ?? "", e["session"] as? Int ?? 0, length)
+            } else {
+                line(m)
+            }
+        }
+        if i > buffer.startIndex { buffer = Data(buffer[i...]) }
+    }
+}
+
+/// Границы NAL в Annex-B (коды начала 00 00 01 и 00 00 00 01).
+func nalUnits(_ d: Data) -> [Data] {
+    let b = [UInt8](d)
+    var starts: [(code: Int, body: Int)] = []
+    var i = 0
+    while i + 2 < b.count {
+        if b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 {
+            starts.append((i > 0 && b[i - 1] == 0 ? i - 1 : i, i + 3))
+            i += 3
+        } else {
+            i += 1
+        }
+    }
+    return starts.enumerated().compactMap { n, s in
+        let end = n + 1 < starts.count ? starts[n + 1].code : b.count
+        return end > s.body ? Data(b[s.body..<end]) : nil
+    }
+}
+
+/// Кадры устройства → слой показа. Свой поток на окно.
+final class PhoneVideo {
+    let layer = AVSampleBufferDisplayLayer()
+    private let queue = DispatchQueue(label: "mostik.phone.video", qos: .userInteractive)
+    private var format: CMVideoFormatDescription?
+    private var sps = Data(), pps = Data()
+    /// После сбоя слоя и до первого опорного кадра показывать нечего.
+    private var waitKey = true
+    /// Размер кадра (первый и после поворота) — на главном потоке.
+    var resized: (CGSize) -> Void = { _ in }
+
+    init() {
+        layer.videoGravity = .resizeAspect
+        layer.backgroundColor = .black
+    }
+
+    func push(_ data: Data) { queue.async { self.decode(data) } }
+
+    private func decode(_ data: Data) {
+        var slices: [Data] = []
+        var key = false
+        for n in nalUnits(data) {
+            switch n[n.startIndex] & 0x1f {
+            case 7: if n != sps { sps = n; format = nil }
+            case 8: if n != pps { pps = n; format = nil }
+            case 5: key = true; slices.append(n)
+            case 1: slices.append(n)
+            default: break
+            }
+        }
+        if format == nil && !sps.isEmpty && !pps.isEmpty {
+            format = makeFormat()
+            if let f = format {
+                let d = CMVideoFormatDescriptionGetDimensions(f)
+                DispatchQueue.main.async { self.resized(CGSize(width: Int(d.width), height: Int(d.height))) }
+            }
+        }
+        if layer.status == .failed {
+            layer.flush()
+            waitKey = true
+        }
+        guard let format = format, !slices.isEmpty, key || !waitKey, let sample = makeSample(slices, format) else { return }
+        waitKey = false
+        layer.enqueue(sample)
+    }
+
+    private func makeFormat() -> CMVideoFormatDescription? {
+        var out: CMVideoFormatDescription?
+        let s = [UInt8](sps), p = [UInt8](pps)
+        s.withUnsafeBufferPointer { sp in
+            p.withUnsafeBufferPointer { pp in
+                let sets = [sp.baseAddress!, pp.baseAddress!]
+                let sizes = [sp.count, pp.count]
+                CMVideoFormatDescriptionCreateFromH264ParameterSets(allocator: nil, parameterSetCount: 2, parameterSetPointers: sets,
+                                                                    parameterSetSizes: sizes, nalUnitHeaderLength: 4, formatDescriptionOut: &out)
+            }
+        }
+        return out
+    }
+
+    private func makeSample(_ slices: [Data], _ format: CMVideoFormatDescription) -> CMSampleBuffer? {
+        var avcc = Data()
+        for s in slices {
+            var n = UInt32(s.count).bigEndian
+            avcc.append(Data(bytes: &n, count: 4))
+            avcc.append(s)
+        }
+        var block: CMBlockBuffer?
+        guard CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: avcc.count, blockAllocator: nil, customBlockSource: nil,
+                                                 offsetToData: 0, dataLength: avcc.count, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block) == noErr,
+              let b = block,
+              avcc.withUnsafeBytes({ CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: b, offsetIntoDestination: 0, dataLength: avcc.count) }) == noErr
+        else { return nil }
+        var sample: CMSampleBuffer?
+        var size = avcc.count
+        guard CMSampleBufferCreateReady(allocator: nil, dataBuffer: b, formatDescription: format, sampleCount: 1, sampleTimingEntryCount: 0,
+                                        sampleTimingArray: nil, sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample) == noErr,
+              let out = sample else { return nil }
+        // Показывать сразу, без расписания: задержка важнее плавности.
+        if let list = CMSampleBufferGetSampleAttachmentsArray(out, createIfNecessary: true), CFArrayGetCount(list) > 0 {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(list, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(dict, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        }
+        return out
+    }
+}
+
+/// Клавиши Mac (kVK_*) → X11, которые понимает устройство.
+private let phoneKeys: [UInt16: UInt32] = [
+    51: 0xff08, 117: 0xffff, 36: 0xff0d, 76: 0xff0d, 53: 0xff1b,
+    123: 0xff51, 124: 0xff53, 115: 0xff50, 119: 0xff57,
+]
+enum PhoneKey {
+    static let back: UInt32 = 0x1008ff26, home: UInt32 = 0x1008ff18, recents: UInt32 = 0x1008ff7f, ctrl: UInt32 = 0xffe3
+}
+
+/// Экран устройства: видео и ввод.
+final class PhoneView: NSView {
+    private let video: PhoneVideo
+    /// phase 0 — нажать, 1 — вести, 2 — отпустить; доли кадра.
+    var touch: (Int, Double, Double) -> Void = { _, _, _ in }
+    var key: (UInt32, Bool) -> Void = { _, _ in }
+    /// ⌘V: текст Mac уходит в буфер устройства, затем вставляется.
+    var paste: () -> Void = {}
+    var videoSize = CGSize.zero { didSet { needsLayout = true } }
+    private var pressed = false
+    /// Прокрутка — тот же палец: откуда начал, где он сейчас и нажат ли уже; отпускаем, когда прокрутка затихла.
+    private var scroll: (from: CGPoint, at: CGPoint, sent: Bool)?
+    private var scrollEnd: DispatchWorkItem?
+
+    init(_ video: PhoneVideo) {
+        self.video = video
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = .black
+        layer?.addSublayer(video.layer)
+    }
+    required init?(coder: NSCoder) { nil }
+    override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        video.layer.frame = bounds
+        CATransaction.commit()
+    }
+
+    /// Где в окне сам кадр (по краям могут быть чёрные поля).
+    var videoRect: CGRect {
+        videoSize == .zero || bounds.isEmpty ? .zero : AVMakeRect(aspectRatio: videoSize, insideRect: bounds)
+    }
+    /// Точка окна → доли кадра (y вниз). strict: nil за пределами кадра.
+    func fraction(_ p: CGPoint, strict: Bool) -> CGPoint? {
+        let r = videoRect
+        guard r.width > 0, r.height > 0, !strict || r.contains(p) else { return nil }
+        return CGPoint(x: min(max((p.x - r.minX) / r.width, 0), 1), y: min(max(1 - (p.y - r.minY) / r.height, 0), 1))
+    }
+    private func send(_ phase: Int, _ f: CGPoint) { touch(phase, Double(f.x), Double(f.y)) }
+
+    override func mouseDown(with e: NSEvent) {
+        window?.makeFirstResponder(self)
+        endScroll()
+        guard let f = fraction(convert(e.locationInWindow, from: nil), strict: true) else { return }
+        pressed = true
+        send(0, f)
+    }
+    override func mouseDragged(with e: NSEvent) {
+        guard pressed, let f = fraction(convert(e.locationInWindow, from: nil), strict: false) else { return }
+        send(1, f)
+    }
+    override func mouseUp(with e: NSEvent) {
+        guard pressed else { return }
+        pressed = false
+        send(2, fraction(convert(e.locationInWindow, from: nil), strict: false) ?? .zero)
+    }
+    override func rightMouseDown(with e: NSEvent) { tap(PhoneKey.back) }
+    override func otherMouseDown(with e: NSEvent) { tap(PhoneKey.home) }
+    func tap(_ keysym: UInt32) {
+        key(keysym, true)
+        key(keysym, false)
+    }
+
+    override func scrollWheel(with e: NSEvent) {
+        let r = videoRect
+        guard !pressed, r.width > 0, let p = fraction(convert(e.locationInWindow, from: nil), strict: true) else { return }
+        // Колесо мыши шлёт строки (медленное — сотые доли), тачпад — точки.
+        func points(_ d: CGFloat) -> CGFloat {
+            e.hasPreciseScrollingDeltas || d == 0 ? d : (d < 0 ? -1 : 1) * max(abs(d), 1) * 24
+        }
+        let dx = points(e.scrollingDeltaX), dy = points(e.scrollingDeltaY)
+        guard dx != 0 || dy != 0 else { return }
+        // Палец ставим не у края: там Android ждёт свои жесты, и вести его было бы некуда.
+        func inside(_ v: CGFloat, _ gap: CGFloat) -> CGFloat { min(max(v, gap), 1 - gap) }
+        let start = CGPoint(x: inside(p.x, 0.15), y: inside(p.y, 0.15))
+        var s = scroll ?? (start, start, false)
+        s.at.x += dx / r.width
+        s.at.y += dy / r.height
+        if !s.sent {
+            // Сдвиг меньше порога Android принял бы за нажатие: копим и до порога ничего не шлём.
+            let far = hypot((s.at.x - s.from.x) * r.width, (s.at.y - s.from.y) * r.height) > 0.035 * min(r.width, r.height)
+            if far {
+                send(0, s.from)
+                s.sent = true
+            }
+        }
+        let at = CGPoint(x: inside(s.at.x, 0.06), y: inside(s.at.y, 0.06))
+        scroll = s
+        if s.sent {
+            send(1, at)
+            // Палец дошёл до края: отпустить, следующее движение поставит его заново.
+            if at != s.at {
+                scroll?.at = at
+                return endScroll()
+            }
+        }
+        scrollEnd?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.endScroll() }
+        scrollEnd = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + (s.sent ? 0.12 : 0.45), execute: work)
+    }
+    private func endScroll() {
+        scrollEnd?.cancel()
+        if let s = scroll, s.sent { send(2, s.at) }
+        scroll = nil
+    }
+
+    override func keyDown(with e: NSEvent) {
+        if let k = phoneKeys[e.keyCode] { return tap(k) }
+        guard !e.modifierFlags.contains(.command), !e.modifierFlags.contains(.control) else { return }
+        for u in (e.characters ?? "").unicodeScalars where u.value >= 0x20 && !(0xf700...0xf8ff).contains(u.value) {
+            tap(u.value < 0x7f ? u.value : 0x0100_0000 + u.value)
+        }
+    }
+    /// ⌘A, ⌘C, ⌘X, ⌘V — на устройстве, раньше меню «Правка» Mac.
+    override func performKeyEquivalent(with e: NSEvent) -> Bool {
+        guard window?.firstResponder === self, e.type == .keyDown,
+              e.modifierFlags.intersection([.command, .option, .control, .shift]) == .command,
+              let c = KeyLayout.shared.latin(CGKeyCode(e.keyCode), command: true), "acxv".contains(c) else { return super.performKeyEquivalent(with: e) }
+        if c == "v" { paste() } else { shortcut(c) }
+        return true
+    }
+    func shortcut(_ c: Character) {
+        key(PhoneKey.ctrl, true)
+        tap(c.unicodeScalars.first!.value)
+        key(PhoneKey.ctrl, false)
+    }
+}
+
+/// Окно одного устройства.
+final class PhoneWindow: NSObject, NSWindowDelegate {
+    let session: Int
+    let video = PhoneVideo()
+    let window: NSWindow
+    let view: PhoneView
+    private let hint = NSTextField(wrappingLabelWithString: "")
+    private let closed: () -> Void
+    private static let bar: CGFloat = 34
+
+    init(session: Int, name: String, closed: @escaping () -> Void) {
+        self.session = session
+        self.closed = closed
+        view = PhoneView(video)
+        window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 360, height: 640 + PhoneWindow.bar),
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        super.init()
+        window.title = name + " · Мостик"
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.contentMinSize = CGSize(width: 220, height: 220)
+        window.collectionBehavior = .fullScreenPrimary
+
+        hint.stringValue = "Подтвердите показ экрана на «\(name)».\n\nВопрос появится сам; если его нет — нажмите уведомление «Мостика» на устройстве."
+        hint.alignment = .center
+        hint.textColor = .white
+        let buttons = [("chevron.backward", "Назад (Esc или правая кнопка)", #selector(back)), ("circle", "Домой", #selector(goHome)),
+                       ("square.on.square", "Недавние", #selector(recents))].map { icon, help, action -> NSButton in
+            let b = NSButton(image: NSImage(systemSymbolName: icon, accessibilityDescription: help)!, target: self, action: action)
+            b.isBordered = false
+            b.toolTip = help
+            b.refusesFirstResponder = true
+            return b
+        }
+        let bar = NSStackView(views: buttons)
+        bar.distribution = .fillEqually
+        let root = NSView()
+        for v in [view, hint, bar] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview(v)
+        }
+        NSLayoutConstraint.activate([
+            view.topAnchor.constraint(equalTo: root.topAnchor), view.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            view.trailingAnchor.constraint(equalTo: root.trailingAnchor), view.bottomAnchor.constraint(equalTo: bar.topAnchor),
+            bar.leadingAnchor.constraint(equalTo: root.leadingAnchor), bar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            bar.bottomAnchor.constraint(equalTo: root.bottomAnchor), bar.heightAnchor.constraint(equalToConstant: PhoneWindow.bar),
+            hint.centerXAnchor.constraint(equalTo: view.centerXAnchor), hint.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            hint.widthAnchor.constraint(equalTo: view.widthAnchor, constant: -40),
+        ])
+        window.contentView = root
+        window.center()
+        video.resized = { [weak self] in self?.fit($0) }
+    }
+
+    /// Первый кадр или поворот: окно — по пропорциям кадра, не больше экрана.
+    private func fit(_ size: CGSize) {
+        hint.isHidden = true
+        guard size.width > 0, size.height > 0 else { return }
+        view.videoSize = size
+        guard !window.styleMask.contains(.fullScreen) else { return }
+        let area = (window.screen ?? NSScreen.main)?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1200, height: 800)
+        let k = min(area.width * 0.85 / size.width, (area.height * 0.9 - PhoneWindow.bar - 30) / size.height, 1)
+        let content = CGSize(width: max(size.width * k, 220), height: size.height * k + PhoneWindow.bar)
+        var frame = window.frameRect(forContentRect: CGRect(origin: .zero, size: content))
+        let old = window.frame
+        frame.origin = CGPoint(x: min(max(old.midX - frame.width / 2, area.minX), max(area.maxX - frame.width, area.minX)),
+                               y: min(max(old.midY - frame.height / 2, area.minY), max(area.maxY - frame.height, area.minY)))
+        window.setFrame(frame, display: true, animate: false)
+    }
+
+    @objc private func back() { view.tap(PhoneKey.back) }
+    @objc private func goHome() { view.tap(PhoneKey.home) }
+    @objc private func recents() { view.tap(PhoneKey.recents) }
+    func windowWillClose(_ notification: Notification) { closed() }
+}
+
+/// Окна экранов устройств. Главный поток, кроме frame.
+final class PhoneScreens {
+    private var windows: [String: PhoneWindow] = [:]
+    /// Для потока чтения службы: чей кадр в какое окно.
+    private let lock = NSLock()
+    private var videos: [String: (Int, PhoneVideo)] = [:]
+    private var opened: Set<String> = []
+    private var sessions = 0
+    private let send: (String, String, [String: Any]) -> Void
+    private let paste: (String) -> Void
+    private let changed: ([String: ScreenState]) -> Void
+    private let notify: (String, String) -> Void
+
+    /// send — команда службе: имя, устройство, поля.
+    init(send: @escaping (String, String, [String: Any]) -> Void, paste: @escaping (String) -> Void,
+         changed: @escaping ([String: ScreenState]) -> Void, notify: @escaping (String, String) -> Void) {
+        self.send = send
+        self.paste = paste
+        self.changed = changed
+        self.notify = notify
+    }
+
+    func has(_ id: String) -> Bool { windows[id] != nil }
+
+    func open(_ d: Device) {
+        if let w = windows[d.id] {
+            NSApp.activate(ignoringOtherApps: true)
+            w.window.makeKeyAndOrderFront(nil)
+            return
+        }
+        sessions += 1
+        let id = d.id
+        let w = PhoneWindow(session: sessions, name: d.name) { [weak self] in self?.closed(id) }
+        w.view.touch = { [weak self] phase, x, y in self?.send("screen-touch", id, ["phase": phase, "x": x, "y": y]) }
+        w.view.key = { [weak self] sym, down in self?.send("screen-key", id, ["keysym": Int(sym), "down": down]) }
+        w.view.paste = { [weak self, weak w] in
+            self?.paste(id)
+            // Буфер устройства обновляется не мгновенно.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { w?.view.shortcut("v") }
+        }
+        windows[id] = w
+        lock.lock()
+        videos[id] = (w.session, w.video)
+        lock.unlock()
+        publish()
+        send("screen-start", id, ["session": w.session, "width": 1920, "height": 1920, "fps": 60, "kbps": 12000])
+        NSApp.activate(ignoringOtherApps: true)
+        w.window.makeKeyAndOrderFront(nil)
+        w.window.makeFirstResponder(w.view)
+    }
+
+    func close(_ id: String) { windows[id]?.window.close() }
+    func closeAll() { for w in Array(windows.values) { w.window.close() } }
+
+    /// Окно закрыто здесь: устройство перестаёт снимать экран.
+    private func closed(_ id: String) {
+        guard forget(id) else { return }
+        send("screen-stop", id, [:])
+    }
+
+    private func forget(_ id: String) -> Bool {
+        lock.lock()
+        videos[id] = nil
+        lock.unlock()
+        opened.remove(id)
+        let had = windows.removeValue(forKey: id) != nil
+        if had { publish() }
+        return had
+    }
+
+    /// Показ закончился на устройстве (остановили, отказались, связь пропала).
+    func ended(_ id: String, _ session: Int, _ reason: String) {
+        guard let w = windows[id], w.session == session, forget(id) else { return }
+        // Конец мог относиться к прежнему показу: пусть устройство точно перестанет снимать экран.
+        send("screen-stop", id, [:])
+        w.window.close()
+        notify("Экран «\(w.window.title.replacingOccurrences(of: " · Мостик", with: ""))»", reason)
+    }
+
+    /// Кадр (из потока чтения службы).
+    func frame(_ id: String, _ session: Int, _ data: Data) {
+        lock.lock()
+        let v = videos[id]
+        lock.unlock()
+        guard let (s, video) = v, s == session else { return }
+        video.push(data)
+        DispatchQueue.main.async {
+            guard self.windows[id]?.session == session, self.opened.insert(id).inserted else { return }
+            self.publish()
+        }
+    }
+
+    private func publish() {
+        changed(windows.keys.reduce(into: [:]) { $0[$1] = opened.contains($1) ? .open : .connecting })
+    }
+}

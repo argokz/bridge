@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import Foundation
+import os
 
 // «Клавиатура и мышь» (как linux/mostik-edges): устройство стоит у края экрана Mac. Курсор, ушедший за этот край,
 // переходит на устройство: Mac прячет и замораживает свой курсор и шлёт устройству движения, нажатия, прокрутку
@@ -9,6 +10,10 @@ import Foundation
 //
 // Пакеты: «действие токен значения…». Mac → устройство: ping токен L|R|T|B, enter, leave, bye, move x y, down x y,
 // up x y, back x y, scroll x y сдвиг, key код_Linux символ ctrl. Устройство → Mac: ready токен ширина высота, off токен.
+// Соседний компьютер (ready … pc) получает настоящие кнопки, колесо и клавиши: см. EdgeHost.swift — там же приём на Mac.
+
+/// Журнал переходов (без нажатий клавиш): log show --info --predicate 'subsystem == "dev.mostik.mac"'.
+private let edgeLog = Logger(subsystem: "dev.mostik.mac", category: "edge")
 
 /// Свои события (второй экран) помечены, чтобы переход через край их не ловил.
 let injectedMark: Int64 = 0x4D4F5354
@@ -73,7 +78,13 @@ final class EdgePeer {
     var nextPing: TimeInterval = 0
     var nextMove: TimeInterval = 0
     var dirty = false
+    /// Нажатые кнопки (биты: 0 — левая, 1 — правая…).
     var buttons = 0
+    /// Там компьютер, а не Android: шлём клавиши и кнопки как есть.
+    var pc = false
+    /// Зажатые на компьютере клавиши (коды Linux).
+    private(set) var keys: Set<Int> = []
+    private var wheelRest = (x: 0.0, y: 0.0)
     private let send: (String, String) -> Void
 
     init(id: String, name: String, side: EdgeSide, send: @escaping (String, String) -> Void) {
@@ -106,6 +117,37 @@ final class EdgePeer {
         }
     }
 
+    /// Кнопка мыши для компьютера: 0 — левая, 1 — правая, 2 — средняя, 3 и 4 — боковые.
+    func pcButton(_ b: Int, down: Bool) {
+        guard (0...7).contains(b) else { return }
+        dirty = false
+        buttons = down ? buttons | (1 << b) : buttons & ~(1 << b)
+        packet("button", 272 + b, down ? 1 : 0, Int(x), Int(y))
+    }
+
+    func pcKey(_ code: Int, down: Bool) {
+        guard down != keys.contains(code) else { return }
+        if down { keys.insert(code) } else { keys.remove(code) }
+        packet(down ? "kd" : "ku", code)
+    }
+
+    /// 120 — один щелчок колеса; вниз и вправо — плюс.
+    func pcWheel(_ dx: Double, _ dy: Double) {
+        flush()
+        wheelRest.x += dx
+        wheelRest.y += dy
+        let ix = Int(max(-6000, min(6000, wheelRest.x))), iy = Int(max(-6000, min(6000, wheelRest.y)))
+        guard ix != 0 || iy != 0 else { return }
+        wheelRest = (wheelRest.x.truncatingRemainder(dividingBy: 1), wheelRest.y.truncatingRemainder(dividingBy: 1))
+        packet("wheel", ix, iy)
+    }
+
+    /// 2 — умеем говорить с компьютером; дальше — что сейчас зажато (потерянное отпускание там исправится).
+    func ping() {
+        let held = keys.sorted() + (0...7).filter { buttons & (1 << $0) != 0 }.map { 272 + $0 }
+        packet("ping", side.letter, 2, held.isEmpty ? "-" : held.map(String.init).joined(separator: ","))
+    }
+
     func scroll(_ amount: Int) {
         flush()
         packet("scroll", Int(x), Int(y), max(-450, min(450, amount)))
@@ -125,7 +167,8 @@ final class EdgePeer {
     }
 
     /// false — курсор ушёл обратно за край (без нажатой кнопки): вернуть его Mac.
-    func motion(_ dx: Double, _ dy: Double) -> Bool {
+    /// mayLeave: false — сразу после перехода назад не отпускаем, а держим у края.
+    func motion(_ dx: Double, _ dy: Double, mayLeave: Bool = true) -> Bool {
         let nx = x + dx, ny = y + dy
         let back: Bool
         switch side {
@@ -134,6 +177,7 @@ final class EdgePeer {
         case .top: back = ny >= Double(h)
         case .bottom: back = ny < 0
         }
+        if back && !mayLeave { return true }
         if buttons == 0 && back { return false }
         x = max(0, min(Double(w - 1), nx))
         y = max(0, min(Double(h - 1), ny))
@@ -161,6 +205,7 @@ final class EdgePeer {
     func leave() {
         dirty = false
         buttons = 0
+        keys.removeAll()
         packet("leave")
     }
 
@@ -175,6 +220,8 @@ final class Edges {
     private let sendFiles: (String, [String]) -> Void
     /// Готовые устройства и то, на котором сейчас курсор.
     private let changed: (Set<String>, String?) -> Void
+    /// Есть ли перехват событий (false — macOS не дала «Универсальный доступ»).
+    var access: (Bool) -> Void = { _ in }
 
     private var devices: [String: Device] = [:]
     private var sides: [String: String] = [:]
@@ -188,6 +235,13 @@ final class Edges {
     private var segments: [EdgeSegment] = []
     private var active: EdgePeer?
     private var activeSegment: EdgeSegment?
+    /// Когда курсор ушёл на устройство. Отвод курсора Mac от края macOS прибавляет к следующему движению мыши
+    /// (как будто её повели назад): первые мгновения такое движение не возвращает курсор.
+    private var enteredAt: TimeInterval = 0
+    private static let enterGrace: TimeInterval = 0.35
+    private var logged = 0
+    /// Устройства, ответившие «нельзя» (для журнала — по одному разу).
+    private var refused: Set<String> = []
     private var pauseUntil: TimeInterval = 0
     private var timer: Timer?
     private var tap: CFMachPort?
@@ -249,6 +303,8 @@ final class Edges {
         if edges == targets && edges.values.allSatisfy({ addrs[$0] == devices[$0]?.addr }) { return }
         stop()
         targets = edges
+        refused.removeAll()
+        edgeLog.notice("у краёв: \(edges.map { $0.key.rawValue + "=" + (self.devices[$0.value]?.name ?? "?") }.joined(separator: ", "), privacy: .public)")
         addrs = edges.values.reduce(into: [:]) { $0[$1] = devices[$1]?.addr ?? "" }
         for (side, fp) in edges { pending[side] = EdgePeer(id: fp, name: devices[fp]?.name ?? "", side: side, send: send) }
         if !edges.isEmpty {
@@ -282,12 +338,14 @@ final class Edges {
         for side in targets.keys {
             guard let p = ready[side] ?? pending[side], p.id == fp, p.token == f[1] else { continue }
             if f[0] == "off" {
+                if refused.insert(fp).inserted { edgeLog.notice("\(p.name, privacy: .public): отказ (выключена служба, переключатель или экран устройства заблокирован)") }
                 if ready[side] != nil { disconnect(side) }
                 return
             }
-            guard f[0] == "ready", f.count == 4, let w = Int(f[2]), let h = Int(f[3]),
+            guard f[0] == "ready", f.count == 4 || (f.count == 5 && f[4] == "pc"), let w = Int(f[2]), let h = Int(f[3]),
                   (100...16000).contains(w), (100...16000).contains(h) else { return }
             p.ack = CACurrentMediaTime()
+            p.pc = f.count == 5
             if w != p.w || h != p.h {
                 if active === p { release() }
                 p.w = w
@@ -295,6 +353,8 @@ final class Edges {
             }
             if pending[side] != nil {
                 ready[side] = pending.removeValue(forKey: side)
+                refused.remove(fp)
+                edgeLog.notice("\(p.name, privacy: .public): готов, край \(side.rawValue, privacy: .public)")
                 p.nextPing = 0
                 rebuild()
             }
@@ -314,15 +374,19 @@ final class Edges {
         let now = CACurrentMediaTime()
         for side in Array(targets.keys) {
             if let p = ready[side] {
-                if now - p.ack > 1.8 { disconnect(side); continue }
+                if now - p.ack > 1.8 {
+                    edgeLog.notice("\(p.name, privacy: .public): перестал отвечать")
+                    disconnect(side)
+                    continue
+                }
                 if now >= p.nextPing {
-                    p.packet("ping", side.letter)
+                    p.ping()
                     // Устройство могло начать сеанс заново (служба перезапустилась): напомнить, что курсор на нём.
                     if active === p { p.packet("enter") }
                     p.nextPing = now + 0.55
                 }
             } else if let p = pending[side], now >= p.nextPing {
-                p.packet("ping", side.letter)
+                p.ping()
                 p.nextPing = now + 2
             }
         }
@@ -370,6 +434,7 @@ final class Edges {
             let edges = Unmanaged<Edges>.fromOpaque(info).takeUnretainedValue()
             return edges.handle(type, event).map { Unmanaged.passUnretained($0) }
         }, userInfo: me) else {
+            access(false)
             if !warned {
                 warned = true
                 _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
@@ -379,6 +444,7 @@ final class Edges {
             return
         }
         tap = port
+        access(true)
         tapSource = CFMachPortCreateRunLoopSource(nil, port, 0)
         CFRunLoopAddSource(CFRunLoopGetMain(), tapSource, .commonModes)
         CGEvent.tapEnable(tap: port, enable: true)
@@ -402,7 +468,13 @@ final class Edges {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
             let dx = e.getDoubleValueField(.mouseEventDeltaX) * scale
             let dy = e.getDoubleValueField(.mouseEventDeltaY) * scale
-            if !p.motion(dx, dy) {
+            let since = CACurrentMediaTime() - enteredAt
+            if logged < 4 {
+                logged += 1
+                edgeLog.notice("движение \(self.logged) через \(since, format: .fixed(precision: 3)) с: dx \(dx, format: .fixed(precision: 1)) dy \(dy, format: .fixed(precision: 1))")
+            }
+            if !p.motion(dx, dy, mayLeave: since > Edges.enterGrace) {
+                edgeLog.notice("курсор ушёл обратно за край через \(since, format: .fixed(precision: 2)) с")
                 release()
                 return nil
             }
@@ -413,6 +485,7 @@ final class Edges {
                     self?.active?.flush()
                 }
             }
+        case _ where p.pc: return computer(p, type, e)
         case .leftMouseDown: p.button(left: true, down: true)
         case .leftMouseUp: p.button(left: true, down: false)
         case .rightMouseDown: p.button(left: false, down: true)
@@ -445,6 +518,58 @@ final class Edges {
         return nil
     }
 
+    private func linuxCode(_ e: CGEvent) -> Int? {
+        KeyCodes.linux(Int(e.getIntegerValueField(.keyboardEventKeycode)), keyboard: Int(e.getIntegerValueField(.keyboardEventKeyboardType)))
+    }
+    /// Зажат ли именно этот модификатор; nil — событие (программной клавиатуры) не говорит, левый или правый.
+    private func held(_ code: Int, _ mask: CGEventFlags, _ flags: CGEventFlags) -> Bool? {
+        guard flags.contains(mask) else { return false }
+        let same = KeyCodes.modifiers.filter { $0.value == mask }.reduce(UInt64(0)) { $0 | (KeyCodes.deviceBits[$1.key] ?? 0) }
+        return flags.rawValue & same == 0 ? nil : flags.rawValue & (KeyCodes.deviceBits[code] ?? 0) != 0
+    }
+
+    /// Кнопки, колесо и клавиши для соседнего компьютера. Вернуть ввод с клавиатуры — ⌃⌥Esc: просто Esc нужен там самому.
+    private func computer(_ p: EdgePeer, _ type: CGEventType, _ e: CGEvent) -> CGEvent? {
+        switch type {
+        case .leftMouseDown, .leftMouseUp: p.pcButton(0, down: type == .leftMouseDown)
+        case .rightMouseDown, .rightMouseUp: p.pcButton(1, down: type == .rightMouseDown)
+        case .otherMouseDown, .otherMouseUp: p.pcButton(Int(e.getIntegerValueField(.mouseEventButtonNumber)), down: type == .otherMouseDown)
+        case .scrollWheel:
+            // Тачпад — точки (40 на щелчок колеса), мышь — строки.
+            if e.getIntegerValueField(.scrollWheelEventIsContinuous) != 0 {
+                p.pcWheel(e.getDoubleValueField(.scrollWheelEventPointDeltaAxis2) * -3, e.getDoubleValueField(.scrollWheelEventPointDeltaAxis1) * -3)
+            } else {
+                p.pcWheel(e.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2) * -120, e.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1) * -120)
+            }
+        case .keyDown:
+            let code = e.getIntegerValueField(.keyboardEventKeycode)
+            swallowed.insert(code)
+            if code == 53 && e.flags.contains([.maskControl, .maskAlternate]) {
+                release()
+                return nil
+            }
+            // Повтор удерживаемой клавиши тот компьютер делает сам.
+            if e.getIntegerValueField(.keyboardEventAutorepeat) == 0, let k = linuxCode(e) { p.pcKey(k, down: true) }
+        case .keyUp:
+            let code = e.getIntegerValueField(.keyboardEventKeycode)
+            if let k = linuxCode(e) { p.pcKey(k, down: false) }
+            return swallowed.remove(code) != nil ? nil : e
+        case .flagsChanged:
+            let code = Int(e.getIntegerValueField(.keyboardEventKeycode))
+            if code == 57 {
+                p.pcKey(58, down: true)
+                p.pcKey(58, down: false)
+            } else if let mask = KeyCodes.modifiers[code], let k = KeyCodes.toLinux[code] {
+                p.pcKey(k, down: held(code, mask, e.flags) ?? (!p.keys.contains(k) && e.flags.contains(mask)))
+            }
+            // Mac тоже видит модификаторы: их состояние не залипнет после возврата.
+            return e
+        default:
+            break
+        }
+        return nil
+    }
+
     /// Курсор на Mac: переход за край и полосы для файлов при перетаскивании.
     private func idle(_ type: CGEventType, _ e: CGEvent) -> CGEvent? {
         switch type {
@@ -465,6 +590,12 @@ final class Edges {
                 }
                 if out, let p = ready[s.side] {
                     enter(p, s, pos)
+                    // Модификатор зажали ещё до перехода: там он тоже должен быть зажат.
+                    if p.pc {
+                        for (code, mask) in KeyCodes.modifiers where held(code, mask, e.flags) == true {
+                            if let k = KeyCodes.toLinux[code] { p.pcKey(k, down: true) }
+                        }
+                    }
                     return nil
                 }
             }
@@ -495,6 +626,9 @@ final class Edges {
     private func enter(_ p: EdgePeer, _ s: EdgeSegment, _ pos: CGPoint) {
         active = p
         activeSegment = s
+        enteredAt = CACurrentMediaTime()
+        logged = 0
+        edgeLog.notice("курсор → \(p.name, privacy: .public), край \(s.side.rawValue, privacy: .public), экран \(p.w)×\(p.h)")
         scrollAcc = 0
         scrollAt = CACurrentMediaTime()
         deadState = 0
@@ -502,7 +636,8 @@ final class Edges {
         var found: UInt32 = 0
         CGGetDisplaysWithPoint(pos, 1, &display, &found)
         let screen = NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display }
-        scale = Double(screen?.backingScaleFactor ?? 2)
+        // Android меряет экран пикселями, компьютер — точками, как и мышь.
+        scale = p.pc ? 1 : Double(screen?.backingScaleFactor ?? 2)
         p.enter(s, pos)
         // Курсор Mac стоит на месте и не виден; движения мыши идут устройству. Отводим его от края,
         // чтобы у края не выезжали Dock и строка меню.
