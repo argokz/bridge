@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import Foundation
+import os
 
 // «Клавиатура и мышь» (как linux/mostik-edges): устройство стоит у края экрана Mac. Курсор, ушедший за этот край,
 // переходит на устройство: Mac прячет и замораживает свой курсор и шлёт устройству движения, нажатия, прокрутку
@@ -9,6 +10,9 @@ import Foundation
 //
 // Пакеты: «действие токен значения…». Mac → устройство: ping токен L|R|T|B, enter, leave, bye, move x y, down x y,
 // up x y, back x y, scroll x y сдвиг, key код_Linux символ ctrl. Устройство → Mac: ready токен ширина высота, off токен.
+
+/// Журнал переходов (без нажатий клавиш): log show --info --predicate 'subsystem == "dev.mostik.mac"'.
+private let edgeLog = Logger(subsystem: "dev.mostik.mac", category: "edge")
 
 /// Свои события (второй экран) помечены, чтобы переход через край их не ловил.
 let injectedMark: Int64 = 0x4D4F5354
@@ -125,7 +129,8 @@ final class EdgePeer {
     }
 
     /// false — курсор ушёл обратно за край (без нажатой кнопки): вернуть его Mac.
-    func motion(_ dx: Double, _ dy: Double) -> Bool {
+    /// mayLeave: false — сразу после перехода назад не отпускаем, а держим у края.
+    func motion(_ dx: Double, _ dy: Double, mayLeave: Bool = true) -> Bool {
         let nx = x + dx, ny = y + dy
         let back: Bool
         switch side {
@@ -134,6 +139,7 @@ final class EdgePeer {
         case .top: back = ny >= Double(h)
         case .bottom: back = ny < 0
         }
+        if back && !mayLeave { return true }
         if buttons == 0 && back { return false }
         x = max(0, min(Double(w - 1), nx))
         y = max(0, min(Double(h - 1), ny))
@@ -190,6 +196,13 @@ final class Edges {
     private var segments: [EdgeSegment] = []
     private var active: EdgePeer?
     private var activeSegment: EdgeSegment?
+    /// Когда курсор ушёл на устройство. Отвод курсора Mac от края macOS прибавляет к следующему движению мыши
+    /// (как будто её повели назад): первые мгновения такое движение не возвращает курсор.
+    private var enteredAt: TimeInterval = 0
+    private static let enterGrace: TimeInterval = 0.35
+    private var logged = 0
+    /// Устройства, ответившие «нельзя» (для журнала — по одному разу).
+    private var refused: Set<String> = []
     private var pauseUntil: TimeInterval = 0
     private var timer: Timer?
     private var tap: CFMachPort?
@@ -251,6 +264,8 @@ final class Edges {
         if edges == targets && edges.values.allSatisfy({ addrs[$0] == devices[$0]?.addr }) { return }
         stop()
         targets = edges
+        refused.removeAll()
+        edgeLog.notice("у краёв: \(edges.map { $0.key.rawValue + "=" + (self.devices[$0.value]?.name ?? "?") }.joined(separator: ", "), privacy: .public)")
         addrs = edges.values.reduce(into: [:]) { $0[$1] = devices[$1]?.addr ?? "" }
         for (side, fp) in edges { pending[side] = EdgePeer(id: fp, name: devices[fp]?.name ?? "", side: side, send: send) }
         if !edges.isEmpty {
@@ -284,6 +299,7 @@ final class Edges {
         for side in targets.keys {
             guard let p = ready[side] ?? pending[side], p.id == fp, p.token == f[1] else { continue }
             if f[0] == "off" {
+                if refused.insert(fp).inserted { edgeLog.notice("\(p.name, privacy: .public): отказ (выключена служба, переключатель или экран устройства заблокирован)") }
                 if ready[side] != nil { disconnect(side) }
                 return
             }
@@ -297,6 +313,8 @@ final class Edges {
             }
             if pending[side] != nil {
                 ready[side] = pending.removeValue(forKey: side)
+                refused.remove(fp)
+                edgeLog.notice("\(p.name, privacy: .public): готов, край \(side.rawValue, privacy: .public)")
                 p.nextPing = 0
                 rebuild()
             }
@@ -316,7 +334,11 @@ final class Edges {
         let now = CACurrentMediaTime()
         for side in Array(targets.keys) {
             if let p = ready[side] {
-                if now - p.ack > 1.8 { disconnect(side); continue }
+                if now - p.ack > 1.8 {
+                    edgeLog.notice("\(p.name, privacy: .public): перестал отвечать")
+                    disconnect(side)
+                    continue
+                }
                 if now >= p.nextPing {
                     p.packet("ping", side.letter)
                     // Устройство могло начать сеанс заново (служба перезапустилась): напомнить, что курсор на нём.
@@ -406,7 +428,13 @@ final class Edges {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
             let dx = e.getDoubleValueField(.mouseEventDeltaX) * scale
             let dy = e.getDoubleValueField(.mouseEventDeltaY) * scale
-            if !p.motion(dx, dy) {
+            let since = CACurrentMediaTime() - enteredAt
+            if logged < 4 {
+                logged += 1
+                edgeLog.notice("движение \(self.logged) через \(since, format: .fixed(precision: 3)) с: dx \(dx, format: .fixed(precision: 1)) dy \(dy, format: .fixed(precision: 1))")
+            }
+            if !p.motion(dx, dy, mayLeave: since > Edges.enterGrace) {
+                edgeLog.notice("курсор ушёл обратно за край через \(since, format: .fixed(precision: 2)) с")
                 release()
                 return nil
             }
@@ -499,6 +527,9 @@ final class Edges {
     private func enter(_ p: EdgePeer, _ s: EdgeSegment, _ pos: CGPoint) {
         active = p
         activeSegment = s
+        enteredAt = CACurrentMediaTime()
+        logged = 0
+        edgeLog.notice("курсор → \(p.name, privacy: .public), край \(s.side.rawValue, privacy: .public), экран \(p.w)×\(p.h)")
         scrollAcc = 0
         scrollAt = CACurrentMediaTime()
         deadState = 0
