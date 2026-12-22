@@ -1218,3 +1218,61 @@ async fn reopened_screen_ignores_the_end_of_the_previous_one() {
     wait(|| tab.log.0.lock().unwrap().iter().filter(|(_, e)| matches!(e, Event::DeskStopped)).count() == 5).await;
     assert!(!tab.node.desk_frame(pc.id(), key, 9));
 }
+
+/// Звук к экрану устройства (mostik/15): только к идущему показу, по порядку; выключается и включается,
+/// отказ устройства не закрывает экран, «Звук ПК на устройстве» в то же время не задет.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_screen_sound_follows_the_show_and_does_not_touch_pc_sound() {
+    let (pc, tab) = (TestNode::new("Mac"), TestNode::new("Телефон"));
+    pair(&pc, &tab).await;
+    assert!(pc.node.state().devices.iter().any(|d| d.id == tab.id() && d.screen_sound));
+    let asked = |on: bool| tab.log.0.lock().unwrap().iter().filter(|(_, e)| matches!(e, Event::DeskSound { on: o } if *o == on)).count();
+    let heard = |s: &Arc<Sound>| s.0.lock().unwrap().clone();
+    let first = Arc::new(Sound::default());
+    assert!(!pc.node.screen_sound_start(tab.id(), first.clone()), "экран не открыт");
+    assert!(!tab.node.desk_sound(pc.id(), vec![1; 1920]), "звук не просили");
+
+    let video = Arc::new(Frames::default());
+    assert!(pc.node.screen_start(tab.id(), 1600, 1600, 60, 8000, video.clone()));
+    assert!(pc.node.screen_sound_start(tab.id(), first.clone()));
+    wait(|| asked(true) == 1).await;
+    // Одновременно Mac шлёт на телефон свой звук.
+    assert!(pc.node.audio_start(tab.id(), 48000, 2));
+    let speaker = Arc::new(Sound::default());
+    assert!(tab.node.audio_play(pc.id(), speaker.clone()));
+    for n in 1..=5u8 {
+        assert!(tab.node.desk_sound(pc.id(), vec![n; 1920]));
+        assert!(pc.node.audio_push(tab.id(), vec![100 + n; 1920]));
+        sleep(Duration::from_millis(5)).await;
+    }
+    wait(|| heard(&first).len() == 5 * 1920 && heard(&speaker).len() == 5 * 1920).await;
+    assert!(heard(&first).chunks(1920).zip(1..).all(|(c, n)| c.iter().all(|b| *b == n)));
+    tab.node.audio_stop(pc.id());
+    assert!(tab.node.desk_sound(pc.id(), vec![6; 1920]), "остановка звука Mac не трогает звук экрана");
+    wait(|| heard(&first).len() == 6 * 1920).await;
+
+    pc.node.screen_sound_stop(tab.id());
+    wait(|| asked(false) == 1).await;
+    assert!(!tab.node.desk_sound(pc.id(), vec![7; 1920]));
+    let second = Arc::new(Sound::default());
+    assert!(pc.node.screen_sound_start(tab.id(), second.clone()));
+    wait(|| asked(true) == 2).await;
+    assert!(tab.node.desk_sound(pc.id(), vec![8; 1920]));
+    wait(|| heard(&second) == vec![8; 1920]).await;
+    assert_eq!(heard(&first).len(), 6 * 1920);
+
+    tab.node.desk_sound_end(pc.id(), "Нет разрешения".into());
+    wait(|| second.1.lock().unwrap().as_deref() == Some("Нет разрешения")).await;
+    assert!(!tab.node.desk_sound(pc.id(), vec![9; 1920]));
+    assert!(video.1.lock().unwrap().is_none(), "экран показывается дальше");
+
+    // Экран закрыли — звук кончился вместе с ним; новый показ начинается без звука.
+    assert!(pc.node.screen_sound_start(tab.id(), Arc::new(Sound::default())));
+    wait(|| asked(true) == 3).await;
+    pc.node.desk_stop(tab.id());
+    wait(|| tab.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::DeskStopped))).await;
+    assert!(!tab.node.desk_sound(pc.id(), vec![9; 1920]));
+    assert!(pc.node.screen_start(tab.id(), 1600, 1600, 60, 8000, Arc::new(Frames::default())));
+    wait(|| tab.log.0.lock().unwrap().iter().filter(|(_, e)| matches!(e, Event::DeskRequest { .. })).count() == 2).await;
+    assert!(!tab.node.desk_sound(pc.id(), vec![9; 1920]));
+}

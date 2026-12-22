@@ -7,15 +7,16 @@ import UniformTypeIdentifiers
 // Окно «Мостика»: те же разделы, что и в Linux. Вся логика — в Model, здесь только вид.
 
 enum Page: String, CaseIterable, Identifiable {
-    case devices, photos, shelf, history, feed, settings
+    case devices, photos, shelf, history, feed, settings, diagnostics
     var id: String { rawValue }
     var title: String {
         ["devices": "Устройства", "photos": "Фото", "shelf": "Полка", "history": "История",
-         "feed": "Лента", "settings": "Настройки"][rawValue]!
+         "feed": "Лента", "settings": "Настройки", "diagnostics": "Диагностика"][rawValue]!
     }
     var icon: String {
         ["devices": "iphone", "photos": "photo.on.rectangle", "shelf": "tray.full", "history": "doc.on.clipboard",
-         "feed": "clock.arrow.circlepath", "settings": "gearshape"][rawValue]!
+         "feed": "clock.arrow.circlepath", "settings": "gearshape",
+         "diagnostics": "stethoscope"][rawValue]!
     }
 }
 
@@ -39,6 +40,9 @@ struct MainView: View {
             page(.devices)
         }
         .frame(minWidth: 760, minHeight: 520)
+        // install.sh заменил программу и открыл её: работает ещё прежняя — предложим перезапуск.
+        .onAppear { m.refreshBuild() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in m.refreshBuild() }
         .toolbar {
             ToolbarItemGroup {
                 if m.searching { ProgressView().controlSize(.small) }
@@ -55,6 +59,7 @@ struct MainView: View {
         case .history: ShelfPage(mode: .history)
         case .feed: ShelfPage(mode: .feed)
         case .settings: SettingsPage()
+        case .diagnostics: DiagnosticsPage()
         }
     }
 }
@@ -166,6 +171,7 @@ struct DevicesPage: View {
     @EnvironmentObject var m: Model
     var body: some View {
         PageScroll {
+            if m.diag.newBuild { NewBuildBanner() }
             if let o = m.offer {
                 HStack {
                     Image(systemName: "safari").foregroundColor(.accentColor)
@@ -275,6 +281,7 @@ struct DeviceCard: View {
                             : m.edgeActive == d.id ? "Сейчас мышь и клавиатура \(pc ? "там" : "на устройстве") · назад — обратно за край или \(pc ? "⌃⌥Esc" : "Esc")"
                             : !m.edgeOn ? "\(side!.title) от Mac · выключено в настройках «Мостика»"
                             : m.edgeReady.contains(d.id) ? "\(side!.title) от Mac · проведите мышью за край; файлы — бросьте на полосу у края"
+                            : m.edgeIssues[d.id] != nil ? "\(side!.title) от Mac · " + EdgeIssue.text(m.edgeIssues[d.id]!, pc: pc)
                             : pc ? "\(side!.title) от Mac · ждём компьютер: разрешите на нём управление с этого Mac"
                             : "\(side!.title) от Mac · ждём устройство: включите на нём «Мостик · управление» и «Общая мышь и клавиатура» для этого Mac") {
                         Picker("", selection: Binding(get: { side?.rawValue ?? "" }, set: { m.placeEdge(d.id, EdgeSide(rawValue: $0)) })) {
@@ -839,13 +846,13 @@ struct PermissionsCard: View {
             Card(title: "Разрешения macOS", subtitle: "Без них часть функций не работает. После выдачи перезапустите «Мостик». Нет «Мостика» в списке — «+» → Программы → «Мостик».") {
                 if !p.accessibility {
                     Row(icon: "exclamationmark.triangle", title: "Универсальный доступ",
-                        subtitle: "Клавиатура и мышь на устройстве, второй экран (касания), блокировка, Quick Look в Просмотре") {
+                        subtitle: "Клавиатура и мышь на устройстве, второй экран (касания), страница PDF в Просмотре") {
                         Button("Открыть") { m.openPrivacy("Privacy_Accessibility") }
                     }
                 }
                 if !p.screen {
-                    Row(icon: "exclamationmark.triangle", title: "Запись экрана и системного звука",
-                        subtitle: "Второй экран и «Управлять Mac» с планшета, звук Mac на устройстве") {
+                    Row(icon: "exclamationmark.triangle", title: "Запись экрана",
+                        subtitle: "Второй экран и «Управлять Mac» с планшета") {
                         Button("Открыть") { m.openPrivacy("Privacy_ScreenCapture") }
                     }
                 }

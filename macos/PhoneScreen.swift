@@ -6,31 +6,32 @@ import Foundation
 // Экран устройства в окне Mac без отладки (протокол mostik/14). Mac просит — устройство спрашивает пользователя
 // (системный вопрос Android) и шлёт H.264 по соединению «Мостика». Мышь — палец, колесо и тачпад — прокрутка,
 // правая кнопка и Esc — «Назад», клавиатура печатает в активное поле. Управление выполняет служба
-// «Мостик · управление» на устройстве. scrcpy (Screen.swift) — запасной вариант с отладкой.
+// «Мостик · управление» на устройстве. Кнопка звука — то, что играют приложения устройства (mostik/15). scrcpy (Screen.swift) — запасной вариант с отладкой.
 
-/// Поток службы: строки JSON, а за заголовком кадра — столько байт, сколько в нём сказано.
+/// Поток службы: строки JSON, а за заголовком кадра или звука — столько байт, сколько в нём сказано.
 struct HostStream {
     private var buffer = Data()
-    /// Кадр, байты которого ещё идут: устройство, номер показа, длина.
-    private var frame: (String, Int, Int)?
+    /// Кадр или звук, байты которого ещё идут: устройство, номер показа, длина, звук ли это.
+    private var body: (String, Int, Int, Bool)?
 
-    mutating func feed(_ chunk: Data, line: (Object) -> Void, frame deliver: (String, Int, Data) -> Void) {
+    mutating func feed(_ chunk: Data, line: (Object) -> Void, frame: (String, Int, Data) -> Void, sound: (String, Int, Data) -> Void) {
         buffer.append(chunk)
         var i = buffer.startIndex
         while true {
-            if let (fp, session, length) = frame {
+            if let (fp, session, length, isSound) = body {
                 guard buffer.endIndex - i >= length else { break }
-                deliver(fp, session, Data(buffer[i..<(i + length)]))
+                (isSound ? sound : frame)(fp, session, Data(buffer[i..<(i + length)]))
                 i += length
-                frame = nil
+                body = nil
                 continue
             }
             guard let end = buffer[i...].firstIndex(of: 10) else { break }
             let message = (try? JSONSerialization.jsonObject(with: Data(buffer[i..<end]))) as? Object
             i = end + 1
             guard let m = message else { continue }
-            if let e = m["event"] as? Object, let length = e["screen_frame"] as? Int {
-                frame = (m["from"] as? String ?? "", e["session"] as? Int ?? 0, length)
+            let e = m["event"] as? Object
+            if let e = e, let length = (e["screen_frame"] ?? e["screen_sound"]) as? Int {
+                body = (m["from"] as? String ?? "", e["session"] as? Int ?? 0, length, e["screen_sound"] != nil)
             } else {
                 line(m)
             }
@@ -288,6 +289,117 @@ final class PhoneView: NSView {
     }
 }
 
+/// Звук устройства → выход Mac. PCM s16le 48 кГц стерео пакетами по 10 мс из потока чтения службы.
+/// Небольшой запас сглаживает неровности Wi‑Fi; если он вырос, лишнее выбрасывается: звук не должен отставать от картинки.
+final class PhoneSound {
+    /// В кадрах (48 кГц): с какого запаса начинать играть и больше какого не копить.
+    static let start = 48 * 60, limit = 48 * 200
+    private let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 2, interleaved: false)!
+    private var engine: AVAudioEngine?
+    private var observer: NSObjectProtocol?
+    /// Выход Mac пропал, и завести звук заново не вышло (главный поток).
+    var failed: (Error) -> Void = { _ in }
+    private let lock = NSLock()
+    /// Кольцо стереокадров: читаем с head, лежит count.
+    private var ring = [Int16](repeating: 0, count: PhoneSound.capacity * 2)
+    private var head = 0, count = 0
+    private var playing = false
+    private static let capacity = 48 * 400
+
+    /// Главный поток. Ошибка — у Mac нет выхода звука.
+    func start() throws {
+        stop()
+        let e = AVAudioEngine()
+        let source = AVAudioSourceNode(format: format) { [weak self] silence, _, frames, list in
+            let out = UnsafeMutableAudioBufferListPointer(list)
+            guard let self = self, out.count == 2, let l = out[0].mData?.assumingMemoryBound(to: Float.self),
+                  let r = out[1].mData?.assumingMemoryBound(to: Float.self) else { return noErr }
+            silence.pointee = ObjCBool(!self.read(Int(frames), l, r))
+            return noErr
+        }
+        e.attach(source)
+        e.connect(source, to: e.mainMixerNode, format: format)
+        // Наушники подключили или выход сменили: движок останавливается, заводим его на новом выходе.
+        // Сам движок трогаем уже после уведомления: внутри него останавливать и освобождать нельзя (взаимная блокировка).
+        observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: e, queue: nil) { [weak self, weak e] _ in
+            DispatchQueue.main.async {
+                guard let self = self, let e = e, self.engine === e else { return }
+                self.restart()
+            }
+        }
+        engine = e
+        do { try e.start() } catch {
+            stop()
+            throw error
+        }
+    }
+
+    /// Новый выход бывает готов не сразу: вторая попытка через секунду.
+    private func restart() {
+        do { try start() } catch {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                do { try self.start() } catch { self.failed(error) }
+            }
+            retry = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+        }
+    }
+    private var retry: DispatchWorkItem?
+
+    func stop() {
+        retry?.cancel()
+        retry = nil
+        if let o = observer { NotificationCenter.default.removeObserver(o) }
+        observer = nil
+        engine?.stop()
+        engine = nil
+        lock.lock()
+        (head, count, playing) = (0, 0, false)
+        lock.unlock()
+    }
+
+    func push(_ data: Data) {
+        let frames = min(data.count / 4, PhoneSound.capacity)
+        guard frames > 0 else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        if count + frames > PhoneSound.limit {
+            // Отстали: оставить обычный запас вместе с новым пакетом.
+            let drop = max(count + frames - max(PhoneSound.start, frames), 0)
+            head = (head + min(drop, count)) % PhoneSound.capacity
+            count -= min(drop, count)
+        }
+        data.withUnsafeBytes { raw in
+            for i in 0..<frames {
+                let at = (head + count + i) % PhoneSound.capacity * 2
+                ring[at] = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i * 4, as: Int16.self))
+                ring[at + 1] = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i * 4 + 2, as: Int16.self))
+            }
+        }
+        count += frames
+    }
+
+    /// Поток звука. false — тишина (запаса нет или он ещё набирается).
+    func read(_ frames: Int, _ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if !playing && count >= max(PhoneSound.start, min(frames, PhoneSound.limit)) { playing = true }
+        let n = playing ? min(frames, count) : 0
+        for i in 0..<n {
+            let at = (head + i) % PhoneSound.capacity * 2
+            l[i] = Float(ring[at]) / 32768
+            r[i] = Float(ring[at + 1]) / 32768
+        }
+        for i in n..<frames { l[i] = 0; r[i] = 0 }
+        head = (head + n) % PhoneSound.capacity
+        count -= n
+        // Кончилось: набрать запас заново, а не щёлкать на каждом пакете.
+        if n < frames { playing = false }
+        return n > 0
+    }
+}
+
 /// Окно одного устройства.
 final class PhoneWindow: NSObject, NSWindowDelegate {
     let session: Int
@@ -296,6 +408,9 @@ final class PhoneWindow: NSObject, NSWindowDelegate {
     let view: PhoneView
     private let hint = NSTextField(wrappingLabelWithString: "")
     private let closed: () -> Void
+    /// Кнопка звука нажата.
+    var soundPressed: () -> Void = {}
+    private var soundButton: NSButton!
     private static let bar: CGFloat = 34
 
     init(session: Int, name: String, closed: @escaping () -> Void) {
@@ -322,7 +437,10 @@ final class PhoneWindow: NSObject, NSWindowDelegate {
             b.refusesFirstResponder = true
             return b
         }
-        let bar = NSStackView(views: buttons)
+        soundButton = NSButton(image: NSImage(), target: self, action: #selector(toggleSound))
+        soundButton.isBordered = false
+        soundButton.refusesFirstResponder = true
+        let bar = NSStackView(views: buttons + [soundButton])
         bar.distribution = .fillEqually
         let root = NSView()
         for v in [view, hint, bar] as [NSView] {
@@ -358,6 +476,15 @@ final class PhoneWindow: NSObject, NSWindowDelegate {
         window.setFrame(frame, display: true, animate: false)
     }
 
+    /// Как выглядит кнопка звука. off — почему включить нельзя.
+    func showSound(on: Bool, off reason: String?) {
+        let help = reason ?? (on ? "Звук устройства играет на Mac. Нажмите, чтобы выключить"
+            : "Включить звук устройства на Mac. На самом устройстве он тоже останется — убавьте там громкость")
+        soundButton.image = NSImage(systemSymbolName: on ? "speaker.wave.2.fill" : "speaker.slash", accessibilityDescription: help)
+        soundButton.toolTip = help
+        soundButton.isEnabled = reason == nil
+    }
+    @objc private func toggleSound() { soundPressed() }
     @objc private func back() { view.tap(PhoneKey.back) }
     @objc private func goHome() { view.tap(PhoneKey.home) }
     @objc private func recents() { view.tap(PhoneKey.recents) }
@@ -370,6 +497,18 @@ final class PhoneScreens {
     /// Для потока чтения службы: чей кадр в какое окно.
     private let lock = NSLock()
     private var videos: [String: (Int, PhoneVideo)] = [:]
+    /// Звук открытых экранов: играет, пока устройство в этом словаре (тоже под замком).
+    private var sounds: [String: (Int, PhoneSound)] = [:]
+    /// Устройства, чей «Мостик» умеет звук экрана; куда сейчас идёт звук самого Mac.
+    private var capable: Set<String> = []
+    private var macSoundOn: String?
+    /// Устройства, чей звук молчит только из-за звука Mac на них: вернуть вместе с ним.
+    private var paused: Set<String> = []
+    /// Включать звук вместе с экраном — последний выбор человека.
+    private var wanted: Bool {
+        get { UserDefaults.standard.bool(forKey: "phoneSound") }
+        set { UserDefaults.standard.set(newValue, forKey: "phoneSound") }
+    }
     private var opened: Set<String> = []
     private var sessions = 0
     private let send: (String, String, [String: Any]) -> Void
@@ -408,8 +547,12 @@ final class PhoneScreens {
         lock.lock()
         videos[id] = (w.session, w.video)
         lock.unlock()
+        w.soundPressed = { [weak self] in self?.toggleSound(id) }
+        if d.screenSound { capable.insert(id) } else { capable.remove(id) }
         publish()
         send("screen-start", id, ["session": w.session, "width": 1920, "height": 1920, "fps": 60, "kbps": 12000])
+        if wanted && macSoundOn == id { paused.insert(id) } else if wanted { startSound(id) }
+        refreshSound(id)
         NSApp.activate(ignoringOtherApps: true)
         w.window.makeKeyAndOrderFront(nil)
         w.window.makeFirstResponder(w.view)
@@ -424,7 +567,93 @@ final class PhoneScreens {
         send("screen-stop", id, [:])
     }
 
+    // MARK: звук
+
+    private func toggleSound(_ id: String) {
+        lock.lock()
+        let on = sounds[id] != nil
+        lock.unlock()
+        wanted = !on
+        if on { stopSound(id) } else { startSound(id) }
+        refreshSound(id)
+    }
+
+    /// Звук Mac и так играет на этом устройстве — снимать его обратно незачем.
+    private func startSound(_ id: String) {
+        guard let w = windows[id], capable.contains(id), macSoundOn != id else { return }
+        let player = PhoneSound()
+        player.failed = { [weak self, weak player] error in
+            guard let self = self, let player = player else { return }
+            self.lock.lock()
+            let mine = self.sounds[id]?.1 === player
+            self.lock.unlock()
+            guard mine else { return }
+            self.stopSound(id)
+            self.refreshSound(id)
+            self.notify("Звук устройства выключен", error.localizedDescription)
+        }
+        do { try player.start() } catch {
+            notify("Звук устройства не включён", error.localizedDescription)
+            return
+        }
+        lock.lock()
+        let old = sounds.updateValue((w.session, player), forKey: id)
+        lock.unlock()
+        old?.1.stop()
+        send("screen-sound", id, ["on": true, "session": w.session])
+    }
+
+    /// tell — сообщить устройству (закрытый экран оно и так перестаёт озвучивать).
+    @discardableResult
+    private func stopSound(_ id: String, tell: Bool = true) -> Bool {
+        lock.lock()
+        let old = sounds.removeValue(forKey: id)
+        lock.unlock()
+        guard let player = old?.1 else { return false }
+        player.stop()
+        if tell { send("screen-sound", id, ["on": false]) }
+        return true
+    }
+
+    private func refreshSound(_ id: String) {
+        lock.lock()
+        let on = sounds[id] != nil
+        lock.unlock()
+        windows[id]?.showSound(on: on, off: !capable.contains(id) ? "Для звука нужна новая версия «Мостика» на устройстве"
+            : macSoundOn == id ? "Звук Mac сейчас играет на этом устройстве" : nil)
+    }
+
+    /// Звук Mac ушёл на устройство (или вернулся, nil).
+    func macSound(on id: String?) {
+        let old = macSoundOn
+        guard old != id else { return }
+        macSoundOn = id
+        if let id = id, stopSound(id) { paused.insert(id) }
+        if let old = old, paused.remove(old) != nil { startSound(old) }
+        for w in windows.keys { refreshSound(w) }
+    }
+
+    /// Устройство не может отдать звук: экран остаётся.
+    func soundEnded(_ id: String, _ session: Int, _ reason: String) {
+        guard let w = windows[id], w.session == session else { return }
+        stopSound(id, tell: false)
+        paused.remove(id)
+        wanted = false
+        refreshSound(id)
+        notify("Звук «\(w.window.title.replacingOccurrences(of: " · Мостик", with: ""))» не включён", reason)
+    }
+
+    /// Пакет звука (из потока чтения службы).
+    func sound(_ id: String, _ session: Int, _ data: Data) {
+        lock.lock()
+        let s = sounds[id]
+        lock.unlock()
+        if let (own, player) = s, own == session { player.push(data) }
+    }
+
     private func forget(_ id: String) -> Bool {
+        stopSound(id, tell: false)
+        paused.remove(id)
         lock.lock()
         videos[id] = nil
         lock.unlock()

@@ -1,0 +1,123 @@
+# Сборка и проверки: ядро и Linux, Android (APK в артефактах), macOS.
+name: Сборка
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Ядро и Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: linux-${{ hashFiles('Cargo.lock') }}
+      - name: GTK для проверки общей мыши
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends python3-gi gir1.2-gtk-3.0 xvfb xauth
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Тесты
+        run: cargo test --locked --workspace --all-targets --all-features
+      - name: Общая мышь (tests/edges.py)
+        run: xvfb-run -a /usr/bin/python3 tests/edges.py
+      - name: Синтаксис скриптов
+        run: |
+          for f in install.sh android/build-core.sh macos/install.sh macos/make-signing-cert.sh camera-root.sh firewall-root.sh; do bash -n "$f"; done
+          for f in linux/*; do
+            case "$(head -c 64 "$f" | head -1)" in
+              *python3*) /usr/bin/python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])' "$f";;
+              *bash*|*/sh*) bash -n "$f";;
+            esac
+          done
+
+  android:
+    name: Android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal --target aarch64-linux-android && rustup default stable
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: android-${{ hashFiles('Cargo.lock') }}
+      - name: Rust-часть
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          ./android/build-core.sh
+      # Ключ есть только у сборок main: код из PR его не видит. Без ключа APK остаётся неподписанным.
+      - name: Ключ подписи
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          P12: ${{ secrets.MOSTIK_SIGNING_P12 }}
+          PASSWORD: ${{ secrets.MOSTIK_SIGNING_PASSWORD }}
+        run: |
+          if [[ -z "$P12" || -z "$PASSWORD" ]]; then echo "Секретов подписи нет: APK будет неподписанным"; exit 0; fi
+          umask 077
+          mkdir -p ~/.config/mostik
+          base64 -d <<< "$P12" > ~/.config/mostik/apk-sign.p12
+          printf '%s' "$PASSWORD" > ~/.config/mostik/signing.password
+      - name: APK
+        working-directory: android
+        run: ./gradlew --no-configuration-cache :app:assembleRelease
+      - name: Убрать ключ
+        if: always()
+        run: rm -rf ~/.config/mostik
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mostik-apk
+          path: android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+  macos:
+    name: macOS
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: macos-${{ hashFiles('Cargo.lock') }}
+      - name: Тесты ядра
+        run: cargo test --locked -p mostik-core --all-targets --all-features
+      - name: Приложение
+        run: ./macos/install.sh --build "$RUNNER_TEMP/Мостик.app"

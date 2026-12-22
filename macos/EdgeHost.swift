@@ -43,8 +43,9 @@ enum KeyCodes {
 /// Приёмник. Только главный поток.
 final class EdgeHost {
     private let send: (String, String) -> Void
-    /// Можно ли сейчас управлять этим Mac с устройства (разрешено, на связи, экран не заблокирован, мышь Mac не на другом).
-    private let permitted: (String) -> Bool
+    /// Почему сейчас нельзя управлять этим Mac с устройства (не разрешено, экран заблокирован, мышь Mac на другом…); nil — можно.
+    private let refusal: (String) -> String?
+    private func permitted(_ fp: String) -> Bool { refusal(fp) == nil }
     /// Кто управляет (nil — никто).
     private let changed: (String?) -> Void
     /// Подмена для проверки: события вместо системы — сюда.
@@ -74,9 +75,9 @@ final class EdgeHost {
     /// Отправитель шлёт ping раз в 0,55 с; молчит дольше — связь потеряна, ввод отпускаем.
     static let timeout: TimeInterval = 2.1
 
-    init(send: @escaping (String, String) -> Void, permitted: @escaping (String) -> Bool, changed: @escaping (String?) -> Void) {
+    init(send: @escaping (String, String) -> Void, refusal: @escaping (String) -> String?, changed: @escaping (String?) -> Void) {
         self.send = send
-        self.permitted = permitted
+        self.refusal = refusal
         self.changed = changed
     }
 
@@ -89,10 +90,11 @@ final class EdgeHost {
         let now = CACurrentMediaTime()
         if a[0] == "ping" {
             // Другой компьютер уже управляет, или этому нельзя, или у него старый «Мостик» (без кодов клавиш).
-            guard a.count >= 4, a[3] == "2", active == nil || active == fp, permitted(fp) else {
+            let why = refusal(fp) ?? (a.count < 4 || a[3] != "2" ? "old" : active != nil && active != fp ? "busy" : nil)
+            if let why = why {
                 if active == fp { leave() }
                 tokens[fp] = nil
-                send(fp, "off \(nonce)")
+                send(fp, "off \(nonce) \(why)")
                 return true
             }
             if active == fp && tokens[fp]?.token != nonce { leave() }

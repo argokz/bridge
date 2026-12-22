@@ -169,6 +169,8 @@ pub(crate) struct Peer {
     pub phone: bool,
     /// Сосед умеет показать свой экран (протокол mostik/14).
     pub screen: bool,
+    /// Сосед шлёт звук вместе со своим экраном (протокол mostik/15).
+    pub sound: bool,
     /// За соседом сейчас работают.
     active: bool,
     /// Доступ к файлам соседа, который он дал нам.
@@ -415,6 +417,7 @@ impl Hub {
                 scan: p.is_some_and(|p| p.scan),
                 presence: p.is_some_and(|p| p.presence),
                 screen: p.is_some_and(|p| p.screen),
+                screen_sound: p.is_some_and(|p| p.sound),
                 active: p.is_some_and(|p| p.active),
                 shelf: p.is_some_and(|p| p.shelf),
                 battery: p.map_or(-1, |p| p.battery),
@@ -689,6 +692,10 @@ impl Node {
     pub fn local_id(&self) -> String { self.fingerprint() }
     pub fn state(&self) -> StateInfo {
         self.h.state()
+    }
+    /// Прислать состояние сейчас (свежая задержка), без поиска в сети.
+    pub fn emit_state(&self) {
+        self.h.emit();
     }
     pub fn refresh(&self) {
         // Проверяем текущий путь без разрыва здоровых сессий и активных передач.
@@ -1108,6 +1115,45 @@ impl Node {
     pub fn screen_start(&self, fp: String, width: u32, height: u32, fps: u32, kbps: u32, sink: Arc<dyn crate::desk::VideoSink>) -> bool {
         let can = self.h.link(&fp).is_some_and(|l| l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.screen));
         can && self.desk_start(fp, crate::desk::MODE_DEVICE, width, height, fps, kbps, sink)
+    }
+    /// Компьютер: звук устройства вместе с его экраном (после screen_start, mostik/15). PCM s16le 48 кГц стерео
+    /// придёт в `sink`; отказ устройства — в on_end. false — экран не открыт или устройство так не умеет.
+    pub fn screen_sound_start(&self, fp: String, sink: Arc<dyn crate::audio::AudioSink>) -> bool {
+        let Some(l) = self.h.link(&fp) else { return false };
+        {
+            let mut st = l.st.lock().unwrap();
+            if !st.peer.as_ref().is_some_and(|p| p.sound) || st.desk.sink.is_none() {
+                return false;
+            }
+            st.desk.listen(Some(sink));
+        }
+        if l.send(Msg::DeskSound { on: true }) {
+            true
+        } else {
+            l.st.lock().unwrap().desk.listen(None);
+            false
+        }
+    }
+    pub fn screen_sound_stop(&self, fp: String) {
+        let Some(l) = self.h.link(&fp) else { return };
+        let mut st = l.st.lock().unwrap();
+        let can = st.desk.listen(None) && st.peer.as_ref().is_some_and(|p| p.sound);
+        drop(st);
+        if can {
+            l.send(Msg::DeskSound { on: false });
+        }
+    }
+    /// Устройство: пакет звука (10 мс, s16le 48 кГц стерео) к показу экрана. false — звук больше не нужен.
+    pub fn desk_sound(&self, fp: String, pcm: Vec<u8>) -> bool {
+        self.h.link(&fp).is_some_and(|l| crate::desk::push_sound(&l, pcm))
+    }
+    /// Устройство: звука не будет (нет разрешения, сбой); экран показывается дальше.
+    pub fn desk_sound_end(&self, fp: String, reason: String) {
+        if let Some(l) = self.h.link(&fp) {
+            if l.st.lock().unwrap().desk.hear(false) {
+                l.send(Msg::DeskSoundEnded { reason });
+            }
+        }
     }
     pub fn desk_stop(&self, fp: String) {
         if let Some(l) = self.h.link(&fp) {
@@ -1665,15 +1711,16 @@ async fn session(
             .and_then(|v| v.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
         let protocol = negotiated.as_ref().and_then(|d| d.protocol.as_deref());
         st.peer = Some(Peer {
-            shelf: matches!(protocol, Some(tls::SHELF | tls::EDGE | tls::FILES | tls::CONTINUE | tls::AUDIO | tls::SCAN | tls::PRESENCE | tls::PHONE | tls::SCREEN)),
-            edge: matches!(protocol, Some(tls::EDGE | tls::FILES | tls::CONTINUE | tls::AUDIO | tls::SCAN | tls::PRESENCE | tls::PHONE | tls::SCREEN)),
-            files: matches!(protocol, Some(tls::FILES | tls::CONTINUE | tls::AUDIO | tls::SCAN | tls::PRESENCE | tls::PHONE | tls::SCREEN)),
-            cont: matches!(protocol, Some(tls::CONTINUE | tls::AUDIO | tls::SCAN | tls::PRESENCE | tls::PHONE | tls::SCREEN)),
-            audio: matches!(protocol, Some(tls::AUDIO | tls::SCAN | tls::PRESENCE | tls::PHONE | tls::SCREEN)),
-            scan: matches!(protocol, Some(tls::SCAN | tls::PRESENCE | tls::PHONE | tls::SCREEN)),
-            presence: matches!(protocol, Some(tls::PRESENCE | tls::PHONE | tls::SCREEN)),
-            phone: matches!(protocol, Some(tls::PHONE | tls::SCREEN)),
-            screen: protocol == Some(tls::SCREEN),
+            shelf: tls::at_least(protocol, tls::SHELF),
+            edge: tls::at_least(protocol, tls::EDGE),
+            files: tls::at_least(protocol, tls::FILES),
+            cont: tls::at_least(protocol, tls::CONTINUE),
+            audio: tls::at_least(protocol, tls::AUDIO),
+            scan: tls::at_least(protocol, tls::SCAN),
+            presence: tls::at_least(protocol, tls::PRESENCE),
+            phone: tls::at_least(protocol, tls::PHONE),
+            screen: tls::at_least(protocol, tls::SCREEN),
+            sound: tls::at_least(protocol, tls::SOUND),
             active: false,
             remote_files: 0,
             conn_id: cid,
@@ -1930,7 +1977,23 @@ fn dispatch(h: &Hub, l: &Arc<Inner>, cid: u64, m: Msg) {
             l.emit(Event::DeskStopped)
         }
         Msg::DeskEnded { reason } => {
-            let sink = l.st.lock().unwrap().desk.sink.take();
+            let sink = l.st.lock().unwrap().desk.finish();
+            if let Some(s) = sink {
+                s.on_end(reason)
+            }
+        }
+        // Звук имеет смысл только к идущему показу.
+        Msg::DeskSound { on } => {
+            let ok = {
+                let mut st = l.st.lock().unwrap();
+                st.desk.hear(on) || (on && st.desk.sounding())
+            };
+            if ok {
+                l.emit(Event::DeskSound { on })
+            }
+        }
+        Msg::DeskSoundEnded { reason } => {
+            let sink = l.st.lock().unwrap().desk.mute();
             if let Some(s) = sink {
                 s.on_end(reason)
             }

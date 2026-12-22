@@ -110,7 +110,7 @@ class Edges(unittest.TestCase):
         self.assertFalse(h.receive("mac",f"ready {n} 100 100"))
         self.assertTrue(h.receive("evil",f"ping {n} L 2 -"))
         self.assertTrue(h.receive("mac",f"ping {n} L"))          # старая версия без клавиш
-        self.assertEqual(sent,[("evil","off "+n),("mac","off "+n)])
+        self.assertEqual(sent,[("evil","off "+n+" denied"),("mac","off "+n+" old")])
         h.receive("mac",f"kd {n} 30")
         h.receive("mac",f"ping {n} L 2 -")
         self.assertEqual(sent[-1],("mac",f"ready {n} 3840 1280 pc"))
@@ -147,7 +147,7 @@ class Edges(unittest.TestCase):
         h.receive("mac",f"enter {n}")
         h.session_closed()
         h.receive("mac",f"ping {n} L 2 -")
-        self.assertEqual(sent[-2:],[("mac","off "+n)]*2)          # прервали значком GNOME — не пускаем снова
+        self.assertEqual(sent[-2:],[("mac","off "+n),("mac","off "+n+" blocked")])          # прервали значком GNOME — не пускаем снова
 
 if __name__=="__main__":
     unittest.main()

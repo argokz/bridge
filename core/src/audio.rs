@@ -45,6 +45,22 @@ impl AudioState {
     }
 }
 
+/// Положить пакет в поток звука вида `kind`, открыв его при первом. Сеть не успевает — пакет пропадёт, задержка не вырастет.
+pub(crate) fn offer(inner: &Inner, conn: quinn::Connection, out: &mut Option<mpsc::Sender<Vec<u8>>>, kind: u8, pcm: Vec<u8>) {
+    if out.as_ref().is_none_or(|tx| tx.is_closed()) {
+        let (tx, rx) = mpsc::channel(QUEUE);
+        *out = Some(tx);
+        inner.handle.spawn(async move {
+            if let Err(e) = write_audio(conn, kind, rx).await {
+                info!("поток звука: {e:#}");
+            }
+        });
+    }
+    if let Some(Err(mpsc::error::TrySendError::Closed(_))) = out.as_ref().map(|tx| tx.try_send(pcm)) {
+        *out = None;
+    }
+}
+
 /// ПК: отдать пакет PCM. false — сеанса нет (устройство остановило звук или не на связи).
 pub(crate) fn push(inner: &Arc<Inner>, pcm: Vec<u8>) -> bool {
     let mut st = inner.st.lock().unwrap();
@@ -58,20 +74,7 @@ pub(crate) fn push(inner: &Arc<Inner>, pcm: Vec<u8>) -> bool {
         st.audio.out = None;
         return false;
     };
-    if st.audio.out.as_ref().is_none_or(|tx| tx.is_closed()) {
-        let (tx, rx) = mpsc::channel(QUEUE);
-        st.audio.out = Some(tx);
-        inner.handle.spawn(async move {
-            if let Err(e) = write_audio(conn, rx).await {
-                info!("поток звука: {e:#}");
-            }
-        });
-    }
-    match st.audio.out.as_ref().unwrap().try_send(pcm) {
-        // Full: сеть не успевает — этот пакет пропадёт, задержка не вырастет.
-        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-        Err(mpsc::error::TrySendError::Closed(_)) => st.audio.out = None,
-    }
+    offer(inner, conn, &mut st.audio.out, STREAM_AUDIO, pcm);
     true
 }
 
@@ -82,11 +85,11 @@ pub(crate) fn close(inner: &Inner) {
     st.audio.sending = false;
 }
 
-async fn write_audio(conn: quinn::Connection, mut rx: mpsc::Receiver<Vec<u8>>) -> Result<()> {
+async fn write_audio(conn: quinn::Connection, kind: u8, mut rx: mpsc::Receiver<Vec<u8>>) -> Result<()> {
     let mut s = conn.open_uni().await?;
     // Звук важнее видео и файлов: его задержку слышно сразу.
     s.set_priority(6)?;
-    s.write_all(&[STREAM_AUDIO]).await?;
+    s.write_all(&[kind]).await?;
     while let Some(pcm) = rx.recv().await {
         s.write_all(&(pcm.len() as u16).to_be_bytes()).await?;
         s.write_all(&pcm).await?;
@@ -96,7 +99,20 @@ async fn write_audio(conn: quinn::Connection, mut rx: mpsc::Receiver<Vec<u8>>) -
 }
 
 /// Устройство: читать поток звука и отдавать пакеты получателю.
-pub(crate) async fn recv_audio(inner: Arc<Inner>, mut r: quinn::RecvStream) -> Result<()> {
+pub(crate) async fn recv_audio(inner: Arc<Inner>, r: quinn::RecvStream) -> Result<()> {
+    read_packets(r, |pcm| {
+        // Получателя ещё нет (хост готовит выход) или уже нет — пакет пропадает.
+        let sink = inner.st.lock().unwrap().audio.sink.clone();
+        if let Some(s) = sink {
+            s.on_audio(pcm);
+        }
+        true
+    })
+    .await
+}
+
+/// Пакеты потока звука по порядку, пока `each` их принимает.
+pub(crate) async fn read_packets(mut r: quinn::RecvStream, each: impl Fn(Vec<u8>) -> bool) -> Result<()> {
     let mut len = [0u8; 2];
     loop {
         match r.read_exact(&mut len).await {
@@ -110,10 +126,8 @@ pub(crate) async fn recv_audio(inner: Arc<Inner>, mut r: quinn::RecvStream) -> R
         }
         let mut pcm = vec![0u8; n];
         r.read_exact(&mut pcm).await?;
-        // Получателя ещё нет (хост готовит выход) или уже нет — пакет пропадает.
-        let sink = inner.st.lock().unwrap().audio.sink.clone();
-        if let Some(s) = sink {
-            s.on_audio(pcm);
+        if !each(pcm) {
+            break;
         }
     }
     Ok(())
