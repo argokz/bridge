@@ -395,7 +395,7 @@ func photoFiles(limit: Int = 120) -> [Photo] {
         let dir = albumsDir.appendingPathComponent(device)
         for album in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] {
             let folder = dir.appendingPathComponent(album)
-            for name in (try? fm.contentsOfDirectory(atPath: folder.path)) ?? [] where isImageFile(name) || isVideoFile(name) {
+            for name in (try? fm.contentsOfDirectory(atPath: folder.path)) ?? [] where !name.hasPrefix(".") && (isImageFile(name) || isVideoFile(name)) {
                 let path = folder.appendingPathComponent(name).path
                 let time = (try? fm.attributesOfItem(atPath: path)[.modificationDate] as? Date) ?? .distantPast
                 found.append(Photo(path: path, device: device, album: album, time: time))

@@ -100,7 +100,9 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     lazy var phoneScreen = PhoneScreens(send: { [weak self] in self?.sendWith($0, $1, "", $2) },
                                         paste: { [weak self] in _ = self?.clipboard($0, quiet: true) },
                                         changed: { [weak self] in self?.phoneScreens = $0 },
-                                        notify: { [weak self] in self?.notify($0, $1) })
+                                        notify: { [weak self] in self?.notify($0, $1) },
+                                        files: { [weak self] in self?.sendFiles($0, $1) },
+                                        saved: { [weak self] in self?.screenSaved($0, $1) })
     /// Открыть или показать экран: без отладки, если устройство умеет; иначе scrcpy.
     func openScreen(_ d: Device) {
         if adbScreens[d.id] == nil && (d.screen || phoneScreen.has(d.id)) { phoneScreen.open(d) } else { screen.open(d) }
@@ -377,6 +379,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         // У macOS нет события «буфер изменился»: сверяем счётчик изменений, это дёшево.
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.watchClipboard() }
         Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.watchPresence() }
+        DispatchQueue.global(qos: .utility).async { recoverRecordings() }
     }
     func stop() {
         stopping = true
@@ -388,6 +391,8 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         sound.stop(tell: true)
         send("shutdown")
         input.fileHandleForWriting.closeFile()
+        // Файл идущей записи экрана без этого не открылся бы.
+        _ = PhoneRecorder.unfinished.wait(timeout: .now() + 4)
     }
     /// Команда с числами и флагами в полях (send передаёт только строки).
     func sendWith(_ op: String, _ id: String, _ value: String, _ extra: [String: Any]) {
@@ -647,6 +652,16 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
             }
         }
         notices.add(UNNotificationRequest(identifier: key, content: content, trigger: nil), withCompletionHandler: nil)
+    }
+    /// Снимок или запись экрана устройства сохранены на этом Mac.
+    func screenSaved(_ name: String, _ path: String) {
+        photosVersion += 1
+        let content = UNMutableNotificationContent()
+        content.title = (isVideoFile(path) ? "Запись экрана · " : "Снимок экрана · ") + name
+        content.body = (path as NSString).lastPathComponent
+        content.categoryIdentifier = isVideoFile(path) ? "file" : "photo"
+        content.userInfo = ["paths": [path]]
+        notices.add(UNNotificationRequest(identifier: "screen/" + path, content: content, trigger: nil), withCompletionHandler: nil)
     }
     func registerFileCategories() {
         categories["file"] = UNNotificationCategory(identifier: "file", actions: [
