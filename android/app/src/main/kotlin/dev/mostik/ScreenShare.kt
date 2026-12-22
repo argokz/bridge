@@ -1,5 +1,6 @@
 package dev.mostik
 
+import android.Manifest
 import android.app.Activity
 import android.app.KeyguardManager
 import android.app.Notification
@@ -8,6 +9,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -48,10 +50,13 @@ object ScreenShare {
     /// Согласие получено, служба показа ещё запускается.
     private var starting: Request? = null
     var ask: ScreenActivity? = null
+    /// Компьютер, который хочет ещё и звук (просьба приходит сразу за просьбой об экране).
+    var soundFor: String? = null
     private var expiry: Runnable? = null
 
     fun request(c: Context, asked: Request) {
         val r = asked.copy(seq = ++count)
+        soundFor = null
         // Тот же компьютер просит заново: о конце прежнего показа не сообщаем — он принял бы это за конец нового.
         cancelPending(c, if (pending?.id == r.id) null else "Экран попросил другой компьютер")
         starting?.let { if (it.id != r.id) Core.node?.deskEnd(it.id, "Экран попросил другой компьютер") }
@@ -79,8 +84,15 @@ object ScreenShare {
         }
     }
 
+    /** Компьютер включил или выключил у себя звук этого экрана. До начала показа — просто запоминаем. */
+    fun sound(id: String, on: Boolean) {
+        if (on) soundFor = id else if (soundFor == id) soundFor = null
+        ScreenService.current?.takeIf { it.request?.id == id }?.sound()
+    }
+
     /** Компьютер закрыл окно, передумал или пропал. */
     fun stopped(c: Context, id: String) {
+        if (soundFor == id) soundFor = null
         if (pending?.id == id) cancelPending(c, null)
         if (starting?.id == id) starting = null
         ScreenService.current?.takeIf { it.request?.id == id }?.finish(null)
@@ -171,6 +183,7 @@ class ScreenService : Service() {
             private set
         private const val STOP = "dev.mostik.SCREEN_STOP"
         private const val NOTE = 13
+        private const val SOUND_NOTE = 14
     }
     var request: ScreenShare.Request? = null
         private set
@@ -179,6 +192,10 @@ class ScreenService : Service() {
     @Volatile private var codec: MediaCodec? = null
     private var thread: HandlerThread? = null
     private var input: ScreenInput? = null
+    private var sound: ScreenSound? = null
+    /// Ждём разрешения Android на запись звука.
+    var waitsSound = false
+        private set
     /// Вход текущего кодировщика.
     private var surface: Surface? = null
     @Volatile private var keyCheck = false
@@ -197,7 +214,11 @@ class ScreenService : Service() {
         // startForeground обязателен в ответ на startForegroundService — даже если показывать уже нечего.
         val ok = runCatching {
             val n = note(r?.name ?: request?.name ?: "компьютере")
-            if (Build.VERSION.SDK_INT >= 29) startForeground(NOTE, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            // Android 11 даёт записывать звук приложений поверх чужого окна только службе с типом «микрофон».
+            // Новее он не нужен, а Android 14 потребовал бы для него разрешение заранее.
+            val type = if (Build.VERSION.SDK_INT == 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            else ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            if (Build.VERSION.SDK_INT >= 29) startForeground(NOTE, n, type)
             else startForeground(NOTE, n)
         }
         @Suppress("DEPRECATION")
@@ -223,7 +244,7 @@ class ScreenService : Service() {
     private fun note(name: String): Notification {
         val stop = PendingIntent.getService(this, NOTE, Intent(this, ScreenService::class.java).setAction(STOP), PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, LinkService.CH_SOUND).setSmallIcon(R.drawable.ic)
-            .setContentTitle("Экран виден на «$name»").setContentText("Уведомления и пароли на экране тоже видны")
+            .setContentTitle(if (sound == null) "Экран виден на «$name»" else "Экран виден, звук слышен на «$name»").setContentText("Уведомления и пароли на экране тоже видны")
             .setOngoing(true).setShowWhen(false)
             .addAction(Notification.Action.Builder(null, "Остановить", stop).build()).build()
     }
@@ -239,6 +260,56 @@ class ScreenService : Service() {
         input = ScreenInput(this)
         restart(r)
         getSystemService(DisplayManager::class.java).registerDisplayListener(rotation, main)
+        sound()
+    }
+
+    /** Включить или выключить звук показа — как сейчас хочет компьютер. Экран показывается в любом случае. */
+    fun sound() {
+        val r = request ?: return
+        val p = projection ?: return
+        if (done) return
+        val had = sound != null
+        closeSound()
+        if (ScreenShare.soundFor == r.id) {
+            if (Build.VERSION.SDK_INT < 29) return refuseSound("Звук вместе с экраном умеет Android 10 и новее")
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return askSound(r)
+            sound = runCatching { ScreenSound(r.id, p) { s -> main.post { if (sound === s) { closeSound(); refuseSound("Запись звука на устройстве прервалась") } } } }
+                .getOrElse { Log.w(LinkService.TAG, "звук экрана", it); return refuseSound("Android не дал записать звук: ${it.message}") }
+        }
+        if (had != (sound != null)) getSystemService(NotificationManager::class.java).notify(NOTE, note(r.name))
+    }
+
+    private fun closeSound() {
+        sound?.close()
+        sound = null
+        waitsSound = false
+        getSystemService(NotificationManager::class.java).cancel(SOUND_NOTE)
+    }
+
+    private fun refuseSound(reason: String) {
+        val r = request ?: return
+        ScreenShare.soundFor = null
+        Core.node?.deskSoundEnd(r.id, reason)
+        getSystemService(NotificationManager::class.java).notify(NOTE, note(r.name))
+    }
+
+    private fun askSound(r: ScreenShare.Request) {
+        waitsSound = true
+        val open = Intent(this, SoundActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        val tap = PendingIntent.getActivity(this, SOUND_NOTE, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        getSystemService(NotificationManager::class.java).notify(SOUND_NOTE, Notification.Builder(this, LinkService.CH_ALERT)
+            .setSmallIcon(R.drawable.ic).setContentTitle("«${r.name}» просит звук вместе с экраном")
+            .setContentText("Нажмите и разрешите запись аудио: Android так называет и звук приложений. Микрофон не записывается")
+            .setContentIntent(tap).setAutoCancel(true).build())
+        runCatching { (EdgeInput.current.value ?: this).startActivity(open) }
+    }
+
+    /** Пользователь ответил на вопрос о записи звука. */
+    fun soundAnswered(granted: Boolean) {
+        if (!waitsSound) return
+        if (granted) return sound()
+        closeSound()
+        refuseSound("На устройстве не разрешили запись звука. Разрешить: настройки Android → Приложения → Мостик → Разрешения → Микрофон")
     }
 
     private fun metrics() = DisplayMetrics().also {
@@ -367,6 +438,7 @@ class ScreenService : Service() {
         val id = request?.id
         if (id != null && reason != null) Core.node?.deskEnd(id, reason)
         runCatching { getSystemService(DisplayManager::class.java).unregisterDisplayListener(rotation) }
+        closeSound()
         input?.close()
         input = null
         display?.release()

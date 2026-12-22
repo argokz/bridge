@@ -9,7 +9,7 @@ import os
 // (без отладки). Назад — движением обратно за край или клавишей Esc. Файл, перетащенный на полосу у края, уходит на устройство.
 //
 // Пакеты: «действие токен значения…». Mac → устройство: ping токен L|R|T|B, enter, leave, bye, move x y, down x y,
-// up x y, back x y, scroll x y сдвиг, key код_Linux символ ctrl. Устройство → Mac: ready токен ширина высота, off токен.
+// up x y, back x y, scroll x y сдвиг, key код_Linux символ ctrl. Устройство → Mac: ready токен ширина высота, off токен причина.
 // Соседний компьютер (ready … pc) получает настоящие кнопки, колесо и клавиши: см. EdgeHost.swift — там же приём на Mac.
 
 /// Журнал переходов (без нажатий клавиш): log show --info --predicate 'subsystem == "dev.mostik.mac"'.
@@ -76,6 +76,8 @@ final class EdgePeer {
     var x = 0.0, y = 0.0
     var ack: TimeInterval = 0
     var nextPing: TimeInterval = 0
+    /// С какого времени ждём готовности.
+    let since = CACurrentMediaTime()
     var nextMove: TimeInterval = 0
     var dirty = false
     /// Нажатые кнопки (биты: 0 — левая, 1 — правая…).
@@ -212,6 +214,27 @@ final class EdgePeer {
     func close() { packet("bye") }
 }
 
+/// Почему устройство у края не готово — словами для человека.
+enum EdgeIssue {
+    static func text(_ why: String, pc: Bool) -> String {
+        switch why {
+        case "toggle": return "на устройстве выключена «Общая мышь и клавиатура» для этого Mac (карточка Mac)"
+        case "service": return "на устройстве выключена служба «Мостик · управление» (специальные возможности Android)"
+        case "locked": return pc ? "экран того компьютера заблокирован" : "экран устройства погашен или заблокирован"
+        case "denied": return pc ? "тот компьютер не разрешил управлять собой с этого Mac" : "устройство не считает этот Mac подключённым — подключите его заново"
+        case "access": return "на том Mac «Мостику» не дан «Универсальный доступ»"
+        case "busy": return pc ? "тот компьютер занят: им управляет другой или его мышь на другом устройстве" : "устройством управляет другой компьютер"
+        case "blocked": return "управление на том компьютере прервали значком GNOME или GNOME его не дал — он пустит снова через полминуты"
+        case "error": return "тот компьютер не смог узнать расположение своих мониторов"
+        case "old": return "там считают, что на этом Mac старый «Мостик»: обновите его"
+        case "silent": return pc ? "компьютер не отвечает: проверьте, что там новая сборка «Мостика» и открыт рабочий стол GNOME или Mac"
+            : "устройство не отвечает: откройте на нём «Мостик» или обновите его"
+        default: return pc ? "компьютер отказал: разрешите на нём управление с этого Mac и разблокируйте экран"
+            : "устройство отказало: включите «Общая мышь и клавиатура», службу «Мостик · управление» и разблокируйте экран"
+        }
+    }
+}
+
 /// Все устройства у краёв. Только главный поток: перехват событий висит на главном цикле.
 final class Edges {
     /// Отправить пакет устройству.
@@ -222,6 +245,11 @@ final class Edges {
     private let changed: (Set<String>, String?) -> Void
     /// Есть ли перехват событий (false — macOS не дала «Универсальный доступ»).
     var access: (Bool) -> Void = { _ in }
+    /// Устройства, которые не готовы, и почему: причина отказа (toggle, service, locked, denied, access, busy, blocked, error, old;
+    /// refused — старая сборка без причины) или silent — не отвечает.
+    var issues: ([String: String]) -> Void = { _ in }
+    private var refusals: [String: (why: String, at: TimeInterval)] = [:]
+    private var publishedIssues: [String: String] = [:]
 
     private var devices: [String: Device] = [:]
     private var sides: [String: String] = [:]
@@ -304,6 +332,7 @@ final class Edges {
         stop()
         targets = edges
         refused.removeAll()
+        refusals.removeAll()
         edgeLog.notice("у краёв: \(edges.map { $0.key.rawValue + "=" + (self.devices[$0.value]?.name ?? "?") }.joined(separator: ", "), privacy: .public)")
         addrs = edges.values.reduce(into: [:]) { $0[$1] = devices[$1]?.addr ?? "" }
         for (side, fp) in edges { pending[side] = EdgePeer(id: fp, name: devices[fp]?.name ?? "", side: side, send: send) }
@@ -338,7 +367,12 @@ final class Edges {
         for side in targets.keys {
             guard let p = ready[side] ?? pending[side], p.id == fp, p.token == f[1] else { continue }
             if f[0] == "off" {
-                if refused.insert(fp).inserted { edgeLog.notice("\(p.name, privacy: .public): отказ (выключена служба, переключатель или экран устройства заблокирован)") }
+                let why = f.count > 2 ? f[2] : "refused"
+                if refused.insert(fp).inserted || refusals[fp]?.why != why {
+                    edgeLog.notice("\(p.name, privacy: .public): отказ, \(EdgeIssue.text(why, pc: self.devices[fp]?.model == "Linux" || self.devices[fp]?.model == "macOS"), privacy: .public)")
+                }
+                refusals[fp] = (why, CACurrentMediaTime())
+                publishIssues()
                 if ready[side] != nil { disconnect(side) }
                 return
             }
@@ -354,6 +388,7 @@ final class Edges {
             if pending[side] != nil {
                 ready[side] = pending.removeValue(forKey: side)
                 refused.remove(fp)
+                refusals[fp] = nil
                 edgeLog.notice("\(p.name, privacy: .public): готов, край \(side.rawValue, privacy: .public)")
                 p.nextPing = 0
                 rebuild()
@@ -390,6 +425,7 @@ final class Edges {
                 p.nextPing = now + 2
             }
         }
+        publishIssues()
         if tap == nil && !targets.isEmpty && now >= tapRetry { installTap() }
         if active != nil, now - scrollAt >= 0.16 { flushScroll() }
     }
@@ -410,7 +446,23 @@ final class Edges {
         return ids.prefix(Int(count)).filter { CGDisplayMirrorsDisplay($0) == kCGNullDirectDisplay }.map(CGDisplayBounds)
     }
 
+    /// Устройства отвечают на ping раз в 2 с: 6 с тишины — не отвечает.
+    private func publishIssues() {
+        let now = CACurrentMediaTime()
+        var list: [String: String] = [:]
+        for p in pending.values {
+            if let r = refusals[p.id], now - r.at < 6 { list[p.id] = r.why }
+            else if now - p.since > 6 { list[p.id] = "silent" }
+            else if let old = publishedIssues[p.id] { list[p.id] = old }
+        }
+        if list != publishedIssues {
+            publishedIssues = list
+            issues(list)
+        }
+    }
+
     private func publish() {
+        publishIssues()
         let r = Set(ready.values.map(\.id))
         let a = active?.id
         guard r != publishedReady || a != publishedActive else { return }

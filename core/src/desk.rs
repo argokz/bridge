@@ -9,9 +9,11 @@ use anyhow::{bail, Result};
 use log::info;
 use tokio::sync::mpsc;
 
-use crate::node::Inner;
+use crate::{audio::AudioSink, node::Inner};
 
 pub const STREAM_VIDEO: u8 = 1;
+/// Звук к экрану устройства (mostik/15): пакеты как у «Звука ПК на устройстве».
+pub const STREAM_SOUND: u8 = 4;
 /// DeskStart.mode: экран самого устройства (просит компьютер, mostik/14); 0 и 1 просит планшет у компьютера.
 pub const MODE_DEVICE: u8 = 2;
 /// Наибольший кадр (4К I-кадр с запасом).
@@ -39,11 +41,19 @@ pub(crate) struct DeskState {
     generation: u64,
     /// Планшет: получатель кадров.
     pub sink: Option<Arc<dyn VideoSink>>,
+    /// Источник: зритель хочет слышать показ, и поток звука к нему.
+    sound: bool,
+    sound_out: Option<mpsc::Sender<Vec<u8>>>,
+    /// Зритель: получатель звука и номер просьбы о нём (звук прежней просьбы не попадёт в новую).
+    sound_sink: Option<Arc<dyn AudioSink>>,
+    sound_generation: u64,
 }
 
 impl DeskState {
     /// Соединение пропало или заменено новым. true — отсюда показывали экран: хосту пора остановить показ.
     pub fn on_disconnect(&mut self) -> bool {
+        self.hear(false);
+        self.listen(None);
         self.out = None;
         self.generation += 1;
         if let Some(s) = self.sink.take() {
@@ -53,13 +63,40 @@ impl DeskState {
     }
     /// Сосед просит показ (true) или закончил смотреть (false).
     pub fn want(&mut self, on: bool) {
+        self.hear(false);
         self.out = None;
         self.wanted = on;
     }
     /// Зритель: новый получатель кадров или никакого.
     pub fn watch(&mut self, sink: Option<Arc<dyn VideoSink>>) {
+        self.listen(None);
         self.generation += 1;
         self.sink = sink;
+    }
+    /// Зритель: показ закончился на той стороне.
+    pub fn finish(&mut self) -> Option<Arc<dyn VideoSink>> {
+        self.listen(None);
+        self.sink.take()
+    }
+    /// Источник: зритель хочет звук (true) или нет. Ответ — изменилось ли что-то.
+    pub fn hear(&mut self, on: bool) -> bool {
+        let on = on && self.wanted;
+        self.sound_out = None;
+        std::mem::replace(&mut self.sound, on) != on
+    }
+    /// Источник: звук сейчас нужен.
+    pub fn sounding(&self) -> bool {
+        self.sound
+    }
+    /// Зритель: новый получатель звука или никакого. Ответ — был ли прежний.
+    pub fn listen(&mut self, sink: Option<Arc<dyn AudioSink>>) -> bool {
+        self.sound_generation += 1;
+        std::mem::replace(&mut self.sound_sink, sink).is_some()
+    }
+    /// Зритель: устройство отказало в звуке.
+    pub fn mute(&mut self) -> Option<Arc<dyn AudioSink>> {
+        self.sound_generation += 1;
+        self.sound_sink.take()
     }
     /// Кадры отбрасываются до опорного: кодировщику пора его сделать (экран стоит — сам он не появится).
     pub fn needs_key(&self) -> bool {
@@ -121,6 +158,29 @@ pub(crate) fn push_frame(inner: &Arc<Inner>, data: Vec<u8>, pts_us: u64) -> bool
     true
 }
 
+/// Источник: пакет звука к показу. false — показ закончен или звук больше не нужен.
+pub(crate) fn push_sound(inner: &Inner, pcm: Vec<u8>) -> bool {
+    let mut st = inner.st.lock().unwrap();
+    let Some(conn) = st.peer.as_ref().map(|p| p.conn.clone()).filter(|_| st.desk.sound) else { return false };
+    if !pcm.is_empty() && pcm.len() <= crate::audio::MAX_PACKET {
+        crate::audio::offer(inner, conn, &mut st.desk.sound_out, STREAM_SOUND, pcm);
+    }
+    true
+}
+
+/// Зритель: читать поток звука, пока его просьба не сменилась.
+pub(crate) async fn recv_sound(inner: Arc<Inner>, r: quinn::RecvStream) -> Result<()> {
+    let generation = inner.st.lock().unwrap().desk.sound_generation;
+    crate::audio::read_packets(r, |pcm| {
+        let sink = {
+            let st = inner.st.lock().unwrap();
+            st.desk.sound_sink.clone().filter(|_| st.desk.sound_generation == generation)
+        };
+        sink.map(|s| s.on_audio(pcm)).is_some()
+    })
+    .await
+}
+
 /// ПК: закрыть видеопоток (сеанс окончен).
 pub(crate) fn close(inner: &Inner) {
     inner.st.lock().unwrap().desk.want(false);
@@ -170,7 +230,7 @@ pub(crate) async fn recv_video(inner: Arc<Inner>, mut r: quinn::RecvStream) -> R
     }
     let sink = {
         let mut st = inner.st.lock().unwrap();
-        if st.desk.generation == generation { st.desk.sink.take() } else { None }
+        if st.desk.generation == generation { st.desk.finish() } else { None }
     };
     if let Some(s) = sink {
         s.on_end("Показ экрана завершён".into());

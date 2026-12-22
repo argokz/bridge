@@ -15,12 +15,24 @@ struct ScreenSink {
     fp: String,
     session: u64,
 }
+/// Заголовок и байты за ним — одной неделимой записью: видео и звук пишут из разных потоков.
+fn binary(head: Value, data: &[u8]) {
+    use io::Write;
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{head}").and_then(|_| out.write_all(data)).and_then(|_| out.flush());
+}
+/// Звук к экрану устройства → Swift: {"screen_sound":длина,"session"} и байты PCM; отказ — {"screen_sound_end":причина}.
+impl AudioSink for ScreenSink {
+    fn on_audio(&self, pcm: Vec<u8>) {
+        binary(json!({"from":self.fp,"event":{"screen_sound":pcm.len(),"session":self.session}}), &pcm);
+    }
+    fn on_end(&self, reason: String) {
+        println!("{}", json!({"from":self.fp,"event":{"screen_sound_end":reason,"session":self.session}}));
+    }
+}
 impl VideoSink for ScreenSink {
     fn on_frame(&self, data: Vec<u8>, _pts_us: u64) {
-        use io::Write;
-        let head = json!({"from":self.fp,"event":{"screen_frame":data.len(),"session":self.session}});
-        let mut out = io::stdout().lock();
-        let _ = writeln!(out, "{head}").and_then(|_| out.write_all(&data)).and_then(|_| out.flush());
+        binary(json!({"from":self.fp,"event":{"screen_frame":data.len(),"session":self.session}}), &data);
     }
     fn on_end(&self, reason: String) {
         println!("{}", json!({"from":self.fp,"event":{"screen_end":reason,"session":self.session}}));
@@ -125,6 +137,10 @@ fn command(node: &Arc<Node>, dav: Option<&dav::Gateway>, v: Value) -> Result<boo
             node.refresh();
             true
         }
+        "state" => {
+            node.emit_state();
+            true
+        }
         "pair" => node.pair_request(id),
         "consent" => node.pair_respond(id, value == "yes"),
         "forget" => node.unpair(id),
@@ -225,12 +241,24 @@ fn command(node: &Arc<Node>, dav: Option<&dav::Gateway>, v: Value) -> Result<boo
             let session = num("session");
             let sink = Arc::new(ScreenSink { fp: id.clone(), session });
             if !node.screen_start(id, num("width") as u32, num("height") as u32, num("fps") as u32, num("kbps") as u32, sink.clone()) {
-                sink.on_end("Устройство не на связи или его «Мостик» не умеет показывать экран".into());
+                VideoSink::on_end(&*sink, "Устройство не на связи или его «Мостик» не умеет показывать экран".into());
             }
             true
         }
         "screen-stop" => {
             node.desk_stop(id);
+            true
+        }
+        // Звук к открытому экрану (mostik/15).
+        "screen-sound" => {
+            if v["on"] == true {
+                let sink = Arc::new(ScreenSink { fp: id.clone(), session: v["session"].as_u64().unwrap_or(0) });
+                if !node.screen_sound_start(id, sink.clone()) {
+                    AudioSink::on_end(&*sink, "Экран закрыт или «Мостик» на устройстве старый".into());
+                }
+            } else {
+                node.screen_sound_stop(id);
+            }
             true
         }
         // Ввод идёт потоком: потерянный (устройство ушло) — не ошибка.

@@ -8,6 +8,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <!-- Экран устройства на компьютере: каждый показ подтверждает пользователь. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <!-- Звук приложений вместе с экраном: Android требует это разрешение, сам микрофон не записывается. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- «Не беспокоить» вместе с компьютером (с доступом к уведомлениям он уже разрешён). -->
     <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
@@ -47,6 +50,9 @@
         <activity android:name=".ScreenActivity" android:exported="false"
             android:theme="@style/Mostik.Invisible" android:excludeFromRecents="true" android:taskAffinity=""
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden" />
+        <activity android:name=".SoundActivity" android:exported="false"
+            android:theme="@style/Mostik.Invisible" android:excludeFromRecents="true" android:taskAffinity=""
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden" />
         <activity android:name=".DropActivity" android:exported="false"
             android:theme="@style/Mostik.Invisible" android:excludeFromRecents="true"
             android:taskAffinity="" />
@@ -84,7 +90,7 @@
         <service android:name=".LinkService" android:exported="false"
             android:foregroundServiceType="connectedDevice" />
         <service android:name=".ScreenService" android:exported="false"
-            android:foregroundServiceType="mediaProjection" />
+            android:foregroundServiceType="mediaProjection|microphone" />
         <service android:name=".NotifService" android:exported="true" android:label="Мостик"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
             <intent-filter>

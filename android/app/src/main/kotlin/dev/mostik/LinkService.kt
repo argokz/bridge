@@ -236,6 +236,7 @@ class LinkService : Service() {
                     e.width.toInt(), e.height.toInt(), e.fps.toInt(), e.kbps.toInt()))
             }
             is Event.DeskStopped -> withContext(Dispatchers.Main) { ScreenShare.stopped(this@LinkService, id) }
+            is Event.DeskSound -> withContext(Dispatchers.Main) { ScreenShare.sound(id, e.on) }
             is Event.DeskTouch -> withContext(Dispatchers.Main) {
                 ScreenService.current?.takeIf { it.request?.id == id && e.slot.toInt() == 0 }?.touch(e.phase.toInt(), e.x, e.y)
             }

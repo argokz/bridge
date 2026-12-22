@@ -105,10 +105,17 @@ internal class EdgeSession(private val c: Context) {
             else main.postDelayed(this,300)
         }
     }
-    private fun permitted(id:String): Boolean {
-        val d = Core.device(id) ?: return false
-        return d.paired && d.connected && (d.model=="Linux" || d.model=="macOS") && c.allowed(id,"edge") &&
-            !lock.isKeyguardLocked && power.isInteractive && EdgeInput.current.value!=null
+    private fun permitted(id:String) = refusal(id)==null
+    /** Почему этому компьютеру сейчас нельзя: он покажет причину человеку. */
+    private fun refusal(id:String): String? {
+        val d = Core.device(id)
+        return when {
+            d==null || !d.paired || !d.connected || (d.model!="Linux" && d.model!="macOS") -> "denied"
+            !c.allowed(id,"edge") -> "toggle"
+            EdgeInput.current.value==null -> "service"
+            lock.isKeyguardLocked || !power.isInteractive -> "locked"
+            else -> null
+        }
     }
     @Suppress("DEPRECATION")
     fun receive(id:String, packet:String) {
@@ -116,10 +123,14 @@ internal class EdgeSession(private val c: Context) {
         val nonce = a.getOrNull(1) ?: return
         if (nonce.length!=16 || !nonce.all { it in "0123456789abcdef" }) return
         val peer = edgePeer.value
-        if (peer!=null && peer.id!=id) return
-        if (!permitted(id)) {
+        val refused = refusal(id)
+        if (peer!=null && peer.id!=id) {
+            if (a[0]=="ping") Core.node?.sendEdge(id,"off $nonce ${refused ?: "busy"}")
+            return
+        }
+        if (refused!=null) {
             if (peer!=null) close()
-            if (a[0]=="ping") Core.node?.sendEdge(id,"off $nonce")
+            if (a[0]=="ping") Core.node?.sendEdge(id,"off $nonce $refused")
             return
         }
         val service = EdgeInput.current.value ?: return

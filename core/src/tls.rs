@@ -19,6 +19,8 @@ use crate::ident::{fp, Identity};
 /// Где сейчас работает человек: уведомления идут туда.
 /// Музыка, звонки и «Не беспокоить» телефона (Media, Call, Dnd).
 pub const PHONE: &[u8] = b"mostik/13";
+/// Звук устройства вместе с его экраном (DeskSound).
+pub const SOUND: &[u8] = b"mostik/15";
 /// Устройство показывает свой экран (Desk* в обратную сторону: телефон → компьютер).
 pub const SCREEN: &[u8] = b"mostik/14";
 pub const PRESENCE: &[u8] = b"mostik/12";
@@ -29,6 +31,15 @@ pub const FILES: &[u8] = b"mostik/8";
 pub const EDGE: &[u8] = b"mostik/7";
 pub const SHELF: &[u8] = b"mostik/4";
 pub const ALPN: &[u8] = b"mostik/3";
+
+/// Все протоколы, новые впереди: соединение берёт самый новый общий, а он включает все прежние.
+const PROTOCOLS: [&[u8]; 11] = [SOUND, SCREEN, PHONE, PRESENCE, SCAN, AUDIO, CONTINUE, FILES, EDGE, SHELF, ALPN];
+
+/// Согласованный протокол не старше указанного.
+pub fn at_least(negotiated: Option<&[u8]>, protocol: &[u8]) -> bool {
+    let place = |p: &[u8]| PROTOCOLS.iter().position(|x| *x == p);
+    matches!((negotiated.and_then(place), place(protocol)), (Some(n), Some(p)) if n <= p)
+}
 
 #[allow(deprecated)]
 fn provider() -> Arc<CryptoProvider> {
@@ -107,7 +118,7 @@ pub fn server_config(id: &Identity) -> Result<quinn::ServerConfig> {
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key)?;
-    tls.alpn_protocols = vec![SCREEN.to_vec(), PHONE.to_vec(), PRESENCE.to_vec(), SCAN.to_vec(), AUDIO.to_vec(), CONTINUE.to_vec(), FILES.to_vec(), EDGE.to_vec(), SHELF.to_vec(), ALPN.to_vec()];
+    tls.alpn_protocols = PROTOCOLS.iter().map(|p| p.to_vec()).collect();
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     cfg.transport_config(transport(false));
     Ok(cfg)
@@ -170,9 +181,20 @@ pub fn client_config(id: &Identity, pin: String) -> Result<quinn::ClientConfig> 
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(certs, key)?;
-    tls.alpn_protocols = vec![SCREEN.to_vec(), PHONE.to_vec(), PRESENCE.to_vec(), SCAN.to_vec(), AUDIO.to_vec(), CONTINUE.to_vec(), FILES.to_vec(), EDGE.to_vec(), SHELF.to_vec(), ALPN.to_vec()];
+    tls.alpn_protocols = PROTOCOLS.iter().map(|p| p.to_vec()).collect();
     tls.resumption = rustls::client::Resumption::disabled();
     let mut cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     cfg.transport_config(transport(true));
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn newer_protocol_includes_older_ones() {
+        assert!(at_least(Some(SOUND), SCREEN) && at_least(Some(SCREEN), SCREEN) && at_least(Some(SHELF), SHELF));
+        assert!(!at_least(Some(SCREEN), SOUND) && !at_least(Some(ALPN), SHELF));
+        assert!(!at_least(None, SHELF) && !at_least(Some(b"other"), SHELF));
+    }
 }

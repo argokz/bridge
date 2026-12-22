@@ -18,7 +18,7 @@ let secretTypes: Set<String> = ["org.nspasteboard.ConcealedType", "org.nspastebo
 struct Device: Identifiable, Equatable {
     var id = "", name = "", model = "", addr = "", folder = ""
     var connected = false, paired = false, favorite = false, autoclip = false
-    var shelf = false, scan = false, presence = false, active = false, charging = false, audio = false, screen = false
+    var shelf = false, scan = false, presence = false, active = false, charging = false, audio = false, screen = false, screenSound = false
     var battery = -1, rtt = 0, files = 0, remoteFiles = 0
     init(_ o: Object) {
         id = o["id"] as? String ?? ""; name = o["name"] as? String ?? ""; model = o["model"] as? String ?? ""
@@ -30,6 +30,7 @@ struct Device: Identifiable, Equatable {
         charging = o["charging"] as? Bool ?? false
         audio = o["audio"] as? Bool ?? false
         screen = o["screen"] as? Bool ?? false
+        screenSound = o["screen_sound"] as? Bool ?? false
         battery = o["battery"] as? Int ?? -1; rtt = o["rtt_ms"] as? Int ?? 0
         files = o["files"] as? Int ?? 0; remoteFiles = o["remote_files"] as? Int ?? 0
     }
@@ -203,7 +204,10 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     @Published var soundTarget: String?
     lazy var sound = MacSound(host: { [weak self] in self?.send($0, $1) },
                               pcm: { [weak self] in self?.sendBinary(["op": "pcm", "id": $0], $1) },
-                              changed: { [weak self] in self?.soundTarget = $0 },
+                              changed: { [weak self] in
+                                  self?.soundTarget = $0
+                                  self?.phoneScreen.macSound(on: $0)
+                              },
                               failed: { [weak self] in self?.notify("\(self?.name($0) ?? ""): звук не включён", $1) })
     /// «Клавиатура и мышь»: край экрана → устройство, общий переключатель, готовые устройства и где сейчас курсор.
     @Published var edgeSides: [String: String] {
@@ -214,29 +218,35 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     }
     @Published var edgeReady: Set<String> = []
     @Published var edgeActive: String?
+    /// Устройства у краёв, которые не готовы, и причина (см. EdgeIssue).
+    @Published var edgeIssues: [String: String] = [:]
     lazy var edges: Edges = {
         let e = Edges(send: { [weak self] in self?.send("edge", $0, $1) },
                       notify: { [weak self] in self?.notify($0, $1) },
                       sendFiles: { [weak self] in self?.sendFiles($0, $1) },
                       changed: { [weak self] in self?.edgeReady = $0; self?.edgeActive = $1 })
         e.access = { [weak self] ok in if self?.edgeDenied == ok { self?.edgeDenied = !ok } }
+        e.issues = { [weak self] in self?.edgeIssues = $0 }
         return e
     }()
     /// Компьютеры, которым разрешено управлять этим Mac своей мышью и клавиатурой, и кто управляет сейчас.
     @Published var edgeAccept: Set<String> { didSet { save("edgeAccept", Array(edgeAccept)); edgeHost.recheck() } }
     @Published var edgeHostedBy: String?
     lazy var edgeHost = EdgeHost(send: { [weak self] in self?.send("edge", $0, $1) },
-                                 permitted: { [weak self] fp in
-        guard let self = self, self.edgeAccept.contains(fp), self.device(fp).map({ $0.paired && $0.connected }) == true,
-              self.edgeActive == nil, !AwayLock.screenLocked else { return false }
+                                 refusal: { [weak self] fp in
+        guard let self = self, self.edgeAccept.contains(fp), self.device(fp).map({ $0.paired && $0.connected }) == true else { return "denied" }
+        if AwayLock.screenLocked { return "locked" }
+        if self.edgeActive != nil { return "busy" }
         let trusted = AXIsProcessTrusted()
         if self.edgeDenied == trusted { self.edgeDenied = !trusted }
-        return trusted
+        return trusted ? nil : "access"
     }, changed: { [weak self] in self?.edgeHostedBy = $0 })
     /// Перехват мыши не дали (нет «Универсального доступа»): курсор за край не уйдёт.
     @Published var edgeDenied = false
     /// Разрешения macOS для окна настроек: универсальный доступ, запись экрана, полный доступ к диску.
     @Published var permissions = Permissions()
+    /// «Диагностика»: то, что macOS сообщает не сразу, и установлена ли сборка новее запущенной.
+    @Published var diag = DiagState()
     /// Экран Mac на устройствах: устройство → режим (0 — второй экран, 1 — управление Mac).
     @Published var desks: [String: Int] = [:]
     lazy var desk = Desks(changed: { [weak self] in self?.desks = $0 },
@@ -318,6 +328,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     // MARK: Служба
 
     func start() {
+        _ = Build.started
         notices.delegate = self
         notices.requestAuthorization(options: [.alert, .sound]) { _, _ in }
         registerFileCategories()
@@ -359,7 +370,8 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
                 if chunk.isEmpty { break }
                 stream.feed(chunk, line: { message in
                     if !self.deskInput(message) { DispatchQueue.main.async { self.receive(message) } }
-                }, frame: { fp, session, data in self.phoneScreen.frame(fp, session, data) })
+                }, frame: { fp, session, data in self.phoneScreen.frame(fp, session, data) },
+                   sound: { fp, session, data in self.phoneScreen.sound(fp, session, data) })
             }
         }
         // У macOS нет события «буфер изменился»: сверяем счётчик изменений, это дёшево.
@@ -451,6 +463,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         }
         if let n = e["notif"] as? Object { phoneNotif(n, source, name); return }
         if let reason = e["screen_end"] as? String { phoneScreen.ended(source, e["session"] as? Int ?? 0, reason); return }
+        if let reason = e["screen_sound_end"] as? String { phoneScreen.soundEnded(source, e["session"] as? Int ?? 0, reason); return }
         if let packet = e["edge"] as? String {
             if !edgeHost.receive(source, packet) { edges.reply(source, packet) }
             return

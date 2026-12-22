@@ -242,8 +242,8 @@ class Host:
     Ввод идёт через сеанс Mutter RemoteDesktop — GNOME показывает его значком и может прервать."""
     TIMEOUT = 2.1
 
-    def __init__(self, bus, send, permitted, busy, idle=lambda: None, taken=lambda: None):
-        self.bus,self.send,self.permitted,self.busy,self.idle,self.taken = bus,send,permitted,busy,idle,taken
+    def __init__(self, bus, send, permitted, busy, idle=lambda: None, taken=lambda: None, locked=lambda fp: False):
+        self.bus,self.send,self.permitted,self.busy,self.idle,self.taken,self.locked = bus,send,permitted,busy,idle,taken,locked
         self.tokens = {}
         self.active = None
         self.keys = set()
@@ -311,7 +311,12 @@ class Host:
                 if self.active==fp:
                     self.leave()
                 self.tokens.pop(fp,None)
-                self.send(fp,"off "+nonce)
+                # Причину тот компьютер покажет человеку («Диагностика» на Mac).
+                why = ("old" if len(a)<4 or a[3]!="2" else "locked" if self.locked(fp)
+                       else "denied" if not self.permitted(fp)
+                       else "busy" if self.active not in (None,fp) or self.busy()
+                       else "blocked" if now<self.blocked else "error")
+                self.send(fp,"off "+nonce+" "+why)
                 return True
             if self.active==fp and self.tokens.get(fp,("",0))[0]!=nonce:
                 self.leave()
@@ -566,7 +571,8 @@ class Manager:
         self.locked=False
         self.failed=False
         self.pause_until=0
-        self.host=Host(self.bus,self.edge_send,self.accepts,lambda: self.active is not None,self.rearm,self.disarm)
+        self.host=Host(self.bus,self.edge_send,self.accepts,lambda: self.active is not None,self.rearm,self.disarm,
+                       lambda fp: self.locked and fp in self.state.get("edge_accept",[]))
         self.proxy.connect("g-signal",self.signal)
         self.bus.call_sync(BUS,"/dev/mostik/Daemon","dev.mostik.Edge1","Register",None,None,
                            Gio.DBusCallFlags.NO_AUTO_START,1500,None)

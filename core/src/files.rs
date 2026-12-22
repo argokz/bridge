@@ -436,6 +436,12 @@ pub(crate) async fn accept_loop(inner: Arc<Inner>, conn: Connection, cid: u64) {
                 }
                 return;
             }
+            if kind[0] == crate::desk::STREAM_SOUND {
+                if let Err(e) = crate::desk::recv_sound(i, r).await {
+                    info!("звук экрана: {e:#}");
+                }
+                return;
+            }
             if kind[0] != STREAM_FILE {
                 return;
             }
