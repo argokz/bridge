@@ -1,5 +1,8 @@
 #!/usr/bin/python3
-"""GNOME edge input and URI drops. Input is read only during a Mutter capture."""
+"""GNOME edge input and URI drops. Input is read only during a Mutter capture.
+
+Соседний компьютер (Mac или Linux) отвечает «ready … pc» и получает кнопки, колесо и клавиши как есть:
+button код 0|1 x y, wheel dx dy (120 — щелчок колеса), kd код, ku код (evdev). Host — приём такого ввода здесь."""
 import contextlib
 import ctypes as C
 import json
@@ -18,6 +21,9 @@ from gi.repository import Gio, GLib, Gtk, Gdk
 
 BUS = "dev.mostik.Daemon"
 CAP = "org.gnome.Mutter.InputCapture"
+RD = "org.gnome.Mutter.RemoteDesktop"
+SC = "org.gnome.Mutter.ScreenCast"
+DC = "org.gnome.Mutter.DisplayConfig"
 SIDES = {"left":"L", "right":"R", "top":"T", "bottom":"B"}
 
 def log(message):
@@ -67,13 +73,24 @@ class Tablet:
         self.x = self.y = self.w = self.h = 0
         self.ack = self.next_ping = self.next_move = 0
         self.dirty = False
+        self.pc = False
+        self.wheel = [0.0,0.0]
 
     def send(self, action, *values):
         packet = " ".join(map(str,(action,self.token,*values)))
-        self.proxy.call("EdgeSend",GLib.Variant("(ss)",(self.id,packet)),
-                        Gio.DBusCallFlags.NO_AUTO_START,1000,None,None)
+        self.proxy(self.id,packet)
+
+    def ping(self):
+        # 2 — умеем говорить с компьютером; дальше — что зажато: потерянное отпускание там исправится.
+        held = sorted(self.keys)+[272+b for b in range(8) if self.buttons>>b&1] if self.pc else []
+        self.send("ping",SIDES[self.side],2,",".join(map(str,held)) or "-")
 
     def key(self, code, pressed):
+        if self.pc:
+            if pressed != (code in self.keys):
+                (self.keys.add if pressed else self.keys.discard)(code)
+                self.send("kd" if pressed else "ku",code)
+            return
         if not pressed:
             self.keys.discard(code)
             return
@@ -87,6 +104,13 @@ class Tablet:
             self.dirty = False
 
     def button(self, code, down):
+        if self.pc:
+            if 272<=code<=279:
+                self.dirty = False
+                bit = 1<<(code-272)
+                self.buttons = self.buttons|bit if down else self.buttons&~bit
+                self.send("button",code,int(down),int(self.x),int(self.y))
+            return
         self.flush()
         if code == 272:
             self.buttons = int(down)
@@ -95,6 +119,14 @@ class Tablet:
             self.send("back",int(self.x),int(self.y))
 
     def scroll(self, dx, dy):
+        if self.pc:
+            self.flush()
+            total = [max(-6000,min(6000,r+v*120)) for r,v in zip(self.wheel,(dx,dy))]
+            whole = [int(v) for v in total]
+            self.wheel = [t-w for t,w in zip(total,whole)]
+            if any(whole):
+                self.send("wheel",*whole)
+            return
         if dy:
             self.send("scroll",int(self.x),int(self.y),int(max(-450,min(450,-dy*190))))
 
@@ -205,6 +237,231 @@ class Receiver:
             GLib.source_remove(self.watch)
         self.unref(self.ctx)
 
+class Host:
+    """Приём: соседний компьютер управляет этим. Разрешается для каждого отдельно (edge_accept).
+    Ввод идёт через сеанс Mutter RemoteDesktop — GNOME показывает его значком и может прервать."""
+    TIMEOUT = 2.1
+
+    def __init__(self, bus, send, permitted, busy, idle=lambda: None, taken=lambda: None):
+        self.bus,self.send,self.permitted,self.busy,self.idle,self.taken = bus,send,permitted,busy,idle,taken
+        self.tokens = {}
+        self.active = None
+        self.keys = set()
+        self.buttons = set()
+        self.session = None
+        self.closed = 0
+        self.monitors = None
+        self.streams = {}
+        self.idle_since = 0
+        self.blocked = 0
+        bus.signal_subscribe(DC,DC,"MonitorsChanged",None,None,Gio.DBusSignalFlags.NONE,self.monitors_changed)
+
+    def call(self, name, path, iface, method, signature=None, values=()):
+        params = GLib.Variant(signature,values) if signature else None
+        return self.bus.call_sync(name,path,iface,method,params,None,0,1500,None).unpack()
+
+    def layout(self):
+        """Мониторы в координатах рабочего стола: (x, y, ширина, высота, масштаб потока, разъём)."""
+        if self.monitors is None:
+            _,monitors,logical,props = self.call(DC,"/org/gnome/Mutter/DisplayConfig",DC,"GetCurrentState")
+            modes = {m[0][0]:next((v for v in m[1] if v[6].get("is-current")),None) for m in monitors}
+            # layout-mode 2 — рабочий стол в пикселях, масштаб в координатах не участвует.
+            scaled = props.get("layout-mode",1) == 1
+            found = []
+            for x,y,scale,transform,_,outputs,_ in logical:
+                mode = modes.get(outputs[0][0]) if outputs else None
+                if not mode:
+                    continue
+                w,h = mode[1],mode[2]
+                if transform%2:
+                    w,h = h,w
+                k = scale if scaled and scale>0 else 1.0
+                found.append((x,y,round(w/k),round(h/k),k,outputs[0][0]))
+            self.monitors = found
+        return self.monitors
+
+    def area(self):
+        ms = self.layout()
+        x,y = min(m[0] for m in ms),min(m[1] for m in ms)
+        return x,y,max(m[0]+m[2] for m in ms)-x,max(m[1]+m[3] for m in ms)-y
+
+    def monitors_changed(self, *_):
+        self.monitors = None
+        if self.session:
+            self.stop()
+
+    def receive(self, fp, packet):
+        """False — это ответ управляемого устройства, не команда нам."""
+        a = packet.split()
+        if len(a)<2 or a[0] in ("ready","off"):
+            return False
+        nonce,now = a[1],time.monotonic()
+        if len(nonce)!=16 or any(c not in "0123456789abcdef" for c in nonce):
+            return True
+        if a[0]=="ping":
+            ok = (len(a)>3 and a[3]=="2" and self.active in (None,fp) and now>=self.blocked
+                  and self.permitted(fp) and not self.busy())
+            size = None
+            if ok:
+                try:
+                    size = self.area()[2:]
+                except (GLib.Error,ValueError) as e:
+                    log("мониторы: "+str(e))
+            if not size:
+                if self.active==fp:
+                    self.leave()
+                self.tokens.pop(fp,None)
+                self.send(fp,"off "+nonce)
+                return True
+            if self.active==fp and self.tokens.get(fp,("",0))[0]!=nonce:
+                self.leave()
+            self.tokens[fp] = (nonce,now)
+            if self.active==fp:
+                self.keep(a[4] if len(a)>4 else "-")
+            self.send(fp,f"ready {nonce} {size[0]} {size[1]} pc")
+            return True
+        token,at = self.tokens.get(fp,("",0))
+        if token!=nonce or now-at>self.TIMEOUT:
+            return True
+        if a[0]=="enter":
+            if not self.active and self.permitted(fp) and not self.busy():
+                self.enter(fp)
+        elif a[0] in ("leave","bye"):
+            if self.active==fp:
+                self.leave()
+            if a[0]=="bye":
+                self.tokens.pop(fp,None)
+        elif self.active==fp:
+            try:
+                v = [int(n) for n in a[2:]]
+                if a[0]=="move":
+                    self.move(*v[:2])
+                elif a[0]=="button" and 272<=v[0]<=279:
+                    self.move(*v[2:4])
+                    self.button(v[0],v[1]==1)
+                elif a[0]=="wheel":
+                    # У Mutter щелчок колеса — 10 единиц; 2 — источник «колесо».
+                    dx,dy = (max(-6000,min(6000,n))/12 for n in v[:2])
+                    self.notify("PointerAxis","(ddu)",dx,dy,2)
+                elif a[0] in ("kd","ku") and 0<v[0]<768:
+                    self.key(v[0],a[0]=="kd")
+            except (ValueError,IndexError,TypeError):
+                pass
+        return True
+
+    def notify(self, what, signature, *values):
+        # Без ожидания ответа: порядок на шине сохраняется, а движение не тормозит.
+        self.bus.call(RD,self.session,RD+".Session","Notify"+what,GLib.Variant(signature,values),
+                      None,Gio.DBusCallFlags.NONE,1000,None,None)
+
+    def move(self, x, y):
+        ox,oy,_,_ = self.area()
+        gx,gy = ox+x,oy+y
+        def near(m):
+            return min(max(gx,m[0]),m[0]+m[2]-1),min(max(gy,m[1]),m[1]+m[3]-1)
+        m = min((m for m in self.layout() if m[5] in self.streams),
+                key=lambda m:(near(m)[0]-gx)**2+(near(m)[1]-gy)**2)
+        px,py = near(m)
+        self.notify("PointerMotionAbsolute","(sdd)",self.streams[m[5]],(px-m[0])*m[4],(py-m[1])*m[4])
+
+    def button(self, code, down):
+        if down==(code in self.buttons):
+            return
+        (self.buttons.add if down else self.buttons.discard)(code)
+        self.notify("PointerButton","(ib)",code,down)
+
+    def key(self, code, down):
+        if down==(code in self.keys):
+            return
+        (self.keys.add if down else self.keys.discard)(code)
+        self.notify("KeyboardKeycode","(ub)",code,down)
+
+    def keep(self, held):
+        codes = {int(c) for c in held.split(",") if c.isdigit()}
+        for code in self.keys-codes:
+            self.key(code,False)
+        for code in self.buttons-codes:
+            self.button(code,False)
+
+    def enter(self, fp):
+        try:
+            if not self.session:
+                self.start()
+        except GLib.Error as e:
+            self.stop()
+            self.refuse(fp)
+            notify("GNOME не дал управлять этим ПК: "+e.message)
+            return
+        # Свой переход за край выключаем до первого движения: чужой курсор у края Mutter принял бы за наш.
+        self.taken()
+        self.active = fp
+        log("Управляет соседний компьютер")
+
+    def refuse(self, fp):
+        self.blocked = time.monotonic()+30
+        token,_ = self.tokens.pop(fp,("",0))
+        if token:
+            self.send(fp,"off "+token)
+
+    def start(self):
+        self.session, = self.call(RD,"/org/gnome/Mutter/RemoteDesktop",RD,"CreateSession")
+        self.closed = self.bus.signal_subscribe(RD,RD+".Session","Closed",self.session,None,Gio.DBusSignalFlags.NONE,self.session_closed)
+        sid, = self.call(RD,self.session,"org.freedesktop.DBus.Properties","Get","(ss)",(RD+".Session","SessionId"))
+        cast, = self.call(SC,"/org/gnome/Mutter/ScreenCast",SC,"CreateSession","(a{sv})",
+                          ({"remote-desktop-session-id":GLib.Variant("s",sid)},))
+        # Потоки нужны только как система координат мониторов: картинку никто не читает.
+        for m in self.layout():
+            self.streams[m[5]], = self.call(SC,cast,SC+".Session","RecordMonitor","(sa{sv})",
+                                            (m[5],{"cursor-mode":GLib.Variant("u",0)}))
+        self.call(RD,self.session,RD+".Session","Start")
+
+    def leave(self):
+        for code in list(self.keys):
+            self.key(code,False)
+        for code in list(self.buttons):
+            self.button(code,False)
+        if self.active:
+            log("Соседний компьютер вернул ввод себе")
+        was,self.active = self.active,None
+        self.idle_since = time.monotonic()
+        if was:
+            self.idle()
+
+    def stop(self):
+        """Закрыть сеанс; управлявший компьютер узнаёт сразу."""
+        fp = self.active
+        if self.session:
+            self.leave()
+            self.bus.signal_unsubscribe(self.closed)
+            with contextlib.suppress(GLib.Error):
+                self.call(RD,self.session,RD+".Session","Stop")
+        self.session = None
+        self.streams = {}
+        if fp:
+            token,_ = self.tokens.pop(fp,("",0))
+            self.send(fp,"off "+token)
+
+    def session_closed(self, *_):
+        # Пользователь прервал доступ значком GNOME: полминуты не пускаем снова.
+        fp,self.active = self.active,None
+        self.keys.clear()
+        self.buttons.clear()
+        self.bus.signal_unsubscribe(self.closed)
+        self.session = None
+        self.streams = {}
+        if fp:
+            self.refuse(fp)
+            self.idle()
+
+    def tick(self):
+        now = time.monotonic()
+        if self.active:
+            if now-self.tokens.get(self.active,("",0))[1]>self.TIMEOUT or not self.permitted(self.active):
+                self.stop()
+        elif self.session and now-self.idle_since>5:
+            self.stop()
+
+
 class DropStrip(Gtk.Window):
     """A native URI-list destination. Only an explicit drop is allowed to enqueue files."""
     def __init__(self, owner, peer, side, rect):
@@ -225,7 +482,8 @@ class DropStrip(Gtk.Window):
             widget.get_style_context().add_provider(style,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         self.add_events(Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
         self.connect("enter-notify-event", self.approach)
-        self.connect("leave-notify-event", lambda *_: self.owner.disarm())
+        self.inside=False
+        self.connect("leave-notify-event", self.depart)
         self.drag_dest_set(Gtk.DestDefaults.ALL,[],Gdk.DragAction.COPY)
         self.drag_dest_add_uri_targets()
         self.connect("drag-motion",self.hover)
@@ -249,7 +507,13 @@ class DropStrip(Gtk.Window):
         self.resize(w,h)
         self.move(x,y)
 
+    def depart(self, *_):
+        self.inside=False
+        self.owner.disarm()
+        return False
+
     def approach(self, widget, event):
+        self.inside=True
         # Wayland sends drag-motion instead of pointer enter during a file drag.
         if not int(event.state) & 0x1f00:
             self.owner.arm(self.side)
@@ -302,7 +566,10 @@ class Manager:
         self.locked=False
         self.failed=False
         self.pause_until=0
+        self.host=Host(self.bus,self.edge_send,self.accepts,lambda: self.active is not None,self.rearm,self.disarm)
         self.proxy.connect("g-signal",self.signal)
+        self.bus.call_sync(BUS,"/dev/mostik/Daemon","dev.mostik.Edge1","Register",None,None,
+                           Gio.DBusCallFlags.NO_AUTO_START,1500,None)
         self.proxy.connect("notify::g-name-owner",lambda *_: Gtk.main_quit())
         self.bus.signal_subscribe("org.gnome.ScreenSaver","org.gnome.ScreenSaver","ActiveChanged",
             "/org/gnome/ScreenSaver",None,Gio.DBusSignalFlags.NONE,self.screen_lock)
@@ -311,9 +578,31 @@ class Manager:
         self.update(json.loads(self.proxy.GetState()))
         GLib.timeout_add(150,self.tick)
 
+    def edge_send(self,fp,packet):
+        # Отдельный интерфейс службы: он выполняет вызовы строго по порядку.
+        self.bus.call(BUS,"/dev/mostik/Daemon","dev.mostik.Edge1","Send",GLib.Variant("(ss)",(fp,packet)),None,
+                      Gio.DBusCallFlags.NO_AUTO_START,1000,None,None)
+
+    def rearm(self):
+        """Соседний компьютер вернул ввод, а курсор остался у нашего края: «входа» в полосу уже не будет."""
+        for strip in self.strips:
+            if strip.inside:
+                self.arm(strip.side)
+
+    def accepts(self,fp):
+        return (not self.locked and fp in self.state.get("edge_accept",[])
+                and any(d["id"]==fp and d["paired"] and d["connected"] for d in self.state.get("devices",[])))
+
     def signal(self,proxy,sender,name,params):
         if name=="EdgeReply":
-            self.reply(*params.unpack())
+            fp,packet=params.unpack()
+            try:
+                mine=self.host.receive(fp,packet)
+            except GLib.Error as e:
+                log(e.message)
+                mine=True
+            if not mine:
+                self.reply(fp,packet)
         if name=="StateChanged":
             self.update(json.loads(params.unpack()[0]))
 
@@ -331,7 +620,7 @@ class Manager:
         self.peers=devices
         self.targets=edges
         self.failed=False
-        self.pending={side:Tablet(devices[fp],self.proxy,side) for side,fp in edges.items()}
+        self.pending={side:Tablet(devices[fp],self.edge_send,side) for side,fp in edges.items()}
         if edges:
             self.rebuild()
 
@@ -392,7 +681,8 @@ class Manager:
         return False
 
     def arm(self, side):
-        if self.armed or side not in self.ready or not self.path or self.active:
+        # Курсором водит соседний компьютер: за наш край он уходить не должен.
+        if self.armed or side not in self.ready or not self.path or self.active or self.host.active:
             return
         try:
             # Mutter keeps the registered barriers across Disable/Enable cycles.
@@ -413,6 +703,10 @@ class Manager:
             return
         if name=="Activated":
             key,_,pos=data.unpack()
+            if self.host.active:
+                # Сигнал успел уйти до выключения: это курсор соседнего компьютера.
+                self.release(original=pos)
+                return
             side,self.rect=self.barriers.get(key,(None,None))
             self.active=self.ready.get(side)
             try:
@@ -464,7 +758,8 @@ class Manager:
             elif kind in (600,603):
                 t.scroll(a,b)
             elif kind==700:
-                if a==1 and b:
+                # Компьютеру Esc нужен самому: оттуда возвращает Ctrl+Alt+Esc.
+                if a==1 and b and (not t.pc or (t.keys&{29,97} and t.keys&{56,100})):
                     self.release()
                 else:
                     t.key(a,b)
@@ -490,15 +785,16 @@ class Manager:
                 if side in self.ready:
                     self.disconnect(side)
                 return
-            if fields[0]!="ready" or len(fields)!=4:
+            if fields[0]!="ready" or not (len(fields)==4 or fields[4:]==["pc"]):
                 return
             try:
-                w,h=map(int,fields[2:])
+                w,h=map(int,fields[2:4])
             except ValueError:
                 return
             if not (100<=w<=16000 and 100<=h<=16000):
                 return
             t.ack=time.monotonic()
+            t.pc=len(fields)==5
             if (w,h)!=(t.w,t.h):
                 if self.active is t:
                     self.release()
@@ -515,11 +811,12 @@ class Manager:
         if self.active is t:
             self.release()
         t.close()
-        self.pending[side]=Tablet(self.peers[t.id],self.proxy,side)
+        self.pending[side]=Tablet(self.peers[t.id],self.edge_send,side)
         self.rebuild()
 
     def tick(self):
         now=time.monotonic()
+        self.host.tick()
         for side in self.targets:
             if self.failed:
                 break
@@ -527,7 +824,7 @@ class Manager:
             if side in self.ready and now-t.ack>1.8:
                 self.disconnect(side)
             elif now>=t.next_ping:
-                t.send("ping",SIDES[side])
+                t.ping()
                 t.next_ping=now+(.55 if side in self.ready else 2)
         return True
 
@@ -542,5 +839,6 @@ if __name__=="__main__":
     try:
         Gtk.main()
     finally:
+        manager.host.stop()
         manager.stop()
 

@@ -1,0 +1,387 @@
+package dev.mostik
+
+import android.app.Activity
+import android.app.KeyguardManager
+import android.app.Notification
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionConfig
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.IBinder
+import android.os.Looper
+import android.util.DisplayMetrics
+import android.util.Log
+import android.view.Display
+import android.view.Surface
+
+/**
+ * Экран этого устройства в окне компьютера (протокол mostik/14), без отладки и кабеля.
+ * Компьютер просит показать экран → Android каждый раз спрашивает пользователя (MediaProjection) →
+ * кадры H.264 уходят по защищённому соединению «Мостика». Управление с компьютера — через службу
+ * «Мостик · управление» и только если для него включена «Общая мышь и клавиатура» (ScreenInput).
+ * Главный поток, кроме кодировщика.
+ */
+object ScreenShare {
+    /// seq отличает просьбы друг от друга: согласие и запуск службы относятся ровно к одной.
+    data class Request(val id: String, val name: String, val width: Int, val height: Int, val fps: Int, val kbps: Int, val seq: Int = 0)
+    private const val NOTE = 12
+    private const val WAIT_MS = 90_000L
+    private val main = Handler(Looper.getMainLooper())
+    private var count = 0
+    /// Ждёт согласия пользователя.
+    var pending: Request? = null
+        private set
+    /// Согласие получено, служба показа ещё запускается.
+    private var starting: Request? = null
+    var ask: ScreenActivity? = null
+    private var expiry: Runnable? = null
+
+    fun request(c: Context, asked: Request) {
+        val r = asked.copy(seq = ++count)
+        // Тот же компьютер просит заново: о конце прежнего показа не сообщаем — он принял бы это за конец нового.
+        cancelPending(c, if (pending?.id == r.id) null else "Экран попросил другой компьютер")
+        starting?.let { if (it.id != r.id) Core.node?.deskEnd(it.id, "Экран попросил другой компьютер") }
+        starting = null
+        // Прежний показ (в том числе другому компьютеру) заменяется новым.
+        ScreenService.current?.let { s -> s.finish(if (s.request?.id == r.id) null else "Экран показан другому компьютеру") }
+        if (!c.allowed(r.id, "screen")) {
+            Core.node?.deskEnd(r.id, "Показ экрана выключен на устройстве: карточка этого компьютера → «Показывать экран»")
+            return
+        }
+        pending = r
+        expiry = Runnable { cancelPending(c, "На устройстве не подтвердили показ экрана") }.also { main.postDelayed(it, WAIT_MS) }
+        // CLEAR_TASK: вопрос от прошлой просьбы, если остался, закрывается, и появляется новый.
+        val open = Intent(c, ScreenActivity::class.java).putExtra("seq", r.seq)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        // Уведомление — всегда: из фона Android может не дать открыть окно.
+        val tap = PendingIntent.getActivity(c, NOTE, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        c.getSystemService(NotificationManager::class.java).notify(NOTE, Notification.Builder(c, LinkService.CH_ALERT)
+            .setSmallIcon(R.drawable.ic).setContentTitle("«${r.name}» просит показать экран")
+            .setContentText("Нажмите и подтвердите. Остановить можно в любой момент")
+            .setContentIntent(tap).setAutoCancel(true).setTimeoutAfter(WAIT_MS).build())
+        if (c.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != true) {
+            // Службе специальных возможностей Android разрешает открывать окна из фона.
+            runCatching { (EdgeInput.current.value ?: c).startActivity(open) }
+        }
+    }
+
+    /** Компьютер закрыл окно, передумал или пропал. */
+    fun stopped(c: Context, id: String) {
+        if (pending?.id == id) cancelPending(c, null)
+        if (starting?.id == id) starting = null
+        ScreenService.current?.takeIf { it.request?.id == id }?.finish(null)
+    }
+
+    /** Пользователь выключил «Показывать экран» для этого компьютера. */
+    fun revoked(c: Context, id: String) {
+        val active = pending?.id == id || starting?.id == id || ScreenService.current?.request?.id == id
+        if (!active) return
+        stopped(c, id)
+        Core.node?.deskEnd(id, "Показ экрана выключен на устройстве")
+    }
+
+    /** Соединение пропало — показывать некому. */
+    fun online(c: Context, ids: Set<String>) {
+        listOfNotNull(pending?.id, starting?.id, ScreenService.current?.request?.id).filter { it !in ids }.forEach { stopped(c, it) }
+    }
+
+    /** Пользователь ответил на вопрос Android. Ответ на уже отменённую просьбу ничего не значит. */
+    fun answered(a: Activity, seq: Int, code: Int, data: Intent?) {
+        val r = pending?.takeIf { it.seq == seq } ?: return
+        if (code != Activity.RESULT_OK || data == null) return cancelPending(a, "На устройстве отказались показать экран")
+        clear(a)
+        starting = r
+        val i = Intent(a, ScreenService::class.java).putExtra("code", code).putExtra("data", data).putExtra("seq", seq)
+        runCatching { a.startForegroundService(i) }.onFailure {
+            Log.w(LinkService.TAG, "показ экрана", it)
+            starting = null
+            Core.node?.deskEnd(r.id, "Android не дал начать показ экрана")
+        }
+    }
+
+    /** Служба запустилась: просьба, ради которой её звали, или null, если показ уже не нужен. */
+    fun started(seq: Int): Request? = starting?.takeIf { it.seq == seq }?.also { starting = null }
+
+    /** reason null — компьютер сам закончил, отвечать не нужно. */
+    private fun cancelPending(c: Context, reason: String?) {
+        val r = pending ?: return
+        clear(c)
+        if (reason != null) Core.node?.deskEnd(r.id, reason)
+        // Сначала системный вопрос, потом своё окно: иначе вопрос остался бы на экране без хозяина.
+        ask?.let { it.finishActivity(ScreenActivity.ASK); it.finish() }
+    }
+
+    private fun clear(c: Context) {
+        pending = null
+        expiry?.let(main::removeCallbacks)
+        expiry = null
+        c.getSystemService(NotificationManager::class.java).cancel(NOTE)
+    }
+}
+
+/** Прозрачное окно: только показать системный вопрос «Начать запись или трансляцию?». */
+class ScreenActivity : Activity() {
+    companion object { const val ASK = 1 }
+    private val seq get() = intent.getIntExtra("seq", 0)
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        ScreenShare.ask?.takeIf { it !== this }?.finish()
+        ScreenShare.ask = this
+        // Запрос уже закончился (окно открыли из старого уведомления) или окно пересоздано — вопрос уже на экране.
+        if (ScreenShare.pending?.seq != seq) return finish()
+        if (b != null) return
+        val m = getSystemService(MediaProjectionManager::class.java)
+        // Android 14+: сразу весь экран, а не одно приложение.
+        val ask = if (Build.VERSION.SDK_INT >= 34) m.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+        else m.createScreenCaptureIntent()
+        @Suppress("DEPRECATION")
+        runCatching { startActivityForResult(ask, ASK) }.onFailure { ScreenShare.answered(this, seq, RESULT_CANCELED, null); finish() }
+    }
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(request: Int, code: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(request, code, data)
+        ScreenShare.answered(this, seq, code, data)
+        finish()
+    }
+    override fun onDestroy() {
+        if (ScreenShare.ask === this) ScreenShare.ask = null
+        super.onDestroy()
+    }
+}
+
+/** Захват и кодирование. Отдельная служба: Android требует тип mediaProjection на время показа. */
+class ScreenService : Service() {
+    companion object {
+        var current: ScreenService? = null
+            private set
+        private const val STOP = "dev.mostik.SCREEN_STOP"
+        private const val NOTE = 13
+    }
+    var request: ScreenShare.Request? = null
+        private set
+    private var projection: MediaProjection? = null
+    private var display: VirtualDisplay? = null
+    @Volatile private var codec: MediaCodec? = null
+    private var thread: HandlerThread? = null
+    private var input: ScreenInput? = null
+    /// Вход текущего кодировщика.
+    private var surface: Surface? = null
+    @Volatile private var keyCheck = false
+    private var size = 0 to 0
+    @Volatile private var done = false
+    private val main = Handler(Looper.getMainLooper())
+
+    override fun onBind(i: Intent?): IBinder? = null
+
+    override fun onStartCommand(i: Intent?, flags: Int, startId: Int): Int {
+        if (i?.action == STOP) {
+            finish("Показ остановлен на устройстве")
+            return START_NOT_STICKY
+        }
+        val r = i?.let { ScreenShare.started(it.getIntExtra("seq", 0)) }
+        // startForeground обязателен в ответ на startForegroundService — даже если показывать уже нечего.
+        val ok = runCatching {
+            val n = note(r?.name ?: request?.name ?: "компьютере")
+            if (Build.VERSION.SDK_INT >= 29) startForeground(NOTE, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            else startForeground(NOTE, n)
+        }
+        @Suppress("DEPRECATION")
+        val data = i?.getParcelableExtra<Intent>("data")
+        if (r == null || data == null || ok.isFailure) {
+            r?.let { Core.node?.deskEnd(it.id, "Android не дал начать показ экрана") }
+            // Просьбу успели отменить; идущий показ (если есть) не трогаем.
+            if (current !== this) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(startId) }
+            return START_NOT_STICKY
+        }
+        // Android мог оставить ту же службу с прошлого показа: всё его уже освобождено в finish().
+        if (current === this) release(null)
+        done = false
+        request = r
+        current = this
+        runCatching { begin(r, i?.getIntExtra("code", 0) ?: 0, data) }.onFailure {
+            Log.w(LinkService.TAG, "показ экрана", it)
+            finish("Не удалось начать показ экрана: ${it.message}")
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun note(name: String): Notification {
+        val stop = PendingIntent.getService(this, NOTE, Intent(this, ScreenService::class.java).setAction(STOP), PendingIntent.FLAG_IMMUTABLE)
+        return Notification.Builder(this, LinkService.CH_SOUND).setSmallIcon(R.drawable.ic)
+            .setContentTitle("Экран виден на «$name»").setContentText("Уведомления и пароли на экране тоже видны")
+            .setOngoing(true).setShowWhen(false)
+            .addAction(Notification.Action.Builder(null, "Остановить", stop).build()).build()
+    }
+
+    private fun begin(r: ScreenShare.Request, code: Int, data: Intent) {
+        val p = getSystemService(MediaProjectionManager::class.java).getMediaProjection(code, data) ?: error("нет разрешения")
+        projection = p
+        // Android 14+: слушатель обязателен до создания экрана; onStop — остановили из шторки или заблокировали.
+        p.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() { if (projection === p) finish("Показ остановлен на устройстве") }
+        }, main)
+        thread = HandlerThread("mostik-screen", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
+        input = ScreenInput(this)
+        restart(r)
+        getSystemService(DisplayManager::class.java).registerDisplayListener(rotation, main)
+    }
+
+    private fun metrics() = DisplayMetrics().also {
+        @Suppress("DEPRECATION")
+        getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY).getRealMetrics(it)
+    }
+
+    /** Экран повернули или сложили: новый размер кадра в том же показе (второй раз спрашивать не нужно). */
+    private val rotation = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(id: Int) {}
+        override fun onDisplayRemoved(id: Int) {}
+        override fun onDisplayChanged(id: Int) {
+            val r = request ?: return
+            if (id != Display.DEFAULT_DISPLAY || done) return
+            val m = metrics()
+            if (m.widthPixels to m.heightPixels == size) return
+            runCatching { restart(r) }.onFailure { finish("Кодировщик видео не перезапустился: ${it.message}") }
+        }
+    }
+
+    private fun restart(r: ScreenShare.Request) {
+        val m = metrics()
+        size = m.widthPixels to m.heightPixels
+        val c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        val video = c.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).videoCapabilities
+        // Вписать экран в запрошенный размер (он — для любой ориентации) с шагом, который понимает кодировщик.
+        val limit = maxOf(r.width, r.height).toFloat()
+        var k = minOf(1f, limit / maxOf(m.widthPixels, m.heightPixels))
+        fun fit(v: Int, step: Int) = ((v * k).toInt() / step * step).coerceAtLeast(step)
+        val sw = maxOf(2, video?.widthAlignment ?: 16)
+        val sh = maxOf(2, video?.heightAlignment ?: 16)
+        while (video != null && !video.isSizeSupported(fit(m.widthPixels, sw), fit(m.heightPixels, sh)) && k > 0.25f) k *= 0.9f
+        val w = fit(m.widthPixels, sw)
+        val h = fit(m.heightPixels, sh)
+        val f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, r.kbps * 1000)
+            setInteger(MediaFormat.KEY_FRAME_RATE, r.fps)
+            // Опорный кадр раз в 2 секунды: после перегрузки сети ядро ждёт именно его.
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            // Экран стоит — повторяем кадр, чтобы последний не застрял в декодере.
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000)
+            setInteger(MediaFormat.KEY_PRIORITY, 0)
+        }
+        try {
+            c.setCallback(Output(r.id, c), Handler(thread!!.looper))
+            c.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        } catch (e: Exception) {
+            c.release()
+            throw e
+        }
+        val next = c.createInputSurface()
+        val old = codec
+        val oldSurface = surface
+        surface = next
+        codec = c
+        c.start()
+        val d = display
+        if (d == null) {
+            // Один экран на показ: Android 14+ не даёт создать второй, при повороте меняем размер этого.
+            display = projection!!.createVirtualDisplay("Мостик", w, h, m.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, next, null, null)
+        } else {
+            d.surface = null
+            d.resize(w, h, m.densityDpi)
+            d.surface = next
+        }
+        old?.let { runCatching { it.stop() }; it.release() }
+        oldSurface?.release()
+    }
+
+    /** Кадры ждут опорного, а экран может стоять: просим опорный и заново подаём картинку, пока он не уйдёт. */
+    private fun checkKey(id: String) {
+        if (keyCheck) return
+        keyCheck = true
+        main.postDelayed({
+            keyCheck = false
+            if (done || Core.node?.deskNeedsKey(id) != true) return@postDelayed
+            runCatching {
+                codec?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
+                display?.let { it.surface = null; it.surface = surface }
+            }
+            checkKey(id)
+        }, 400)
+    }
+
+    private inner class Output(val id: String, val own: MediaCodec) : MediaCodec.Callback() {
+        private var head = ByteArray(0)
+        override fun onInputBufferAvailable(c: MediaCodec, index: Int) {}
+        override fun onOutputFormatChanged(c: MediaCodec, format: MediaFormat) {}
+        override fun onError(c: MediaCodec, e: MediaCodec.CodecException) {
+            main.post { if (codec === own) finish("Кодировщик видео остановился") }
+        }
+        override fun onOutputBufferAvailable(c: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+            val data = try {
+                val b = c.getOutputBuffer(index)
+                ByteArray(info.size).also {
+                    if (b != null) { b.position(info.offset); b.limit(info.offset + info.size); b.get(it) }
+                    c.releaseOutputBuffer(index, false)
+                }
+            } catch (_: IllegalStateException) { return } // кодировщик уже сменили или остановили
+            if (done || codec !== own || data.isEmpty()) return
+            // SPS и PPS приходят один раз отдельно: ставим их перед каждым опорным кадром.
+            if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) { head = data; return }
+            val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+            val frame = if (key) head + data else data
+            if (Core.node?.deskFrame(id, frame, info.presentationTimeUs.coerceAtLeast(0).toULong()) != true) main.post { if (codec === own) finish(null) }
+            else if (Core.node?.deskNeedsKey(id) == true) checkKey(id)
+        }
+    }
+
+    fun touch(phase: Int, x: Float, y: Float) { if (!done) input?.touch(phase, (x * size.first).toInt(), (y * size.second).toInt(), size.first, size.second) }
+    fun key(keysym: Long, down: Boolean) { if (!done) input?.key(keysym, down) }
+
+    /** reason null — компьютер сам закончил или пропал: отвечать не нужно. */
+    fun finish(reason: String?) {
+        if (done) return
+        release(reason)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun release(reason: String?) {
+        done = true
+        if (current === this) current = null
+        val id = request?.id
+        if (id != null && reason != null) Core.node?.deskEnd(id, reason)
+        runCatching { getSystemService(DisplayManager::class.java).unregisterDisplayListener(rotation) }
+        input?.close()
+        input = null
+        display?.release()
+        display = null
+        codec?.let { runCatching { it.stop() }; it.release() }
+        codec = null
+        surface?.release()
+        surface = null
+        projection?.also { projection = null }?.stop()
+        thread?.quitSafely()
+        thread = null
+    }
+
+    override fun onDestroy() {
+        finish("Показ остановлен на устройстве")
+        super.onDestroy()
+    }
+}

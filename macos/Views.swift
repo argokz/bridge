@@ -240,18 +240,20 @@ struct DeviceCard: View {
                 if isAndroid(d) {
                     let state = m.screens[d.id]
                     Row(icon: "rectangle.on.rectangle", title: "Экран устройства",
-                        subtitle: state == .open ? "Открыт в отдельном окне · управление мышью и клавиатурой, горячие клавиши — с Option"
-                            : state == .connecting ? "Подключение по отладке Android…"
-                            : "Окно scrcpy с управлением мышью и клавиатурой · нужна «Отладка по USB», в первый раз — кабель") {
+                        subtitle: state == .open ? "Открыт в отдельном окне · мышь и клавиатура Mac управляют устройством"
+                            : state == .connecting ? (d.screen ? "Подтвердите показ на устройстве…" : "Подключение по отладке Android…")
+                            : d.screen ? "Без отладки и кабеля; каждый раз подтвердите показ на устройстве. Для управления включите на нём «Общая мышь и клавиатура»"
+                            : "Окно scrcpy: нужна «Отладка по USB», в первый раз — кабель. Без отладки — с новой версией «Мостика» на устройстве") {
                         switch state {
                         case .open:
-                            Button("Показать") { m.screen.open(d) }
-                            Button("Закрыть") { m.screen.close(d.id) }
+                            Button("Показать") { m.openScreen(d) }
+                            Button("Закрыть") { m.closeScreen(d.id) }
                         case .connecting:
                             ProgressView().controlSize(.small)
-                            Button("Отмена") { m.screen.close(d.id) }
+                            Button("Отмена") { m.closeScreen(d.id) }
                         case nil:
-                            Button("Открыть") { m.screen.open(d) }
+                            if d.screen { Button("scrcpy") { m.screen.open(d) }.help("Запасной вариант: через отладку Android") }
+                            Button("Открыть") { m.openScreen(d) }
                         }
                     }
                 }
@@ -264,14 +266,16 @@ struct DeviceCard: View {
                         Button(on ? "Вернуть на Mac" : "Включить") { m.toggleSound(d.id) }.disabled(!MacSound.supported)
                     }
                 }
-                if isAndroid(d) {
+                do {
                     let side = m.edgeSide(d.id)
+                    let pc = !isAndroid(d)
                     Row(icon: "keyboard", title: "Клавиатура и мышь",
                         subtitle: side != nil && m.edgeDenied ? "Не работает: дайте «Мостику» «Универсальный доступ» (Настройки → Конфиденциальность и безопасность)"
                             : side == nil ? "Поставьте устройство к краю экрана: курсор Mac перейдёт на него за этот край"
-                            : m.edgeActive == d.id ? "Сейчас мышь и клавиатура на устройстве · назад — обратно за край или Esc"
+                            : m.edgeActive == d.id ? "Сейчас мышь и клавиатура \(pc ? "там" : "на устройстве") · назад — обратно за край или \(pc ? "⌃⌥Esc" : "Esc")"
                             : !m.edgeOn ? "\(side!.title) от Mac · выключено в настройках «Мостика»"
                             : m.edgeReady.contains(d.id) ? "\(side!.title) от Mac · проведите мышью за край; файлы — бросьте на полосу у края"
+                            : pc ? "\(side!.title) от Mac · ждём компьютер: разрешите на нём управление с этого Mac"
                             : "\(side!.title) от Mac · ждём устройство: включите на нём «Мостик · управление» и «Общая мышь и клавиатура» для этого Mac") {
                         Picker("", selection: Binding(get: { side?.rawValue ?? "" }, set: { m.placeEdge(d.id, EdgeSide(rawValue: $0)) })) {
                             Text("Не размещено").tag("")
@@ -282,6 +286,15 @@ struct DeviceCard: View {
                         if side != nil && m.edgeDenied {
                             Button("Открыть") { m.openPrivacy("Privacy_Accessibility") }
                         }
+                    }
+                }
+                if !isAndroid(d) {
+                    SwitchRow(title: "Разрешить управлять этим Mac",
+                              subtitle: m.edgeHostedBy == d.id ? "Сейчас мышь и клавиатура этого компьютера работают на Mac"
+                                  : m.edgeAccept.contains(d.id) && m.edgeDenied ? "Не работает: дайте «Мостику» «Универсальный доступ» (Настройки → Конфиденциальность и безопасность)"
+                                  : "Мышь и клавиатура этого компьютера перейдут на Mac, если Mac стоит у края его экрана. Ctrl там — это ⌘ здесь",
+                              isOn: m.edgeAccept.contains(d.id)) { on in
+                        if on { m.edgeAccept.insert(d.id) } else { m.edgeAccept.remove(d.id) }
                     }
                 }
                 if isAndroid(d) {
@@ -772,7 +785,7 @@ struct SettingsPage: View {
                           subtitle: "Просмотр, Skim, QuickTime и VLC: устройство откроет файл с той же страницы или секунды, а вернёт — сюда. macOS один раз спросит разрешение управлять этими программами.",
                           last: true, isOn: m.continueOn) { m.continueOn = $0 }
             }
-            Card(title: "Клавиатура и мышь", subtitle: "Устройство ставится к краю экрана в его карточке. Курсор, ушедший за этот край, управляет устройством без отладки; назад — обратно за край или Esc.") {
+            Card(title: "Клавиатура и мышь", subtitle: "Устройство ставится к краю экрана в его карточке. Курсор, ушедший за этот край, управляет устройством без отладки; назад — обратно за край или Esc. С соседнего компьютера Esc заменяет ⌃⌥Esc.") {
                 SwitchRow(title: "Общая мышь и клавиатура",
                           subtitle: "На устройстве нужна служба «Мостик · управление» (специальные возможности Android), на Mac — «Универсальный доступ» для «Мостика»",
                           last: true, isOn: m.edgeOn) { m.edgeOn = $0 }
@@ -881,7 +894,7 @@ struct PlacementCard: View {
         let status = d == nil ? "＋" : (d!.connected ? (m.edgeReady.contains(d!.id) ? "● " : "◐ ") : "○ ") + d!.name
         return Menu {
             Button("Никого") { if let fp = fp { m.placeEdge(fp, nil) } }
-            ForEach(m.paired.filter(isAndroid)) { dev in
+            ForEach(m.paired) { dev in
                 Button(dev.name) { m.placeEdge(dev.id, side) }
             }
         } label: {

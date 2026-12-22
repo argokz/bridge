@@ -1172,3 +1172,49 @@ async fn phone_media_call_and_dnd_reach_peer_controls_come_back_and_state_replay
     tab.node.call_update(vec![pc.id()], call::IDLE, "".into(), "".into());
     wait(|| events(&pc).iter().any(|e| matches!(e, Event::Call { state, .. } if *state == call::IDLE))).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_screen_streams_to_computer_with_input_back_and_both_directions_at_once() {
+    let (pc, tab) = (TestNode::new("Mac"), TestNode::new("Телефон"));
+    pair(&pc, &tab).await;
+    assert!(pc.node.state().devices.iter().any(|d| d.id == tab.id() && d.screen), "mostik/14 виден в состоянии");
+    let sink = Arc::new(Frames::default());
+    assert!(!pc.node.screen_start("нет такого".into(), 1, 1, 30, 1, sink.clone()));
+    assert!(pc.node.screen_start(tab.id(), 1600, 1600, 60, 8000, sink.clone()));
+    wait(|| tab.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::DeskRequest { mode: 2, width: 1600, height: 1600, fps: 60, kbps: 8000 }))).await;
+    // Одновременно телефон смотрит экран Mac: потоки и их концы не путаются.
+    let back = Arc::new(Frames::default());
+    assert!(tab.node.desk_start(pc.id(), 1, 800, 600, 30, 4000, back.clone()));
+    wait(|| pc.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::DeskRequest { mode: 1, .. }))).await;
+    let key = vec![0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x65, 2];
+    assert!(tab.node.desk_frame(pc.id(), key.clone(), 5));
+    assert!(pc.node.desk_frame(tab.id(), key.clone(), 6));
+    wait(|| sink.0.lock().unwrap().len() == 1 && back.0.lock().unwrap().len() == 1).await;
+    assert!(pc.node.desk_touch(tab.id(), 0, 1, 0.5, 0.25));
+    wait(|| tab.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::DeskTouch { phase: 1, x, y, .. } if *x == 0.5 && *y == 0.25))).await;
+    tab.node.desk_end(pc.id(), "Показ остановлен на телефоне".into());
+    wait(|| sink.1.lock().unwrap().is_some()).await;
+    assert!(back.1.lock().unwrap().is_none(), "экран Mac на телефоне продолжается");
+    assert!(pc.node.desk_frame(tab.id(), key, 7));
+    wait(|| back.0.lock().unwrap().len() == 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reopened_screen_ignores_the_end_of_the_previous_one() {
+    let (pc, tab) = (TestNode::new("Mac"), TestNode::new("Телефон"));
+    pair(&pc, &tab).await;
+    let key = vec![0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x65, 2];
+    assert!(!tab.node.desk_frame(pc.id(), key.clone(), 1), "экран не просили — кадры не уходят");
+    let asked = |n: usize| tab.log.0.lock().unwrap().iter().filter(|(_, e)| matches!(e, Event::DeskRequest { .. })).count() == n;
+    for n in 1..=5 {
+        let sink = Arc::new(Frames::default());
+        assert!(pc.node.screen_start(tab.id(), 1600, 1600, 60, 8000, sink.clone()));
+        wait(|| asked(n)).await;
+        assert!(tab.node.desk_frame(pc.id(), key.clone(), n as u64));
+        wait(|| sink.0.lock().unwrap().len() == 1).await;
+        assert!(sink.1.lock().unwrap().is_none());
+        pc.node.desk_stop(tab.id());
+    }
+    wait(|| tab.log.0.lock().unwrap().iter().filter(|(_, e)| matches!(e, Event::DeskStopped)).count() == 5).await;
+    assert!(!tab.node.desk_frame(pc.id(), key, 9));
+}

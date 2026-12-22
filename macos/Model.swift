@@ -18,7 +18,7 @@ let secretTypes: Set<String> = ["org.nspasteboard.ConcealedType", "org.nspastebo
 struct Device: Identifiable, Equatable {
     var id = "", name = "", model = "", addr = "", folder = ""
     var connected = false, paired = false, favorite = false, autoclip = false
-    var shelf = false, scan = false, presence = false, active = false, charging = false, audio = false
+    var shelf = false, scan = false, presence = false, active = false, charging = false, audio = false, screen = false
     var battery = -1, rtt = 0, files = 0, remoteFiles = 0
     init(_ o: Object) {
         id = o["id"] as? String ?? ""; name = o["name"] as? String ?? ""; model = o["model"] as? String ?? ""
@@ -29,6 +29,7 @@ struct Device: Identifiable, Equatable {
         presence = o["presence"] as? Bool ?? false; active = o["active"] as? Bool ?? false
         charging = o["charging"] as? Bool ?? false
         audio = o["audio"] as? Bool ?? false
+        screen = o["screen"] as? Bool ?? false
         battery = o["battery"] as? Int ?? -1; rtt = o["rtt_ms"] as? Int ?? 0
         files = o["files"] as? Int ?? 0; remoteFiles = o["remote_files"] as? Int ?? 0
     }
@@ -91,7 +92,22 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     @Published var photosVersion = 0
     /// Экраны устройств (scrcpy), которые открываются или открыты.
     @Published var screens: [String: ScreenState] = [:]
-    lazy var screen = Screens(changed: { [weak self] in self?.screens = $0 },
+    /// Экран по соединению «Мостика» (mostik/14, без отладки) и окна scrcpy (отладка) — в одном списке screens.
+    private var adbScreens: [String: ScreenState] = [:] { didSet { mergeScreens() } }
+    private var phoneScreens: [String: ScreenState] = [:] { didSet { mergeScreens() } }
+    private func mergeScreens() { screens = adbScreens.merging(phoneScreens) { _, phone in phone } }
+    lazy var phoneScreen = PhoneScreens(send: { [weak self] in self?.sendWith($0, $1, "", $2) },
+                                        paste: { [weak self] in _ = self?.clipboard($0, quiet: true) },
+                                        changed: { [weak self] in self?.phoneScreens = $0 },
+                                        notify: { [weak self] in self?.notify($0, $1) })
+    /// Открыть или показать экран: без отладки, если устройство умеет; иначе scrcpy.
+    func openScreen(_ d: Device) {
+        if adbScreens[d.id] == nil && (d.screen || phoneScreen.has(d.id)) { phoneScreen.open(d) } else { screen.open(d) }
+    }
+    func closeScreen(_ id: String) {
+        if phoneScreen.has(id) { phoneScreen.close(id) } else { screen.close(id) }
+    }
+    lazy var screen = Screens(changed: { [weak self] in self?.adbScreens = $0 },
                               notify: { [weak self] in self?.notify($0, $1) })
     /// Удобства Mac: горячие клавиши, заряд в строке меню, предупреждение о низком заряде, автозапуск.
     @Published var hotkeysOn: Bool { didSet { UserDefaults.standard.set(hotkeysOn, forKey: "hotkeysOn") } }
@@ -150,7 +166,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         // Открыт экран устройства, второй экран или мышь на нём — оно рядом, даже если связь моргнула.
         a.busy = { [weak self] id in
             guard let self = self else { return false }
-            return self.screens[id] != nil || self.desks[id] != nil || self.edgeActive == id
+            return self.screens[id] != nil || self.desks[id] != nil || self.edgeActive == id || self.edgeHostedBy == id
         }
         return a
     }()
@@ -206,6 +222,17 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         e.access = { [weak self] ok in if self?.edgeDenied == ok { self?.edgeDenied = !ok } }
         return e
     }()
+    /// Компьютеры, которым разрешено управлять этим Mac своей мышью и клавиатурой, и кто управляет сейчас.
+    @Published var edgeAccept: Set<String> { didSet { save("edgeAccept", Array(edgeAccept)); edgeHost.recheck() } }
+    @Published var edgeHostedBy: String?
+    lazy var edgeHost = EdgeHost(send: { [weak self] in self?.send("edge", $0, $1) },
+                                 permitted: { [weak self] fp in
+        guard let self = self, self.edgeAccept.contains(fp), self.device(fp).map({ $0.paired && $0.connected }) == true,
+              self.edgeActive == nil, !AwayLock.screenLocked else { return false }
+        let trusted = AXIsProcessTrusted()
+        if self.edgeDenied == trusted { self.edgeDenied = !trusted }
+        return trusted
+    }, changed: { [weak self] in self?.edgeHostedBy = $0 })
     /// Перехват мыши не дали (нет «Универсального доступа»): курсор за край не уйдёт.
     @Published var edgeDenied = false
     /// Разрешения macOS для окна настроек: универсальный доступ, запись экрана, полный доступ к диску.
@@ -261,6 +288,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     override init() {
         let d = UserDefaults.standard
         handoffOff = Set(d.stringArray(forKey: "handoffOff") ?? [])
+        edgeAccept = Set(d.stringArray(forKey: "edgeAccept") ?? [])
         edgeSides = d.dictionary(forKey: "edgeSides") as? [String: String] ?? [:]
         edgeOn = d.object(forKey: "edgeOn") as? Bool ?? true
         continueOn = d.object(forKey: "continueOn") as? Bool ?? true
@@ -296,6 +324,8 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         // Служба упала — запись в трубу не должна убивать приложение сигналом.
         signal(SIGPIPE, SIG_IGN)
         _ = desk
+        // Кадры экрана придут в потоке чтения: ленивое поле создаём заранее, на главном.
+        _ = phoneScreen
         browser.start()
         worker.executableURL = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("mostik-host")
         worker.arguments = [Host.current().localizedName ?? "Mac"]
@@ -306,6 +336,8 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
                 guard let self = self, !self.stopping else { return }
                 // Курсор не должен остаться спрятанным на устройстве.
                 self.edges.stop()
+                self.phoneScreen.closeAll()
+                self.edgeHost.stop()
                 self.sound.stop(tell: false)
                 alert("Служба Мостика остановилась. Проверьте доступ к сети и порты 47820–47822.")
                 self.onQuit?()
@@ -321,18 +353,13 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         _ = focus
         cont.setEnabled(continueOn)
         DispatchQueue.global(qos: .userInitiated).async {
-            var buffer = Data()
+            var stream = HostStream()
             while true {
                 let chunk = self.output.fileHandleForReading.availableData
                 if chunk.isEmpty { break }
-                buffer.append(chunk)
-                while let i = buffer.firstIndex(of: 10) {
-                    let line = buffer.prefix(upTo: i)
-                    if let message = (try? JSONSerialization.jsonObject(with: Data(line))) as? Object, !self.deskInput(message) {
-                        DispatchQueue.main.async { self.receive(message) }
-                    }
-                    buffer.removeSubrange(...i)
-                }
+                stream.feed(chunk, line: { message in
+                    if !self.deskInput(message) { DispatchQueue.main.async { self.receive(message) } }
+                }, frame: { fp, session, data in self.phoneScreen.frame(fp, session, data) })
             }
         }
         // У macOS нет события «буфер изменился»: сверяем счётчик изменений, это дёшево.
@@ -341,6 +368,8 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     }
     func stop() {
         stopping = true
+        phoneScreen.closeAll()
+        edgeHost.stop()
         desk.stopAll()
         edges.stop()
         browser.stop()
@@ -421,7 +450,11 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
             return
         }
         if let n = e["notif"] as? Object { phoneNotif(n, source, name); return }
-        if let packet = e["edge"] as? String { edges.reply(source, packet); return }
+        if let reason = e["screen_end"] as? String { phoneScreen.ended(source, e["session"] as? Int ?? 0, reason); return }
+        if let packet = e["edge"] as? String {
+            if !edgeHost.receive(source, packet) { edges.reply(source, packet) }
+            return
+        }
         if let media = e["media"] as? Object { nowPlaying.update(device: source, media); return }
         if let call = e["call"] as? Object { phoneCall(source, name, call); return }
         if let on = e["dnd"] as? Bool { focus.remote(source, on); return }
@@ -466,6 +499,11 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     func receiveState(_ s: Object) {
         hostReady = true
         devices = (s["devices"] as? [Object] ?? []).map(Device.init)
+        if s["devices"] is [Object] {
+            // Забыли компьютер — забываем и разрешение управлять Mac: после нового сопряжения его дают заново.
+            let keep = edgeAccept.intersection(devices.filter(\.paired).map(\.id))
+            if keep != edgeAccept { edgeAccept = keep }
+        }
         searching = s["searching"] as? Bool ?? false
         downloadDir = s["download_dir"] as? String ?? downloadDir
         let online = Set(devices.filter(\.connected).map(\.id))
@@ -887,6 +925,7 @@ extension Model {
     func updateEdges() {
         guard worker.isRunning else { return }
         edges.update(devices: devices, sides: edgeSides, enabled: edgeOn)
+        edgeHost.recheck()
     }
 
     func edgeSide(_ fp: String) -> EdgeSide? {

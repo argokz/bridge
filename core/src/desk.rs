@@ -12,6 +12,8 @@ use tokio::sync::mpsc;
 use crate::node::Inner;
 
 pub const STREAM_VIDEO: u8 = 1;
+/// DeskStart.mode: экран самого устройства (просит компьютер, mostik/14); 0 и 1 просит планшет у компьютера.
+pub const MODE_DEVICE: u8 = 2;
 /// Наибольший кадр (4К I-кадр с запасом).
 const MAX_FRAME: usize = 8 << 20;
 /// Очередь отправки: больше — растёт задержка, меньше — лишние пропуски.
@@ -30,16 +32,38 @@ pub(crate) struct DeskState {
     out: Option<mpsc::Sender<(Vec<u8>, u64)>>,
     /// ПК: пропускаем кадры до опорного (после перегрузки или в начале потока).
     waiting_key: bool,
+    /// Сосед просил показать экран и ещё смотрит. Нет — кадры не уходят: поток, открытый прежним показом
+    /// уже после его конца, достался бы следующему.
+    wanted: bool,
+    /// Номер просьбы зрителя: конец прежнего видеопотока не должен закрыть новый показ.
+    generation: u64,
     /// Планшет: получатель кадров.
     pub sink: Option<Arc<dyn VideoSink>>,
 }
 
 impl DeskState {
-    pub fn on_disconnect(&mut self) {
+    /// Соединение пропало или заменено новым. true — отсюда показывали экран: хосту пора остановить показ.
+    pub fn on_disconnect(&mut self) -> bool {
         self.out = None;
+        self.generation += 1;
         if let Some(s) = self.sink.take() {
             s.on_end("Соединение прервано".into());
         }
+        std::mem::take(&mut self.wanted)
+    }
+    /// Сосед просит показ (true) или закончил смотреть (false).
+    pub fn want(&mut self, on: bool) {
+        self.out = None;
+        self.wanted = on;
+    }
+    /// Зритель: новый получатель кадров или никакого.
+    pub fn watch(&mut self, sink: Option<Arc<dyn VideoSink>>) {
+        self.generation += 1;
+        self.sink = sink;
+    }
+    /// Кадры отбрасываются до опорного: кодировщику пора его сделать (экран стоит — сам он не появится).
+    pub fn needs_key(&self) -> bool {
+        self.wanted && self.out.is_some() && self.waiting_key
     }
 }
 
@@ -60,7 +84,7 @@ pub fn is_keyframe(au: &[u8]) -> bool {
     false
 }
 
-/// ПК: отдать кадр. false — нет соединения.
+/// ПК: отдать кадр. false — нет соединения или экран больше не смотрят.
 pub(crate) fn push_frame(inner: &Arc<Inner>, data: Vec<u8>, pts_us: u64) -> bool {
     if data.is_empty() || data.len() > MAX_FRAME {
         return true;
@@ -71,6 +95,9 @@ pub(crate) fn push_frame(inner: &Arc<Inner>, data: Vec<u8>, pts_us: u64) -> bool
         st.desk.out = None;
         return false;
     };
+    if !st.desk.wanted {
+        return false;
+    }
     if st.desk.out.as_ref().is_none_or(|tx| tx.is_closed()) {
         let (tx, rx) = mpsc::channel(QUEUE);
         st.desk.out = Some(tx);
@@ -96,7 +123,7 @@ pub(crate) fn push_frame(inner: &Arc<Inner>, data: Vec<u8>, pts_us: u64) -> bool
 
 /// ПК: закрыть видеопоток (сеанс окончен).
 pub(crate) fn close(inner: &Inner) {
-    inner.st.lock().unwrap().desk.out = None;
+    inner.st.lock().unwrap().desk.want(false);
 }
 
 async fn write_video(conn: quinn::Connection, mut rx: mpsc::Receiver<(Vec<u8>, u64)>) -> Result<()> {
@@ -117,6 +144,7 @@ async fn write_video(conn: quinn::Connection, mut rx: mpsc::Receiver<(Vec<u8>, u
 
 /// Планшет: читать видеопоток и отдавать кадры получателю.
 pub(crate) async fn recv_video(inner: Arc<Inner>, mut r: quinn::RecvStream) -> Result<()> {
+    let generation = inner.st.lock().unwrap().desk.generation;
     let mut hdr = [0u8; 12];
     loop {
         match r.read_exact(&mut hdr).await {
@@ -131,13 +159,20 @@ pub(crate) async fn recv_video(inner: Arc<Inner>, mut r: quinn::RecvStream) -> R
         }
         let mut data = vec![0u8; len];
         r.read_exact(&mut data).await?;
-        let sink = inner.st.lock().unwrap().desk.sink.clone();
+        let sink = {
+            let st = inner.st.lock().unwrap();
+            st.desk.sink.clone().filter(|_| st.desk.generation == generation)
+        };
         match sink {
             Some(s) => s.on_frame(data, pts),
-            None => break,
+            None => return Ok(()),
         }
     }
-    if let Some(s) = inner.st.lock().unwrap().desk.sink.take() {
+    let sink = {
+        let mut st = inner.st.lock().unwrap();
+        if st.desk.generation == generation { st.desk.sink.take() } else { None }
+    };
+    if let Some(s) = sink {
         s.on_end("Показ экрана завершён".into());
     }
     Ok(())

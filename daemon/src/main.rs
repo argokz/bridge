@@ -40,6 +40,8 @@ struct Desk {
     handoff_off: std::collections::BTreeSet<String>,
     edges: HashMap<String, String>,
     edge_input: bool,
+    /// Компьютеры, которым разрешено управлять этим ПК своей мышью и клавиатурой.
+    edge_accept: std::collections::BTreeSet<String>,
     /// Папки ПК, открытые устройствам (доступ включается для каждого отдельно).
     shared_folders: Vec<mostik_core::SharedFolder>,
     /// ключ уведомления телефона → (id на рабочем столе, хеш содержимого)
@@ -85,6 +87,8 @@ struct App {
     cont: Arc<Mutex<Option<PathBuf>>>,
     /// «Звук ПК на устройстве»: идущий сеанс.
     audio: tokio::sync::Mutex<Option<audio::Session>>,
+    /// Имя mostik-edges на шине: ему, а не всем, идут клавиши соседнего компьютера.
+    edge_helper: Mutex<Option<zbus::names::OwnedUniqueName>>,
 }
 
 struct Fwd(mpsc::Sender<(String, Event)>);
@@ -101,6 +105,30 @@ impl Events for Fwd {
 
 struct Daemon {
     app: Arc<App>,
+}
+
+/// Пакет общей мыши соседу: туда, где он стоит у края, или тому, кто управляет этим ПК.
+fn send_edge(app: &App, id: String, packet: String) -> bool {
+    let d = app.d.lock().unwrap();
+    let ours = d.edge_input && d.edges.values().any(|fp| fp == &id);
+    // Отказ («off») можно ответить любому: сосед перестанет ждать.
+    (ours || d.edge_accept.contains(&id) || packet.starts_with("off ")) && app.node.send_edge(id, packet)
+}
+
+/// Канал mostik-edges. spawn = false: вызовы выполняются строго по порядку — отпускание клавиши не обгонит нажатие.
+struct EdgeLink {
+    app: Arc<App>,
+}
+
+#[zbus::interface(name = "dev.mostik.Edge1", spawn = false)]
+impl EdgeLink {
+    /// mostik-edges запустился: команды соседних компьютеров — ему.
+    async fn register(&self, #[zbus(header)] h: zbus::message::Header<'_>) {
+        *self.app.edge_helper.lock().unwrap() = h.sender().map(|s| s.to_owned().into());
+    }
+    async fn send(&self, id: String, packet: String) -> bool {
+        send_edge(&self.app, id, packet)
+    }
 }
 
 #[zbus::interface(name = "dev.mostik.Daemon1")]
@@ -209,8 +237,21 @@ impl Daemon {
         true
     }
     async fn edge_send(&self, id: String, packet: String) -> bool {
-        let d = self.app.d.lock().unwrap();
-        d.edge_input && d.edges.values().any(|fp| fp == &id) && self.app.node.send_edge(id, packet)
+        send_edge(&self.app, id, packet)
+    }
+    /// Разрешить соседнему компьютеру управлять этим ПК (общая мышь и клавиатура в обратную сторону).
+    async fn accept_input(&self, id: String, on: bool) -> bool {
+        {
+            let mut d = self.app.d.lock().unwrap();
+            if on && !d.state.devices.iter().any(|x| x.paired && x.id == id) { return false; }
+            let changed = if on { d.edge_accept.insert(id.clone()) } else { d.edge_accept.remove(&id) };
+            if changed && !save_desktop(&d) {
+                if on { d.edge_accept.remove(&id); } else { d.edge_accept.insert(id); }
+                return false;
+            }
+        }
+        emit_state(&self.app).await;
+        true
     }
     #[zbus(signal)]
     async fn edge_reply(emitter: &SignalEmitter<'_>, id: &str, packet: &str) -> zbus::Result<()>;
@@ -355,7 +396,7 @@ fn state_json(app: &App) -> Value {
         "cameras": d.screens.iter().filter(|(k, p)| k.starts_with("camera:") && alive(**p)).map(|(k, _)| &k[7..]).collect::<Vec<_>>(),
         "camera_ready": screen::camera_sink().is_some(),
         "desk_rects": d.desk_rects.iter().map(|r| [r.0, r.1, r.2, r.3]).collect::<Vec<_>>(),
-        "edges": d.edges, "edge_input": d.edge_input, "shared_folders": d.shared_folders,
+        "edges": d.edges, "edge_input": d.edge_input, "edge_accept": d.edge_accept, "shared_folders": d.shared_folders,
         "handoff_off": d.handoff_off.iter().collect::<Vec<_>>(),
         "audio": d.audio,
         "albums": d.albums,
@@ -431,10 +472,14 @@ async fn notify_image(
 
 async fn on_event(app: &Arc<App>, source: String, e: Event) {
     if let Event::Edge { packet } = &e {
-        if packet.starts_with("ready ") || packet.starts_with("off ") {
-            if let Ok(em) = SignalEmitter::new(&app.dbus, PATH) {
-                let _ = Daemon::edge_reply(&em, &source, packet).await;
+        let reply = packet.starts_with("ready ") || packet.starts_with("off ");
+        if let Ok(mut em) = SignalEmitter::new(&app.dbus, PATH) {
+            if !reply {
+                // Команды соседнего компьютера — это нажатые клавиши: только своему mostik-edges, а не всей шине.
+                let Some(helper) = app.edge_helper.lock().unwrap().clone() else { return };
+                em = em.set_destination(helper.into());
             }
+            let _ = Daemon::edge_reply(&em, &source, packet).await;
         }
         return;
     }
@@ -522,6 +567,12 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
                 });
                 let before = d.edges.len();
                 d.edges.retain(|_, id| state.devices.iter().any(|x| x.paired && x.id == *id));
+                // Забыли устройство — забываем и разрешение: после нового сопряжения его дают заново.
+                let accepted = d.edge_accept.len();
+                d.edge_accept.retain(|id| state.devices.iter().any(|x| x.paired && x.id == *id));
+                if accepted != d.edge_accept.len() {
+                    save_desktop(&d);
+                }
                 if before != d.edges.len() {
                     d.edge_input = false;
                     save_desktop(&d);
@@ -1271,6 +1322,7 @@ async fn main() -> Result<()> {
             state: node.state(),
             handoff_off: load_desktop_set("handoff_off"),
             pc_notif_off: load_desktop_set("pc_notif_off"),
+            edge_accept: load_desktop_set("edge_accept"),
             pc_active: true,
             shared_folders: load_shared_folders(&home),
             albums: xdg_dir(&home, "XDG_PICTURES_DIR", "Pictures").join("Мостик"),
@@ -1280,6 +1332,7 @@ async fn main() -> Result<()> {
                 .is_some_and(|v| v["edge_input"] == true),
             ..Default::default()
         }),
+        edge_helper: Mutex::new(None),
         shares: tokio::sync::Mutex::new(HashMap::new()),
         dav: dav_token()
             .and_then(|t| mostik_core::dav::start(node.clone(), DAV_PORT, t))
@@ -1299,6 +1352,7 @@ async fn main() -> Result<()> {
     dbus.object_server()
         .at(PATH, Daemon { app: app.clone() })
         .await?;
+    dbus.object_server().at(PATH, EdgeLink { app: app.clone() }).await?;
     let a = app.clone();
     tokio::spawn(async move {
         if let Err(e) = desktop_events(a).await {
@@ -1667,7 +1721,7 @@ fn load_shared_folders(home: &Path) -> Vec<mostik_core::SharedFolder> {
 }
 
 fn save_desktop(d: &Desk) -> bool {
-    let v = json!({ "handoff_off": d.handoff_off, "pc_notif_off": d.pc_notif_off, "edges": d.edges, "edge_input":d.edge_input, "shared_folders": d.shared_folders });
+    let v = json!({ "handoff_off": d.handoff_off, "pc_notif_off": d.pc_notif_off, "edges": d.edges, "edge_input":d.edge_input, "edge_accept": d.edge_accept, "shared_folders": d.shared_folders });
     let tmp = desktop_path().with_extension("tmp");
     std::fs::write(&tmp, v.to_string()).and_then(|_| std::fs::rename(&tmp, desktop_path())).is_ok()
 }

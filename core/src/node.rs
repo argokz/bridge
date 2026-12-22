@@ -167,6 +167,8 @@ pub(crate) struct Peer {
     pub presence: bool,
     /// Сосед понимает музыку, звонки и «Не беспокоить» (протокол mostik/13).
     pub phone: bool,
+    /// Сосед умеет показать свой экран (протокол mostik/14).
+    pub screen: bool,
     /// За соседом сейчас работают.
     active: bool,
     /// Доступ к файлам соседа, который он дал нам.
@@ -412,6 +414,7 @@ impl Hub {
                 audio: p.is_some_and(|p| p.audio),
                 scan: p.is_some_and(|p| p.scan),
                 presence: p.is_some_and(|p| p.presence),
+                screen: p.is_some_and(|p| p.screen),
                 active: p.is_some_and(|p| p.active),
                 shelf: p.is_some_and(|p| p.shelf),
                 battery: p.map_or(-1, |p| p.battery),
@@ -1092,17 +1095,23 @@ impl Node {
     #[allow(clippy::too_many_arguments)]
     pub fn desk_start(&self, fp: String, mode: u8, width: u32, height: u32, fps: u32, kbps: u32, sink: Arc<dyn crate::desk::VideoSink>) -> bool {
         let Some(l) = self.h.link(&fp) else { return false };
-        l.st.lock().unwrap().desk.sink = Some(sink);
+        l.st.lock().unwrap().desk.watch(Some(sink));
         if l.send(Msg::DeskStart { mode, width, height, fps, kbps }) {
             true
         } else {
-            l.st.lock().unwrap().desk.sink = None;
+            l.st.lock().unwrap().desk.watch(None);
             false
         }
     }
+    /// Компьютер: попросить устройство показать свой экран (mostik/14). Оно спросит пользователя; кадры придут
+    /// в `sink`, отказ или конец показа — в on_end. Ввод — desk_touch и desk_key, закончить — desk_stop.
+    pub fn screen_start(&self, fp: String, width: u32, height: u32, fps: u32, kbps: u32, sink: Arc<dyn crate::desk::VideoSink>) -> bool {
+        let can = self.h.link(&fp).is_some_and(|l| l.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.screen));
+        can && self.desk_start(fp, crate::desk::MODE_DEVICE, width, height, fps, kbps, sink)
+    }
     pub fn desk_stop(&self, fp: String) {
         if let Some(l) = self.h.link(&fp) {
-            l.st.lock().unwrap().desk.sink = None;
+            l.st.lock().unwrap().desk.watch(None);
             l.send(Msg::DeskStop);
         }
     }
@@ -1142,6 +1151,10 @@ impl Node {
     /// Кнопка мыши: 0 — левая, 1 — правая, 2 — средняя.
     pub fn desk_button(&self, fp: String, button: u8, down: bool) -> bool {
         self.send(&fp, Msg::DeskButton { button, down })
+    }
+    /// Сеть отстала, и кадры ждут опорного: кодировщику нужно сделать его сейчас.
+    pub fn desk_needs_key(&self, fp: String) -> bool {
+        self.h.link(&fp).is_some_and(|l| l.st.lock().unwrap().desk.needs_key())
     }
     /// ПК: кадр H.264 (Annex-B, один кадр) для устройства. false — устройство не на связи.
     pub fn desk_frame(&self, fp: String, data: Vec<u8>, pts_us: u64) -> bool {
@@ -1612,7 +1625,7 @@ async fn session(
     }
     let cid = h.ids.fetch_add(1, Ordering::Relaxed);
     let (tx, mut rx) = mpsc::channel::<Msg>(128);
-    let (l, audio_ended) = {
+    let (l, audio_ended, desk_ended) = {
         let mut g = h.registry.lock().unwrap();
         ensure!(pair || g.links.contains_key(&fp), "Устройство отвязано");
         if let Some(old) = g.book.records.get(&fp) {
@@ -1641,25 +1654,26 @@ async fn session(
             .or_insert_with(|| Inner::new(&h, &rec, dir))
             .clone();
         let mut st = l.st.lock().unwrap();
-        let mut audio_ended = false;
+        let (mut audio_ended, mut desk_ended) = (false, false);
         if let Some(old) = st.peer.take() {
             old.conn.close(0u32.into(), b"replaced");
             st.files.on_disconnect();
-            st.desk.on_disconnect();
+            desk_ended = st.desk.on_disconnect();
             audio_ended = st.audio.on_disconnect();
         }
         let negotiated = c.handshake_data()
             .and_then(|v| v.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
         let protocol = negotiated.as_ref().and_then(|d| d.protocol.as_deref());
         st.peer = Some(Peer {
-            shelf: matches!(protocol, Some(tls::SHELF | tls::EDGE | tls::FILES | tls::CONTINUE | tls::AUDIO | tls::SCAN | tls::PRESENCE | tls::PHONE)),
-            edge: matches!(protocol, Some(tls::EDGE | tls::FILES | tls::CONTINUE | tls::AUDIO | tls::SCAN | tls::PRESENCE | tls::PHONE)),
-            files: matches!(protocol, Some(tls::FILES | tls::CONTINUE | tls::AUDIO | tls::SCAN | tls::PRESENCE | tls::PHONE)),
-            cont: matches!(protocol, Some(tls::CONTINUE | tls::AUDIO | tls::SCAN | tls::PRESENCE | tls::PHONE)),
-            audio: matches!(protocol, Some(tls::AUDIO | tls::SCAN | tls::PRESENCE | tls::PHONE)),
-            scan: matches!(protocol, Some(tls::SCAN | tls::PRESENCE | tls::PHONE)),
-            presence: matches!(protocol, Some(tls::PRESENCE | tls::PHONE)),
-            phone: protocol == Some(tls::PHONE),
+            shelf: matches!(protocol, Some(tls::SHELF | tls::EDGE | tls::FILES | tls::CONTINUE | tls::AUDIO | tls::SCAN | tls::PRESENCE | tls::PHONE | tls::SCREEN)),
+            edge: matches!(protocol, Some(tls::EDGE | tls::FILES | tls::CONTINUE | tls::AUDIO | tls::SCAN | tls::PRESENCE | tls::PHONE | tls::SCREEN)),
+            files: matches!(protocol, Some(tls::FILES | tls::CONTINUE | tls::AUDIO | tls::SCAN | tls::PRESENCE | tls::PHONE | tls::SCREEN)),
+            cont: matches!(protocol, Some(tls::CONTINUE | tls::AUDIO | tls::SCAN | tls::PRESENCE | tls::PHONE | tls::SCREEN)),
+            audio: matches!(protocol, Some(tls::AUDIO | tls::SCAN | tls::PRESENCE | tls::PHONE | tls::SCREEN)),
+            scan: matches!(protocol, Some(tls::SCAN | tls::PRESENCE | tls::PHONE | tls::SCREEN)),
+            presence: matches!(protocol, Some(tls::PRESENCE | tls::PHONE | tls::SCREEN)),
+            phone: matches!(protocol, Some(tls::PHONE | tls::SCREEN)),
+            screen: protocol == Some(tls::SCREEN),
             active: false,
             remote_files: 0,
             conn_id: cid,
@@ -1670,11 +1684,15 @@ async fn session(
         });
         drop(st);
         g.found.remove(&fp);
-        (l, audio_ended)
+        (l, audio_ended, desk_ended)
     };
     // Старое соединение слало звук: хосту пора вернуть его на свои колонки.
     if audio_ended {
         l.emit(Event::AudioStopped);
+    }
+    // Старое соединение смотрело экран: по новому его никто не просил.
+    if desk_ended {
+        l.emit(Event::DeskStopped);
     }
     let wc = c.clone();
     let writer = tokio::spawn(async move {
@@ -1754,9 +1772,13 @@ async fn session(
         if st.peer.as_ref().is_some_and(|p| p.conn_id == cid) {
             st.peer = None;
             st.files.on_disconnect();
-            st.desk.on_disconnect();
-            if st.audio.on_disconnect() {
-                drop(st);
+            let desk = st.desk.on_disconnect();
+            let audio = st.audio.on_disconnect();
+            drop(st);
+            if desk {
+                l.emit(Event::DeskStopped);
+            }
+            if audio {
                 l.emit(Event::AudioStopped);
             }
         }
@@ -1874,13 +1896,16 @@ fn dispatch(h: &Hub, l: &Arc<Inner>, cid: u64, m: Msg) {
             *h.clip_seen.lock().unwrap() = clip_hash(&text);
             l.emit(Event::Clip { text })
         }
-        Msg::DeskStart { mode, width, height, fps, kbps } => l.emit(Event::DeskRequest {
-            mode,
-            width: width.clamp(320, 7680),
-            height: height.clamp(240, 4320),
-            fps: fps.clamp(10, 120),
-            kbps: kbps.clamp(1000, 80000),
-        }),
+        Msg::DeskStart { mode, width, height, fps, kbps } => {
+            l.st.lock().unwrap().desk.want(true);
+            l.emit(Event::DeskRequest {
+                mode,
+                width: width.clamp(320, 7680),
+                height: height.clamp(240, 4320),
+                fps: fps.clamp(10, 120),
+                kbps: kbps.clamp(1000, 80000),
+            })
+        }
         Msg::DeskPointer { dx, dy } if dx.is_finite() && dy.is_finite() => l.emit(Event::DeskPointer {
             dx: dx.clamp(-2000.0, 2000.0),
             dy: dy.clamp(-2000.0, 2000.0),
@@ -1905,7 +1930,8 @@ fn dispatch(h: &Hub, l: &Arc<Inner>, cid: u64, m: Msg) {
             l.emit(Event::DeskStopped)
         }
         Msg::DeskEnded { reason } => {
-            if let Some(s) = l.st.lock().unwrap().desk.sink.take() {
+            let sink = l.st.lock().unwrap().desk.sink.take();
+            if let Some(s) = sink {
                 s.on_end(reason)
             }
         }

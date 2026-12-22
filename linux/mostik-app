@@ -165,7 +165,7 @@ class Window(Adw.ApplicationWindow):
             self.pair_dialog(p)
         sig = json.dumps([
             [(x["id"], x["name"], x["paired"], x["connected"], x.get("autoclip"), x.get("favorite"), x.get("folder"), x.get("remote_files"), x.get("files"), x.get("audio"), x.get("scan"), x.get("presence"), x.get("active")) for x in s["devices"]],
-            s.get("edges"), s.get("edge_input"), s.get("shared_folders"), s.get("audio"), s.get("cameras", []), s.get("handoff_off", []), s.get("pc_notif_off", []), s.get("folder"), bool(s["transfers"]),
+            s.get("edges"), s.get("edge_input"), s.get("edge_accept"), s.get("shared_folders"), s.get("audio"), s.get("cameras", []), s.get("handoff_off", []), s.get("pc_notif_off", []), s.get("folder"), bool(s["transfers"]),
         ])
         if sig != self.signature:
             names_changed = self.signature is None or json.loads(sig)[0] != json.loads(self.signature)[0]
@@ -529,10 +529,18 @@ class Window(Adw.ApplicationWindow):
             draggable(pick, fp)
             group.add(pick)
         sw = Adw.SwitchRow(title="Общая мышь и клавиатура",
-            subtitle="Проведите мышью за край. Для возврата двигайтесь обратно или нажмите Esc. Перетащите файл на цветную полосу и отпустите.",
+            subtitle="Проведите мышью за край. Для возврата двигайтесь обратно или нажмите Esc (на другом компьютере — Ctrl+Alt+Esc; Ctrl там — это ⌘ на Mac). Перетащите файл на цветную полосу и отпустите.",
             active=s.get("edge_input", False), sensitive=bool(edges))
         sw.connect("notify::active", lambda w, _: self.d.call("EnableEdges", "b", w.get_active()))
         group.add(sw)
+        for fp, dev in peers.items():
+            if dev.get("model") not in ("Linux", "macOS"):
+                continue
+            allow = Adw.SwitchRow(title=f"Разрешить «{esc(dev['name'])}» управлять этим ПК",
+                subtitle="Мышь и клавиатура того компьютера перейдут сюда, если этот ПК стоит у края его экрана. GNOME показывает доступ значком на панели.",
+                active=fp in s.get("edge_accept", []))
+            allow.connect("notify::active", lambda w, _, f=fp: self.d.call("AcceptInput", "sb", f, w.get_active()))
+            group.add(allow)
         group.add(Adw.ActionRow(title="Подключение планшета",
             subtitle="Включите «Мостик · управление» в специальных возможностях Android и разрешите этот ПК в Мостике. Переход работает без отладки и восстанавливается после входа в GNOME и разблокировки планшета."))
         return [scheme, group]
