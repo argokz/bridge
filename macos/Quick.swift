@@ -98,6 +98,7 @@ final class Hotkeys {
         Key(id: 1, code: UInt32(kVK_ANSI_C), title: "⌃⌥C — отправить буфер Mac на устройство"),
         Key(id: 2, code: UInt32(kVK_ANSI_V), title: "⌃⌥V — забрать буфер устройства"),
         Key(id: 3, code: UInt32(kVK_ANSI_S), title: "⌃⌥S — отправить выделенное в Finder"),
+        Key(id: 4, code: UInt32(kVK_ANSI_M), title: "⌃⌥M — быстрые действия: поиск по всему, что умеет «Мостик»"),
     ]
     static let signature = OSType(0x4D535448)
     private var refs: [EventHotKeyRef] = []

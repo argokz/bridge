@@ -85,6 +85,8 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
     var subscriptions: Set<AnyCancellable> = []
     lazy var hotkeys = Hotkeys { [weak self] in self?.hotkey($0) }
     var hotkeysStarted = false
+    lazy var quickPanel = QuickPanel(model, QuickActions.Host(show: { [weak self] in self?.show($0) },
+                                                              sendSelection: { [weak self] in self?.sendSelection(to: $0) }))
 
     /// « 52%» у быстрого устройства (⚡ — заряжается); иначе число устройств на связи.
     func barTitle(count: Int, battery: Bool) -> String {
@@ -98,8 +100,7 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
     func quickSend(_ paths: [String]) {
         guard !paths.isEmpty else { return }
         if let d = model.quickTarget {
-            model.sendFiles(d.id, paths)
-            model.notify("Отправляю на «\(d.name)»", paths.count == 1 ? (paths[0] as NSString).lastPathComponent : "Файлов: \(paths.count)")
+            send(paths, to: d.id)
         } else {
             pendingFiles.append(contentsOf: paths)
             chooseTarget()
@@ -130,20 +131,35 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
             model.send("request", d.id)
             model.notify("Буфер «\(d.name)»", "Подтвердите передачу на устройстве — текст появится в буфере Mac")
         case 3:
-            DispatchQueue.global(qos: .userInitiated).async {
-                let paths = finderSelection()
-                DispatchQueue.main.async {
-                    guard let paths = paths else {
-                        self.model.notify("Разрешите «Мостику» управлять Finder",
-                                          "Системные настройки → Конфиденциальность и безопасность → Автоматизация → «Мостик» → Finder")
-                        return
-                    }
-                    if paths.isEmpty { self.model.notify("Мостик", "Выделите файлы в Finder") } else { self.quickSend(paths) }
-                }
-            }
+            sendSelection(to: nil)
+        case 4:
+            quickPanel.toggle()
         default:
             break
         }
+    }
+
+    /// Выделенное в Finder — устройству (из панели) или быстрому получателю (⌃⌥S).
+    func sendSelection(to id: String?) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let paths = finderSelection()
+            DispatchQueue.main.async {
+                guard let paths = paths else {
+                    self.model.notify("Разрешите «Мостику» управлять Finder",
+                                      "Системные настройки → Конфиденциальность и безопасность → Автоматизация → «Мостик» → Finder")
+                    return
+                }
+                if paths.isEmpty { self.model.notify("Мостик", "Выделите файлы в Finder") }
+                else if let id = id { self.send(paths, to: id) }
+                else { self.quickSend(paths) }
+            }
+        }
+    }
+    func send(_ paths: [String], to id: String) {
+        guard let d = model.device(id), d.paired else { return model.notify("Мостик", "Устройство больше не подключено") }
+        model.sendFiles(id, paths)
+        model.notify((d.connected ? "Отправляю на" : "В очереди для") + " «\(d.name)»",
+                     paths.count == 1 ? (paths[0] as NSString).lastPathComponent : "Файлов: \(paths.count)")
     }
 
     func applicationWillTerminate(_ notification: Notification) { model.stop() }
@@ -345,6 +361,12 @@ final class Mostik: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         add(menu, "Открыть Мостик") { [weak self] in self?.show(.devices) }
+        add(menu, "Быстрые действия…") { [weak self] in self?.quickPanel.toggle() }
+        // Только подпись: само сочетание ловит Hotkeys.
+        if model.hotkeysOn && !model.hotkeysBusy.contains(where: { $0.hasPrefix("⌃⌥M") }) {
+            menu.items.last?.keyEquivalent = "m"
+            menu.items.last?.keyEquivalentModifierMask = [.control, .option]
+        }
         menu.addItem(.separator())
         if let o = model.offer {
             add(menu, "Продолжить · \(o.title)") { [weak self] in self?.model.takeOffer() }
