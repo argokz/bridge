@@ -90,6 +90,14 @@ object ScreenShare {
         ScreenService.current?.takeIf { it.request?.id == id }?.sound()
     }
 
+    /** Компьютер выбрал другое качество (mostik/16). Просьба та же, второй раз спрашивать не нужно. */
+    fun quality(id: String, width: Int, height: Int, fps: Int, kbps: Int) {
+        fun Request.with() = copy(width = width, height = height, fps = fps, kbps = kbps)
+        pending?.takeIf { it.id == id }?.let { pending = it.with() }
+        starting?.takeIf { it.id == id }?.let { starting = it.with() }
+        ScreenService.current?.takeIf { it.request?.id == id }?.let { s -> s.request?.let { s.quality(it.with()) } }
+    }
+
     /** Компьютер закрыл окно, передумал или пропал. */
     fun stopped(c: Context, id: String) {
         if (soundFor == id) soundFor = null
@@ -192,6 +200,7 @@ class ScreenService : Service() {
     @Volatile private var codec: MediaCodec? = null
     private var thread: HandlerThread? = null
     private var input: ScreenInput? = null
+    private var turn: ScreenTurn? = null
     private var sound: ScreenSound? = null
     /// Ждём разрешения Android на запись звука.
     var waitsSound = false
@@ -258,6 +267,7 @@ class ScreenService : Service() {
         }, main)
         thread = HandlerThread("mostik-screen", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
         input = ScreenInput(this)
+        turn = ScreenTurn(this)
         restart(r)
         getSystemService(DisplayManager::class.java).registerDisplayListener(rotation, main)
         sound()
@@ -317,6 +327,29 @@ class ScreenService : Service() {
         getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY).getRealMetrics(it)
     }
 
+    fun screenSize() = metrics().let { it.widthPixels to it.heightPixels }
+
+    /** Другое качество в том же показе. Не вышло — остаётся прежнее. */
+    fun quality(r: ScreenShare.Request) {
+        val before = request ?: return
+        if (done || r == before) return
+        val old = codec
+        request = r
+        runCatching { restart(r) }.onFailure {
+            Log.w(LinkService.TAG, "качество экрана", it)
+            if (codec === old) request = before else finish("Кодировщик видео не перезапустился: ${it.message}")
+        }
+    }
+
+    /** Повернуть экран на время показа. */
+    fun turn(to: Int) {
+        val id = request?.id ?: return
+        if (!done) turn?.set(to) { reason -> Core.node?.deskTurnFailed(id, to.toUByte(), reason) }
+    }
+
+    /** Компьютеру запретили управлять: экран возвращается к своей ориентации. */
+    fun turnRevoked() { turn?.revoked() }
+
     /** Экран повернули или сложили: новый размер кадра в том же показе (второй раз спрашивать не нужно). */
     private val rotation = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(id: Int) {}
@@ -332,7 +365,6 @@ class ScreenService : Service() {
 
     private fun restart(r: ScreenShare.Request) {
         val m = metrics()
-        size = m.widthPixels to m.heightPixels
         val c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         val video = c.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).videoCapabilities
         // Вписать экран в запрошенный размер (он — для любой ориентации) с шагом, который понимает кодировщик.
@@ -344,29 +376,47 @@ class ScreenService : Service() {
         while (video != null && !video.isSizeSupported(fit(m.widthPixels, sw), fit(m.heightPixels, sh)) && k > 0.25f) k *= 0.9f
         val w = fit(m.widthPixels, sw)
         val h = fit(m.heightPixels, sh)
+        // Крупный кадр не каждый кодировщик тянет с запрошенной частотой.
+        val top = runCatching { video?.getSupportedFrameRatesFor(w, h)?.upper?.toInt() }.getOrNull() ?: r.fps
+        val fps = minOf(r.fps, maxOf(top, 10))
+        val rate = r.kbps * 1000
         val f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, r.kbps * 1000)
-            setInteger(MediaFormat.KEY_FRAME_RATE, r.fps)
+            setInteger(MediaFormat.KEY_BIT_RATE, video?.bitrateRange?.clamp(rate) ?: rate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            // Экран с частотой 90–120 Гц отдаёт больше кадров, чем просили: лишние — мимо кодировщика.
+            if (Build.VERSION.SDK_INT >= 29) setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
             // Опорный кадр раз в 2 секунды: после перегрузки сети ядро ждёт именно его.
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             // Экран стоит — повторяем кадр, чтобы последний не застрял в декодере.
             setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000)
             setInteger(MediaFormat.KEY_PRIORITY, 0)
         }
-        try {
+        val next = try {
             c.setCallback(Output(r.id, c), Handler(thread!!.looper))
             c.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            c.createInputSurface()
         } catch (e: Exception) {
             c.release()
             throw e
         }
-        val next = c.createInputSurface()
         val old = codec
         val oldSurface = surface
+        val oldSize = size
+        size = m.widthPixels to m.heightPixels
         surface = next
         codec = c
-        c.start()
+        // Два кодировщика сразу тянет не каждое устройство: не запустился — показ продолжает прежний.
+        try {
+            c.start()
+        } catch (e: Exception) {
+            codec = old
+            surface = oldSurface
+            size = oldSize
+            c.release()
+            next.release()
+            throw e
+        }
         val d = display
         if (d == null) {
             // Один экран на показ: Android 14+ не даёт создать второй, при повороте меняем размер этого.
@@ -441,6 +491,8 @@ class ScreenService : Service() {
         closeSound()
         input?.close()
         input = null
+        turn?.close()
+        turn = null
         display?.release()
         display = null
         codec?.let { runCatching { it.stop() }; it.release() }

@@ -198,6 +198,12 @@ pub enum Msg {
     DeskSound { on: bool },
     /// 15: звука к экрану не будет, показ продолжается.
     DeskSoundEnded { reason: String },
+    /// 16: компьютер меняет качество идущего показа экрана устройства (поля — как в DeskStart).
+    DeskQuality { width: u32, height: u32, fps: u32, kbps: u32 },
+    /// 16: повернуть экран устройства на время показа: turn::AUTO, PORTRAIT, LANDSCAPE.
+    DeskTurn { turn: u8 },
+    /// 16: устройство не повернуло экран и вернулось к AUTO.
+    DeskTurnFailed { turn: u8, reason: String },
 }
 
 /// Наибольшая обложка трека.
@@ -211,6 +217,14 @@ pub mod media {
     pub const NEXT: u8 = 3;
     pub const PREVIOUS: u8 = 4;
     pub const SEEK: u8 = 5;
+}
+
+/// Поворот экрана устройства (Msg::DeskTurn).
+pub mod turn {
+    /// Как решит само устройство.
+    pub const AUTO: u8 = 0;
+    pub const PORTRAIT: u8 = 1;
+    pub const LANDSCAPE: u8 = 2;
 }
 
 /// Звонки (Msg::Call и Msg::CallControl).

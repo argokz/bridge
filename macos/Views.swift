@@ -280,6 +280,7 @@ struct DeviceCard: View {
                             : side == nil ? "Поставьте устройство к краю экрана: курсор Mac перейдёт на него за этот край"
                             : m.edgeActive == d.id ? "Сейчас мышь и клавиатура \(pc ? "там" : "на устройстве") · назад — обратно за край или \(pc ? "⌃⌥Esc" : "Esc")"
                             : !m.edgeOn ? "\(side!.title) от Mac · выключено в настройках «Мостика»"
+                            : m.desks[d.id] != nil ? "\(side!.title) от Mac · пока устройство показывает экран Mac, общая мышь на нём выключена"
                             : m.edgeReady.contains(d.id) ? "\(side!.title) от Mac · проведите мышью за край; файлы — бросьте на полосу у края"
                             : m.edgeIssues[d.id] != nil ? "\(side!.title) от Mac · " + EdgeIssue.text(m.edgeIssues[d.id]!, pc: pc)
                             : pc ? "\(side!.title) от Mac · ждём компьютер: разрешите на нём управление с этого Mac"
@@ -311,7 +312,7 @@ struct DeviceCard: View {
                 }
                 if let mode = m.desks[d.id] {
                     Row(icon: "display.2", title: mode == 0 ? "Второй экран Mac" : "Управление Mac",
-                        subtitle: mode == 0 ? "Монитор справа от основного показан на устройстве · перетащите туда окна"
+                        subtitle: mode == 0 ? "Монитор \((m.edgeSide(d.id) ?? .right).ofMain) показан на устройстве · перетащите туда окна"
                             : "Экран Mac показан на устройстве · касания и клавиши идут на Mac") {
                         Button("Закрыть") { m.desk.close(d.id) }
                     }

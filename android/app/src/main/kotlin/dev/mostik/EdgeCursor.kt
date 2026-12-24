@@ -22,7 +22,9 @@ internal val edgePeer = MutableStateFlow<EdgePeer?>(null)
     val c = LocalContext.current
     val peer by edgePeer.collectAsStateWithLifecycle()
     val input by EdgeInput.current.collectAsStateWithLifecycle()
-    Toggle("Общая мышь и клавиатура", "edge:" + d.id, false)
+    Toggle("Общая мышь и клавиатура", "edge:" + d.id, false) {
+        if (!c.allowed(d.id, "edge")) ScreenService.current?.takeIf { it.request?.id == d.id }?.turnRevoked()
+    }
     if (input == null) {
         Muted("Управление без отладки. Служба специальных возможностей выполняет жесты и изменяет текст активного поля. Включайте её только для доверенного ПК. Пароли не поддерживаются.")
         TextButton({ runCatching { c.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }

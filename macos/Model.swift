@@ -18,7 +18,7 @@ let secretTypes: Set<String> = ["org.nspasteboard.ConcealedType", "org.nspastebo
 struct Device: Identifiable, Equatable {
     var id = "", name = "", model = "", addr = "", folder = ""
     var connected = false, paired = false, favorite = false, autoclip = false
-    var shelf = false, scan = false, presence = false, active = false, charging = false, audio = false, screen = false, screenSound = false
+    var shelf = false, scan = false, presence = false, active = false, charging = false, audio = false, screen = false, screenSound = false, screenView = false
     var battery = -1, rtt = 0, files = 0, remoteFiles = 0
     init(_ o: Object) {
         id = o["id"] as? String ?? ""; name = o["name"] as? String ?? ""; model = o["model"] as? String ?? ""
@@ -31,6 +31,7 @@ struct Device: Identifiable, Equatable {
         audio = o["audio"] as? Bool ?? false
         screen = o["screen"] as? Bool ?? false
         screenSound = o["screen_sound"] as? Bool ?? false
+        screenView = o["screen_view"] as? Bool ?? false
         battery = o["battery"] as? Int ?? -1; rtt = o["rtt_ms"] as? Int ?? 0
         files = o["files"] as? Int ?? 0; remoteFiles = o["remote_files"] as? Int ?? 0
     }
@@ -250,7 +251,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     /// «Диагностика»: то, что macOS сообщает не сразу, и установлена ли сборка новее запущенной.
     @Published var diag = DiagState()
     /// Экран Mac на устройствах: устройство → режим (0 — второй экран, 1 — управление Mac).
-    @Published var desks: [String: Int] = [:]
+    @Published var desks: [String: Int] = [:] { didSet { if desks != oldValue { updateEdges() } } }
     lazy var desk = Desks(changed: { [weak self] in self?.desks = $0 },
                           started: { [weak self] in self?.deskStarted($0, $1) },
                           ended: { [weak self] in self?.deskEnded($0, $1, $2) },
@@ -468,6 +469,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         }
         if let n = e["notif"] as? Object { phoneNotif(n, source, name); return }
         if let reason = e["screen_end"] as? String { phoneScreen.ended(source, e["session"] as? Int ?? 0, reason); return }
+        if let reason = e["screen_turn_failed"] as? String { phoneScreen.turnFailed(source, e["turn"] as? Int ?? 0, reason); return }
         if let reason = e["screen_sound_end"] as? String { phoneScreen.soundEnded(source, e["session"] as? Int ?? 0, reason); return }
         if let packet = e["edge"] as? String {
             if !edgeHost.receive(source, packet) { edges.reply(source, packet) }
@@ -924,7 +926,7 @@ extension Model {
             desk.stopped(fp)
         } else if let r = e["desk"] as? Object {
             let n = { (k: String) in (r[k] as? NSNumber)?.intValue ?? 0 }
-            desk.request(fp, DeskRequest(mode: n("mode"), width: n("width"), height: n("height"), fps: n("fps"), kbps: n("kbps")))
+            desk.request(fp, DeskRequest(mode: n("mode"), width: n("width"), height: n("height"), fps: n("fps"), kbps: n("kbps"), side: edgeSide(fp) ?? .right))
         } else {
             return false
         }
@@ -933,7 +935,7 @@ extension Model {
 
     func deskStarted(_ fp: String, _ mode: Int) {
         let what = mode == 0 ? "второй экран" : "управление Mac"
-        let hint = mode == 0 ? "Монитор справа от основного: перетащите туда окна. " : ""
+        let hint = mode == 0 ? "Монитор \((edgeSide(fp) ?? .right).ofMain): перетащите туда окна. " : ""
         notify("\(name(fp)): \(what)", hint + "Закрыть — «Назад» на устройстве или кнопка в окне «Мостика».")
         if !AXIsProcessTrusted() {
             notify("Разрешите управление Mac",
@@ -952,7 +954,8 @@ extension Model {
 extension Model {
     func updateEdges() {
         guard worker.isRunning else { return }
-        edges.update(devices: devices, sides: edgeSides, enabled: edgeOn)
+        // Планшет показывает экран Mac: курсор на нём уже есть, второй (от общей мыши) нажимал бы на тот же показ.
+        edges.update(devices: devices, sides: edgeSides.filter { desks[$0.value] == nil }, enabled: edgeOn)
         edgeHost.recheck()
     }
 

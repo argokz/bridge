@@ -60,6 +60,8 @@ struct Desk {
     screens: HashMap<String, u32>,
     /// Виртуальные мониторы «Второго экрана» (для расширения GNOME: перерисовка при движении курсора).
     desk_rects: Vec<(i32, i32, i32, i32)>,
+    /// Устройства, которые сейчас показывают экран ПК: общая мышь на них выключена (mostik-edges).
+    desk_peers: std::collections::HashSet<String>,
     /// Handoff: что открыто на устройстве (устройство, ссылка, заголовок, когда).
     handoff: Option<(String, String, String, std::time::Instant)>,
     /// Куда сейчас идёт звук ПК (id устройства).
@@ -396,6 +398,7 @@ fn state_json(app: &App) -> Value {
         "cameras": d.screens.iter().filter(|(k, p)| k.starts_with("camera:") && alive(**p)).map(|(k, _)| &k[7..]).collect::<Vec<_>>(),
         "camera_ready": screen::camera_sink().is_some(),
         "desk_rects": d.desk_rects.iter().map(|r| [r.0, r.1, r.2, r.3]).collect::<Vec<_>>(),
+        "desk_peers": d.desk_peers.iter().collect::<Vec<_>>(),
         "edges": d.edges, "edge_input": d.edge_input, "edge_accept": d.edge_accept, "shared_folders": d.shared_folders,
         "handoff_off": d.handoff_off.iter().collect::<Vec<_>>(),
         "audio": d.audio,
@@ -511,8 +514,8 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
         }
         // Звук устройства на ПК пока не играем: ПК только отдаёт свой звук.
         Event::AudioStart { .. } => {}
-        // Звук к экрану просят у телефона, не у ПК.
-        Event::DeskSound { .. } => {}
+        // Звук к экрану, качество и поворот просят у телефона, не у ПК.
+        Event::DeskSound { .. } | Event::DeskQuality { .. } | Event::DeskTurn { .. } | Event::DeskTurnFailed { .. } => {}
         // Сканирует устройство, ПК только просит.
         Event::ScanRequest => {}
         Event::AudioStopped => {
@@ -529,6 +532,7 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
             if let Some(s) = app.shares.lock().await.remove(&source) {
                 s.stop().await;
             }
+            app.d.lock().unwrap().desk_peers.remove(&source);
             refresh_desk_rects(app).await;
         }
         Event::DeskTouch { slot, phase, x, y } => {
@@ -1518,7 +1522,9 @@ async fn share_start(app: Arc<App>, fp: String, mode: u8, width: u32, height: u3
         Ok(s) => {
             let what = if mode == 0 { "второй экран" } else { "управление ПК" };
             log::info!("экран для {name}: {what}, {}×{}", s.width, s.height);
+            app.d.lock().unwrap().desk_peers.insert(fp.clone());
             app.shares.lock().await.insert(fp, s);
+            emit_state(&app).await;
             if mode == 0 {
                 // Монитор появляется чуть позже начала потока.
                 for _ in 0..10 {
@@ -1535,6 +1541,9 @@ async fn share_start(app: Arc<App>, fp: String, mode: u8, width: u32, height: u3
                 "Закрыть — кнопка ✕ на панели устройства.", &[], false).await;
         }
         Err(e) => {
+            if app.d.lock().unwrap().desk_peers.remove(&fp) {
+                emit_state(&app).await;
+            }
             app.node.desk_end(fp, format!("{e:#}"));
             notify(&app, 0, "dialog-warning-symbolic", &format!("{name}: экран не показан"), &format!("{e:#}"), &[], false).await;
         }
@@ -1562,6 +1571,7 @@ async fn share_watch(app: Arc<App>) {
             if let Some(s) = map.remove(&fp) {
                 s.stop().await;
             }
+            app.d.lock().unwrap().desk_peers.remove(&fp);
             if let Some(r) = reason {
                 app.node.desk_end(fp, r);
             }

@@ -171,6 +171,8 @@ pub(crate) struct Peer {
     pub screen: bool,
     /// Сосед шлёт звук вместе со своим экраном (протокол mostik/15).
     pub sound: bool,
+    /// Сосед меняет качество показа и поворачивает экран (протокол mostik/16).
+    pub view: bool,
     /// За соседом сейчас работают.
     active: bool,
     /// Доступ к файлам соседа, который он дал нам.
@@ -418,6 +420,7 @@ impl Hub {
                 presence: p.is_some_and(|p| p.presence),
                 screen: p.is_some_and(|p| p.screen),
                 screen_sound: p.is_some_and(|p| p.sound),
+                screen_view: p.is_some_and(|p| p.view),
                 active: p.is_some_and(|p| p.active),
                 shelf: p.is_some_and(|p| p.shelf),
                 battery: p.map_or(-1, |p| p.battery),
@@ -675,6 +678,15 @@ impl Node {
     }
     fn send(&self, fp: &str, m: Msg) -> bool {
         self.h.link(fp).is_some_and(|l| l.send(m))
+    }
+    /// Просьба к открытому здесь экрану устройства (mostik/16).
+    fn screen_view(&self, fp: &str, m: Msg) -> bool {
+        let Some(l) = self.h.link(fp) else { return false };
+        let can = {
+            let st = l.st.lock().unwrap();
+            st.desk.sink.is_some() && st.peer.as_ref().is_some_and(|p| p.view)
+        };
+        can && l.send(m)
     }
 }
 #[cfg_attr(feature = "ffi", uniffi::export)]
@@ -1141,6 +1153,21 @@ impl Node {
         drop(st);
         if can {
             l.send(Msg::DeskSound { on: false });
+        }
+    }
+    /// Компьютер: другое качество идущего показа, без нового вопроса на устройстве (mostik/16).
+    /// false — экран не открыт или устройство так не умеет.
+    pub fn screen_quality(&self, fp: String, width: u32, height: u32, fps: u32, kbps: u32) -> bool {
+        self.screen_view(&fp, Msg::DeskQuality { width, height, fps, kbps })
+    }
+    /// Компьютер: повернуть экран устройства на время показа (msg::turn::*, mostik/16).
+    pub fn screen_turn(&self, fp: String, turn: u8) -> bool {
+        self.screen_view(&fp, Msg::DeskTurn { turn })
+    }
+    /// Устройство: экран не повернулся.
+    pub fn desk_turn_failed(&self, fp: String, turn: u8, reason: String) {
+        if self.h.link(&fp).is_some_and(|l| l.st.lock().unwrap().desk.watched()) {
+            self.send(&fp, Msg::DeskTurnFailed { turn, reason });
         }
     }
     /// Устройство: пакет звука (10 мс, s16le 48 кГц стерео) к показу экрана. false — звук больше не нужен.
@@ -1721,6 +1748,7 @@ async fn session(
             phone: tls::at_least(protocol, tls::PHONE),
             screen: tls::at_least(protocol, tls::SCREEN),
             sound: tls::at_least(protocol, tls::SOUND),
+            view: tls::at_least(protocol, tls::VIEW),
             active: false,
             remote_files: 0,
             conn_id: cid,
@@ -1990,6 +2018,27 @@ fn dispatch(h: &Hub, l: &Arc<Inner>, cid: u64, m: Msg) {
             };
             if ok {
                 l.emit(Event::DeskSound { on })
+            }
+        }
+        // Качество и поворот — только идущего (или ещё не подтверждённого) показа.
+        Msg::DeskQuality { width, height, fps, kbps } => {
+            if l.st.lock().unwrap().desk.watched() {
+                l.emit(Event::DeskQuality {
+                    width: width.clamp(320, 7680),
+                    height: height.clamp(240, 4320),
+                    fps: fps.clamp(10, 120),
+                    kbps: kbps.clamp(1000, 80000),
+                })
+            }
+        }
+        Msg::DeskTurn { turn } if turn <= msg::turn::LANDSCAPE => {
+            if l.st.lock().unwrap().desk.watched() {
+                l.emit(Event::DeskTurn { turn })
+            }
+        }
+        Msg::DeskTurnFailed { turn, reason } => {
+            if l.st.lock().unwrap().desk.sink.is_some() {
+                l.emit(Event::DeskTurnFailed { turn, reason })
             }
         }
         Msg::DeskSoundEnded { reason } => {

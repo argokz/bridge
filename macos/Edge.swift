@@ -24,6 +24,8 @@ enum EdgeSide: String, CaseIterable, Identifiable {
     var letter: String { ["left": "L", "right": "R", "top": "T", "bottom": "B"][rawValue]! }
     var title: String { ["left": "Слева", "right": "Справа", "top": "Сверху", "bottom": "Снизу"][rawValue]! }
     var vertical: Bool { self == .left || self == .right }
+    /// Где второй экран относительно основного.
+    var ofMain: String { ["left": "слева от основного", "right": "справа от основного", "top": "над основным", "bottom": "под основным"][rawValue]! }
     var arrow: String { ["left": "← ", "right": "→ ", "top": "↑ ", "bottom": "↓ "][rawValue]! }
 }
 
@@ -64,6 +66,14 @@ func edgeSegments(_ zones: [CGRect], _ side: EdgeSide) -> [EdgeSegment] {
         }
     }
     return out
+}
+
+/// Экраны Mac (координаты CG, y вниз), основной — первый.
+func displayBounds(except skip: CGDirectDisplayID = kCGNullDirectDisplay) -> [CGRect] {
+    var count: UInt32 = 0
+    var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+    guard CGGetActiveDisplayList(16, &ids, &count) == .success else { return [] }
+    return ids.prefix(Int(count)).filter { $0 != skip && CGDisplayMirrorsDisplay($0) == kCGNullDirectDisplay }.map(CGDisplayBounds)
 }
 
 /// Одно устройство у одного края: токен сеанса, размер его экрана, положение курсора на нём.
@@ -432,18 +442,11 @@ final class Edges {
 
     /// Края с готовыми устройствами и перехват событий, пока есть кого ждать.
     private func rebuild() {
-        let zones = displays()
+        let zones = displayBounds()
         segments = ready.keys.flatMap { edgeSegments(zones, $0) }
         if targets.isEmpty { removeTap() } else if tap == nil { installTap() }
         hideStrips()
         publish()
-    }
-
-    private func displays() -> [CGRect] {
-        var count: UInt32 = 0
-        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
-        guard CGGetActiveDisplayList(16, &ids, &count) == .success else { return [] }
-        return ids.prefix(Int(count)).filter { CGDisplayMirrorsDisplay($0) == kCGNullDirectDisplay }.map(CGDisplayBounds)
     }
 
     /// Устройства отвечают на ping раз в 2 с: 6 с тишины — не отвечает.
@@ -783,7 +786,7 @@ final class Edges {
 
     private func showStrips() {
         hideStrips()
-        let zones = displays()
+        let zones = displayBounds()
         for (side, fp) in targets {
             let name = devices[fp]?.name ?? "устройство"
             for s in edgeSegments(zones, side) {

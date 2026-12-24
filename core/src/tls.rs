@@ -21,6 +21,8 @@ use crate::ident::{fp, Identity};
 pub const PHONE: &[u8] = b"mostik/13";
 /// Звук устройства вместе с его экраном (DeskSound).
 pub const SOUND: &[u8] = b"mostik/15";
+/// Качество показа на ходу и поворот экрана устройства (DeskQuality, DeskTurn).
+pub const VIEW: &[u8] = b"mostik/16";
 /// Устройство показывает свой экран (Desk* в обратную сторону: телефон → компьютер).
 pub const SCREEN: &[u8] = b"mostik/14";
 pub const PRESENCE: &[u8] = b"mostik/12";
@@ -33,7 +35,7 @@ pub const SHELF: &[u8] = b"mostik/4";
 pub const ALPN: &[u8] = b"mostik/3";
 
 /// Все протоколы, новые впереди: соединение берёт самый новый общий, а он включает все прежние.
-const PROTOCOLS: [&[u8]; 11] = [SOUND, SCREEN, PHONE, PRESENCE, SCAN, AUDIO, CONTINUE, FILES, EDGE, SHELF, ALPN];
+const PROTOCOLS: [&[u8]; 12] = [VIEW, SOUND, SCREEN, PHONE, PRESENCE, SCAN, AUDIO, CONTINUE, FILES, EDGE, SHELF, ALPN];
 
 /// Согласованный протокол не старше указанного.
 pub fn at_least(negotiated: Option<&[u8]>, protocol: &[u8]) -> bool {
@@ -194,6 +196,7 @@ mod tests {
     #[test]
     fn newer_protocol_includes_older_ones() {
         assert!(at_least(Some(SOUND), SCREEN) && at_least(Some(SCREEN), SCREEN) && at_least(Some(SHELF), SHELF));
+        assert!(at_least(Some(VIEW), SOUND) && !at_least(Some(SOUND), VIEW));
         assert!(!at_least(Some(SCREEN), SOUND) && !at_least(Some(ALPN), SHELF));
         assert!(!at_least(None, SHELF) && !at_least(Some(b"other"), SHELF));
     }

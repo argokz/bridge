@@ -215,6 +215,7 @@ extension Model {
         if edgeDenied || !permissions.accessibility {
             return Check(.bad, "Мышь не перейдёт", "У «Мостика» на этом Mac нет «Универсального доступа».", fix: .privacy("Privacy_Accessibility"))
         }
+        if desks[d.id] != nil { return Check(.info, "Общая мышь ждёт", "Устройство сейчас показывает экран Mac: курсор на нём и так есть.") }
         if edgeReady.contains(d.id) { return Check(.ok, "Общая мышь готова", "Край: \(side.title.lowercased())") }
         guard let why = edgeIssues[d.id] else { return Check(.info, "Общая мышь подключается…") }
         let text = EdgeIssue.text(why, pc: pc)

@@ -619,7 +619,9 @@ class Manager:
     def update(self,s):
         self.state=s
         devices={d["id"]:d for d in s["devices"] if d["paired"] and d["connected"]}
-        edges={k:v for k,v in s.get("edges",{}).items() if k in SIDES and v in devices} if s.get("edge_input") and not self.locked else {}
+        # Планшет показывает экран ПК: курсор на нём уже есть, второй нажимал бы на тот же показ.
+        shown=s.get("desk_peers",[])
+        edges={k:v for k,v in s.get("edges",{}).items() if k in SIDES and v in devices and v not in shown} if s.get("edge_input") and not self.locked else {}
         if edges==self.targets and all(self.peers[v]["addr"]==devices[v]["addr"] for v in edges.values()):
             return
         self.stop()
