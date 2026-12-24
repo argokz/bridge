@@ -2,8 +2,12 @@ package dev.mostik
 
 import android.app.Notification
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
 import android.os.Build
 import android.service.notification.StatusBarNotification
+import android.telephony.TelephonyManager
 
 /**
  * Звонки на компьютере (протокол mostik/13). Звонок узнаём по постоянному уведомлению «звонилки» (категория
@@ -20,6 +24,10 @@ object CallShare {
     /// Все идущие звонки (WhatsApp и обычный, ожидающий вызов): уведомление → звонок.
     private val calls = linkedMapOf<String, Call>()
     private var sent: Call? = null
+    /// Состояние обычного звонка от системы (с разрешением «Телефон»): запас, если уведомления звонилки не узнали.
+    private var phone: UByte = IDLE
+    private val dialers = setOf("com.android.incallui", "com.android.server.telecom", "com.android.dialer", "com.android.phone",
+        "com.android.contacts", "com.huawei.contacts", "com.google.android.dialer", "com.samsung.android.incallui")
 
     private val answerWords = listOf("ответ", "принять", "answer", "accept", "жауап", "відповісти", "annehmen", "répondre", "contestar", "rispondi")
     private val rejectWords = listOf("отклон", "сброс", "заверш", "decline", "reject", "hang up", "end call", "қабылдама", "аяқта",
@@ -30,8 +38,34 @@ object CallShare {
     /** Постоянное уведомление звонка. Пропущенный вызов (смахивается, своя категория) — не звонок. */
     private fun isCall(sbn: StatusBarNotification): Boolean {
         val n = sbn.notification
-        if (n.category != Notification.CATEGORY_CALL) return false
-        return !sbn.isClearable || (n.flags and (Notification.FLAG_ONGOING_EVENT or Notification.FLAG_FOREGROUND_SERVICE)) != 0
+        val ongoing = !sbn.isClearable || (n.flags and (Notification.FLAG_ONGOING_EVENT or Notification.FLAG_FOREGROUND_SERVICE)) != 0
+        if (!ongoing) return false
+        if (n.category == Notification.CATEGORY_CALL) return true
+        // Звонилка некоторых прошивок не ставит категорию: узнаём по её кнопкам.
+        return sbn.packageName in dialers && n.actions.orEmpty().any { a -> (answerWords + rejectWords).any { title(a).contains(it) } }
+    }
+
+    /** Пропущенный вызов: уходит и туда, где включены только звонки. */
+    fun isMissed(sbn: StatusBarNotification): Boolean {
+        val n = sbn.notification
+        if (n.category == "missed_call") return true
+        if (isCall(sbn)) return false
+        if (n.category == Notification.CATEGORY_CALL) return true
+        val title = n.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.lowercase().orEmpty()
+        val text = n.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.lowercase().orEmpty()
+        return sbn.packageName in dialers && listOf("пропущ", "missed").any { title.contains(it) || text.contains(it) }
+    }
+
+    /** Звонок по данным системы. Приходит, только если выдано разрешение «Телефон». */
+    val phoneState = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            phone = when (i.getStringExtra(TelephonyManager.EXTRA_STATE)) {
+                TelephonyManager.EXTRA_STATE_RINGING -> RINGING
+                TelephonyManager.EXTRA_STATE_OFFHOOK -> OFFHOOK
+                else -> IDLE
+            }
+            (c as? NotifService)?.let { report(it) }
+        }
     }
 
     private fun title(a: Notification.Action) = a.title?.toString()?.lowercase().orEmpty()
@@ -82,11 +116,16 @@ object CallShare {
     /** Служба отключилась: что будет со звонком, не узнаем — сообщаем, что его нет. */
     fun reset(s: NotifService) {
         calls.clear()
+        phone = IDLE
         report(s)
     }
 
     /** Что сообщить: звонящий (если есть), иначе идущий разговор, иначе ничего. */
-    private fun current() = calls.values.lastOrNull { it.state == RINGING } ?: calls.values.lastOrNull()
+    private fun current(): Call? = calls.values.lastOrNull { it.state == RINGING } ?: calls.values.lastOrNull() ?: when (phone) {
+        IDLE -> null
+        // Уведомление уже убрали, а звонок ещё идёт: имя и номер не теряем.
+        else -> sent?.takeIf { it.state == phone } ?: Call(phone, "", "")
+    }
 
     private fun report(s: NotifService) {
         val now = current() ?: Call(IDLE, "", "")

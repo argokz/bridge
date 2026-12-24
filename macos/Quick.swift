@@ -180,17 +180,20 @@ extension Model {
         return favorites.isEmpty && online.count == 1 ? online[0] : nil
     }
 
-    /// Низкий заряд: предупредить один раз за разряд (до зарядки или выше 25 %).
+    /// Низкий (15 %) и критический (5 %) заряд: предупредить по одному разу за разряд (до зарядки или выше 25 %).
     func watchBattery() {
         for d in devices where d.paired && d.connected && d.battery >= 0 {
             // Зарядили (в том числе пока устройство было не на связи) — следующий разряд предупредим снова.
             if d.charging || d.battery > 25 || (lowBattery[d.id].map { d.battery > $0 } ?? false) {
                 lowBattery[d.id] = nil
-            } else if let was = lowBattery[d.id] {
-                lowBattery[d.id] = min(was, d.battery)
             } else if d.battery <= 15 && batteryWarn {
+                let was = lowBattery[d.id]
                 lowBattery[d.id] = d.battery
-                notify("«\(d.name)»: заряд \(d.battery) %", "Пора поставить на зарядку")
+                if d.battery <= 5 && (was ?? 100) > 5 {
+                    notify("«\(d.name)» почти разряжен: \(d.battery) %", "Поставьте на зарядку: устройство скоро выключится", urgent: true)
+                } else if was == nil {
+                    notify("«\(d.name)»: заряд \(d.battery) %", "Пора поставить на зарядку", urgent: true)
+                }
             }
         }
     }

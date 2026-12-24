@@ -155,6 +155,11 @@ class LinkService : Service() {
         }
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(netCb)
         // После обновления приложения Android может не переподключить слушатель уведомлений сам.
+        rebindNotices()
+    }
+
+    private fun rebindNotices() {
+        if (NotifService.connected) return
         runCatching {
             android.service.notification.NotificationListenerService.requestRebind(
                 android.content.ComponentName(this, NotifService::class.java))
@@ -262,10 +267,10 @@ class LinkService : Service() {
             is Event.Notif -> if (Core.device(id)?.paired == true) pcNotif(id, sender, e.n)
             is Event.NotifRm -> nm.cancel("pc:$id:${e.key}", PC_NOTIF_ID)
             is Event.NotifSync -> pcNotifSync(id, e.keys)
-            is Event.NotifAction -> if (notices) NotifService.action(e.key, e.index.toInt())
-            is Event.NotifReply -> if (notices) NotifService.reply(e.key, e.index.toInt(), e.text)
-            is Event.NotifDismiss -> if (notices) NotifService.dismiss(e.key)
-            is Event.NeedIcon -> if (notices) iconPng(e.id.substringBefore('@'))?.let { node.sendIcon(id, e.id, it) }
+            is Event.NotifAction -> NotifService.action(id, e.key, e.index.toInt())
+            is Event.NotifReply -> NotifService.reply(id, e.key, e.index.toInt(), e.text)
+            is Event.NotifDismiss -> NotifService.dismiss(id, e.key)
+            is Event.NeedIcon -> if (notices || allowed(id, "calls")) iconPng(e.id.substringBefore('@'))?.let { node.sendIcon(id, e.id, it) }
             is Event.FileProgress -> {
                 Core.transfers.value = Core.transfers.value + (e.id to Transfer(sender, e.name, e.done.toLong(), e.total.toLong(), e.incoming))
                 progressNotif()
@@ -341,16 +346,61 @@ class LinkService : Service() {
 
     private val wakeUp = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
-            if (i.action != Intent.ACTION_SCREEN_OFF) node.wake()
+            if (i.action != Intent.ACTION_SCREEN_OFF) { node.wake(); rebindNotices() }
             reportActive()
+            if (here()) showOffers()
         }
     }
 
     /** За устройством работают: экран включён и разблокирован. Соседи (ПК) решают, куда слать уведомления. */
-    private fun reportActive() {
-        val on = getSystemService(android.os.PowerManager::class.java).isInteractive &&
-            !getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked
-        node.setActive(on)
+    private fun reportActive() { node.setActive(here()) }
+
+    private fun here() = getSystemService(android.os.PowerManager::class.java).isInteractive &&
+        !getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked
+
+    // ───── «Продолжить с …»: баннер, когда за устройством кто-то есть ─────
+
+    /** Предложение: что показано, когда пришло и видел ли его человек баннером. */
+    private class Offered(val key: String, val n: Notification, val at: Long, val seen: Boolean)
+    private val offered = mutableMapOf<Int, Offered>()
+    private var bannerAt = 0L
+
+    /** Android показывает баннер только у нового уведомления, поэтому для новой страницы прежнее сначала снимаем. */
+    private fun offer(id: Int, key: String, n: Notification) = synchronized(offered) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val was = offered[id]
+        val same = was?.key == key
+        // Смахнули или уже открыли — новая страница или секунда того же не возвращает предложение. Первые две
+        // секунды не проверяем: Android показывает уведомление не мгновенно.
+        if (was != null && same && now - was.at in 2_000L..30 * 60 * 1000L) {
+            val list = runCatching { nm.activeNotifications }.getOrNull()
+            if (list != null && list.none { it.id == id }) {
+                // Отсчёт — от последнего повтора: идущее видео не вернётся, пока его не сменят.
+                offered[id] = Offered(key, n, now, true)
+                return@synchronized
+            }
+        }
+        val fresh = !same && here() && now - bannerAt > 60_000
+        if (fresh) { nm.cancel(id); bannerAt = now }
+        nm.notify(id, n)
+        offered[id] = Offered(key, n, now, fresh || (same && was?.seen == true))
+    }
+
+    private fun dropOffer(id: Int) = synchronized(offered) {
+        offered.remove(id)
+        nm.cancel(id)
+    }
+
+    /** Устройство взяли в руки: предложение, которое пришло при погашенном экране, — баннером. Смахнутое не возвращаем. */
+    private fun showOffers() = synchronized(offered) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val shown = runCatching { nm.activeNotifications }.getOrNull().orEmpty().map { it.id }
+        offered.entries.filter { !it.value.seen && it.key in shown && now - it.value.at < 15 * 60 * 1000L }.forEach { e ->
+            nm.cancel(e.key)
+            nm.notify(e.key, e.value.n)
+            bannerAt = now
+            e.setValue(Offered(e.value.key, e.value.n, e.value.at, true))
+        }
     }
 
     /** Уведомление программы ПК: вы отошли от ПК и сейчас за этим устройством. */
@@ -407,12 +457,16 @@ class LinkService : Service() {
 
     /** Handoff: тихое предложение открыть то же, что открыто на ПК. Само исчезает через 15 минут. */
     private fun handoff(sender: String, url: String, title: String) {
-        if (url.isEmpty()) { nm.cancel(8); return }
+        if (url.isEmpty()) { dropOffer(8); return }
         val host = runCatching { Uri.parse(url).host }.getOrNull().orEmpty().removePrefix("www.")
+        val text = title.ifBlank { host }
+        // Та же страница ещё раз (компьютер переподключился): открытое или смахнутое не возвращаем. Новый заголовок — обновим тихо.
+        val again = synchronized(offered) { offered[8]?.let { it.key == url && it.n.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() == text && android.os.SystemClock.elapsedRealtime() - it.at < 15 * 60 * 1000L } == true }
+        if (again) return
         val view = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        nm.notify(8, Notification.Builder(this, "handoff_banner").setSmallIcon(R.drawable.ic)
+        offer(8, url, Notification.Builder(this, "handoff_banner").setSmallIcon(R.drawable.ic)
             .setContentTitle("Продолжить с «$sender»")
-            .setContentText(title.ifBlank { host })
+            .setContentText(text)
             .setSubText(host)
             .setAutoCancel(true).setOnlyAlertOnce(true).setShowWhen(false)
             .setTimeoutAfter(15 * 60 * 1000L)
@@ -422,14 +476,14 @@ class LinkService : Service() {
     /** «Продолжить с ПК»: PDF со страницы, видео с секунды. Обновляется тихо, пока на ПК листают. */
     private fun offerContinue(id: String, sender: String, e: Event.Continue) {
         val kind = e.kind.toInt()
-        if (kind == 0) { nm.cancel(9); return }
+        if (kind == 0) { dropOffer(9); return }
         val name = e.name.ifBlank { e.title }
         val where = when (kind) {
             ContinueActivity.PDF -> "стр. ${e.position.toLong() + 1}"
             else -> clock(e.position.toLong()) + if (e.playing) " · идёт" else " · пауза"
         }
         val open = ContinueActivity.intent(this, id, kind, e.token, name, e.position.toLong(), e.playing)
-        nm.notify(9, Notification.Builder(this, "handoff_banner").setSmallIcon(R.drawable.ic)
+        offer(9, "$id/$kind/$name", Notification.Builder(this, "handoff_banner").setSmallIcon(R.drawable.ic)
             .setContentTitle("Продолжить с «$sender»")
             .setContentText("$name · $where")
             .setAutoCancel(true).setOnlyAlertOnce(true).setShowWhen(false)

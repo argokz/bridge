@@ -768,7 +768,7 @@ struct SettingsPage: View {
                 SwitchRow(title: "Заряд устройства в строке меню",
                           subtitle: "Процент быстрого получателя рядом со значком; файлы, брошенные на значок, уходят ему", isOn: m.batteryInBar) { m.batteryInBar = $0 }
                 SwitchRow(title: "Предупреждать о низком заряде",
-                          subtitle: "Уведомление, когда у устройства 15 % и оно не заряжается", last: true, isOn: m.batteryWarn) { m.batteryWarn = $0 }
+                          subtitle: "Уведомления, когда у устройства 15 % и 5 % и оно не заряжается", last: true, isOn: m.batteryWarn) { m.batteryWarn = $0 }
             }
             Card(title: "Телефон на Mac") {
                 SwitchRow(title: "Музыка телефона в «Сейчас играет»",

@@ -7,13 +7,21 @@ let lastError = '';
 let camera = true;
 let seq = 0;
 const waiting = new Map();
+// Последняя вкладка, которую устройства получили («Продолжить с ПК», ниже).
+let lastActivity = '';
+let activityTimer = 0;
 
 function connect() {
   if (port) return port;
   port = chrome.runtime.connectNative(HOST);
+  let alive = false;
   port.onMessage.addListener(m => {
+    alive = true;
     if (m.devices) {
+      const fresh = m.devices.some(d => d.connected && !devices.some(o => o.id === d.id && o.connected));
       devices = m.devices;
+      // Устройство появилось на связи: открытую вкладку оно ещё не видело.
+      if (fresh) { lastActivity = ''; scheduleActivity(); }
       lastError = m.error || '';
       camera = m.camera !== false;
       rebuildMenus();
@@ -30,6 +38,9 @@ function connect() {
     for (const done of waiting.values()) done({ok: false, error: lastError});
     waiting.clear();
     rebuildMenus();
+    // «Мостик» закрыли или перезапустили: подключаемся снова, мост дождётся его сам. Мост не установлен — не пробуем.
+    lastActivity = '';
+    if (alive) setTimeout(refresh, 3000);
   });
   return port;
 }
@@ -167,8 +178,6 @@ refresh();
 
 // ───── Handoff: активная вкладка → «Продолжить с ПК» на телефоне/планшете ─────
 // Работает, только если пользователь включил это в окне расширения (право «tabs» выдаётся по запросу).
-let lastActivity = '';
-let activityTimer = 0;
 async function handoffEnabled() {
   return chrome.permissions.contains({permissions: ['tabs']});
 }
@@ -182,8 +191,9 @@ async function sendActivity() {
   if (!tab || !/^https?:/.test(tab.url || '') || tab.incognito) return;
   const key = tab.url + '\n' + tab.title;
   if (key === lastActivity) return;
-  lastActivity = key;
-  request('activity', {url: tab.url, title: tab.title || tab.url});
+  const r = await request('activity', {url: tab.url, title: tab.title || tab.url});
+  // Не дошло («Мостик» закрыт, устройств нет на связи) — вкладка уйдёт со следующим поводом.
+  if (r.ok && r.sent) lastActivity = key;
 }
 chrome.tabs.onActivated.addListener(scheduleActivity);
 chrome.tabs.onUpdated.addListener((_id, change, tab) => {

@@ -89,7 +89,9 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     @Published var history = false
     @Published var items: [ShelfItem] = []
     @Published var transfers: [Int: Transfer] = [:]
-    @Published var offer: Offer?
+    @Published var offer: Offer? {
+        didSet { if offer == nil && oldValue != nil { notices.removeDeliveredNotifications(withIdentifiers: ["offer"]) } }
+    }
     /// Растёт с каждым принятым снимком: вкладка «Фото» перечитывает папку.
     @Published var photosVersion = 0
     /// Экраны устройств (scrcpy), которые открываются или открыты.
@@ -460,7 +462,8 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         if let uri = e["files_uri"] as? String { mountFiles(uri, name); return }
         if let activity = e["handoff"] as? String {
             if activity.isEmpty { if offer?.source == source { offer = nil }; return }
-            offerContinue(source, activity, e["label"] as? String ?? "")
+            // Вкладка другого компьютера меняется часто: тихо, в список.
+            offerContinue(source, activity, e["label"] as? String ?? "", quiet: true)
             return
         }
         if let path = e["clip_image"] as? String, let image = NSImage(contentsOfFile: path) {
@@ -545,7 +548,8 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
             browser.broadcast(browserDevices)
         }
         if let t = sound.target, !online.contains(t) { sound.stop(tell: false) }
-        if let o = offer, !online.contains(o.source) { offer = nil }
+        // Телефон на минуту ушёл со связи — ссылка от этого не хуже; убираем, только если устройство забыли или прошло 15 минут.
+        if let o = offer, s["devices"] is [Object], device(o.source)?.paired != true || Date().timeIntervalSince(o.at) >= 900 { offer = nil }
         transfers = transfers.filter { online.contains($0.value.source) }
         if let token = s["request_id"] as? String, let code = s["pairing_code"] as? String,
            let name = s["pairing_name"] as? String, token != prompted {
@@ -675,6 +679,9 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
             UNNotificationAction(identifier: "copy", title: "Копировать", options: []),
             UNNotificationAction(identifier: "photos", title: "Все фото", options: [.foreground]),
         ], intentIdentifiers: [], options: [])
+        categories["offer"] = UNNotificationCategory(identifier: "offer", actions: [
+            UNNotificationAction(identifier: "offer-open", title: "Открыть", options: [.foreground]),
+        ], intentIdentifiers: [], options: [])
         // Входящий звонок на телефоне (mostik/13).
         categories["call"] = UNNotificationCategory(identifier: "call", actions: [
             UNNotificationAction(identifier: "call-reject", title: "Отклонить", options: [.destructive]),
@@ -702,9 +709,19 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
 
     // MARK: Продолжить
 
-    func offerContinue(_ source: String, _ link: String, _ title: String) {
+    func offerContinue(_ source: String, _ link: String, _ title: String, quiet: Bool = false) {
         guard !handoffOff.contains(source), let url = URL(string: link), ["http", "https"].contains(url.scheme ?? "") else { return }
+        let again = offer?.url == url && offer?.source == source
         offer = Offer(source: source, url: url, title: title.isEmpty ? (url.host ?? link) : title, at: Date())
+        // Та же ссылка ещё раз — не всплываем заново.
+        if again { return }
+        let content = UNMutableNotificationContent()
+        content.title = "Продолжить с «\(name(source))»"
+        content.body = offer?.title ?? link
+        content.categoryIdentifier = "offer"
+        content.userInfo = ["offer": link]
+        if quiet { content.interruptionLevel = .passive }
+        notices.add(UNNotificationRequest(identifier: "offer", content: content, trigger: nil), withCompletionHandler: nil)
     }
     func takeOffer() {
         guard let o = offer, Date().timeIntervalSince(o.at) < 900 else { offer = nil; return }
@@ -781,10 +798,12 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
 
     // MARK: Уведомления
 
-    func notify(_ title: String, _ text: String) {
+    /// urgent — со звуком и поверх «Фокусирования» (если пользователь это разрешил).
+    func notify(_ title: String, _ text: String, urgent: Bool = false) {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = text
+        if urgent { content.sound = .default; content.interruptionLevel = .timeSensitive }
         notices.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil), withCompletionHandler: nil)
     }
     func phoneNotif(_ n: Object, _ source: String, _ name: String) {
@@ -863,6 +882,12 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
             default: break
             }
             batches = batches.filter { $0.value.paths != paths }
+            return
+        }
+        if let link = info["offer"] as? String {
+            guard let url = URL(string: link), ["http", "https"].contains(url.scheme ?? "") else { return }
+            if offer?.url == url { offer = nil }
+            NSWorkspace.shared.open(url)
             return
         }
         if let phone = info["call"] as? String {

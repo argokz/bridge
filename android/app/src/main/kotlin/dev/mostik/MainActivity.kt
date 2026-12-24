@@ -158,6 +158,9 @@ internal val requestedTab = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
                             }
                             paired.forEach { d -> key(d.id) {
                                 var more by rememberSaveable { mutableStateOf(false) }
+                                // Переключатели ниже и карточка «Включить» меняют одно и то же: обновляем друг друга.
+                                var toggled by remember { mutableStateOf(0) }
+                                var enabled by remember { mutableStateOf(0) }
                                 Panel {
                                     DeviceTitle(d)
                                     Muted(if (!d.connected) "Не в сети · подключится автоматически" else
@@ -187,6 +190,7 @@ internal val requestedTab = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
                                         Text("Отсканировать документ на «${d.name}»")
                                     }
                                     if (d.model == "Linux" || d.model == "macOS") EdgeControl(d)
+                                    if (d.model == "Linux" || d.model == "macOS") NoticeSetup(d, toggled) { enabled++ }
                                     AutoClipRow(d)
                                     PcFolders(d)
                                     FilesRow(d)
@@ -202,9 +206,9 @@ internal val requestedTab = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
                                         Toggle("Предлагать продолжить с «${d.name}»", "handoff:${d.id}", true) {
                                             if (!c.prefs().getBoolean("handoff:${d.id}", true)) c.getSystemService(android.app.NotificationManager::class.java).cancel(8)
                                         }
-                                        Toggle("Передавать уведомления", "notices:${d.id}", false) { NotifService.snapshot() }
+                                        key(enabled) { Toggle("Передавать уведомления", "notices:${d.id}", false) { NotifService.snapshot(); toggled++ } }
                                         Toggle("Музыка в «Сейчас играет» на «${d.name}»", "media:${d.id}", true) { MediaShare.changed(d.id) }
-                                        Toggle("Звонки на «${d.name}»: кто звонит, отклонить, ответить", "calls:${d.id}", false) { NotifService.callsChanged(d.id) }
+                                        key(enabled) { Toggle("Звонки на «${d.name}»: кто звонит, отклонить, ответить", "calls:${d.id}", false) { NotifService.callsChanged(d.id); NotifService.snapshot(); toggled++ } }
                                         Toggle("«Не беспокоить» вместе с «${d.name}»", "dnd:${d.id}", false) { DndShare.publish(c) }
                                         Toggle("Показывать экран на «${d.name}» (каждый раз с вопросом)", "screen:${d.id}", true) {
                                             if (!c.allowed(d.id, "screen")) ScreenShare.revoked(c, d.id)
@@ -249,7 +253,7 @@ internal val requestedTab = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
             if (Core.node?.unpair(d.id) == true) {
                 Storage.choose(c, d.id, null)
                 c.prefs().edit().apply {
-                    listOf("notices","clip","ring","handoff","edge").forEach { remove("$it:${d.id}") }
+                    listOf("notices","calls","noticeSetup","phoneSetup","clip","ring","handoff","edge").forEach { remove("$it:${d.id}") }
                 AutoSync.forget(c, d.id)
                 }.apply()
             }
@@ -343,12 +347,15 @@ internal val requestedTab = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
     } } }
     if (list.isNotEmpty()) TextButton({ Core.rememberFile(c, null) }) { Text("Очистить историю без удаления файлов") }
 }
+/** Дан ли доступ к уведомлениям (способ, который есть и на Android 8.0). */
+private fun Context.noticeAccess() = packageName in androidx.core.app.NotificationManagerCompat.getEnabledListenerPackages(this)
+
 @Composable private fun SettingsPage() {
     val c = LocalContext.current
     var granted by remember { mutableStateOf(false) }
     var battery by remember { mutableStateOf(false) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
-        granted = c.getSystemService(android.app.NotificationManager::class.java).isNotificationListenerAccessGranted(ComponentName(c,NotifService::class.java))
+        granted = c.noticeAccess()
         battery = c.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(c.packageName)
     }
     Panel { Folder() }
@@ -380,6 +387,56 @@ internal val requestedTab = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
         Muted("Huawei · Батарея → Запуск приложений → Мостик. Включите ручное управление и разрешите работу в фоне.")
     }
     Muted("Мостик ${c.packageManager.getPackageInfo(c.packageName, 0).versionName} · QUIC / TLS 1.3")
+}
+
+/** Звонки, пропущенные и сообщения на компьютере одной кнопкой: без неё переключатели легко не заметить. */
+@Composable private fun NoticeSetup(d: Device, toggled: Int, onEnabled: () -> Unit) {
+    val c = LocalContext.current
+    fun phoneAllowed() = c.checkSelfPermission(android.Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
+    var granted by remember { mutableStateOf(c.noticeAccess()) }
+    var phoneOk by remember { mutableStateOf(phoneAllowed()) }
+    var phoneHidden by remember(d.id) { mutableStateOf(c.prefs().getBoolean("phoneSetup:${d.id}", false)) }
+    var on by remember(d.id, toggled) { mutableStateOf(c.allowed(d.id, "notices") && c.allowed(d.id, "calls")) }
+    var hidden by remember(d.id) { mutableStateOf(c.prefs().getBoolean("noticeSetup:${d.id}", false)) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        granted = c.noticeAccess()
+        phoneOk = phoneAllowed()
+        on = c.allowed(d.id, "notices") && c.allowed(d.id, "calls")
+    }
+    fun openAccess() { runCatching { c.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) } }
+    // Без разрешения «Телефон» звонки узнаются только по уведомлению звонилки: отказ не мешает остальному.
+    val phone = rememberLauncherForActivityResult(RequestPermission()) { ok ->
+        phoneOk = ok
+        if (!c.noticeAccess()) openAccess()
+        // Android больше не показывает вопрос: остаётся страница приложения в настройках.
+        else if (!ok && (c as? android.app.Activity)?.shouldShowRequestPermissionRationale(android.Manifest.permission.READ_PHONE_STATE) == false) runCatching {
+            c.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${c.packageName}")))
+        }
+    }
+    val wanted = c.allowed(d.id, "notices") || c.allowed(d.id, "calls")
+    if (wanted && !granted) {
+        Muted("Звонки и сообщения не уходят на «${d.name}»: у Мостика нет доступа к уведомлениям.")
+        OutlinedButton({ openAccess() }, Modifier.fillMaxWidth()) { Text("Разрешить доступ") }
+    } else if (!on && !hidden) {
+        Muted("Звонки, пропущенные вызовы и сообщения из мессенджеров могут появляться на «${d.name}». Лишние программы исключаются в «Настройках».")
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button({
+                c.prefs().edit().putBoolean("notices:${d.id}", true).putBoolean("calls:${d.id}", true).apply()
+                on = true
+                onEnabled()
+                NotifService.callsChanged(d.id)
+                NotifService.snapshot()
+                phone.launch(android.Manifest.permission.READ_PHONE_STATE)
+            }, Modifier.weight(1f)) { Text("Включить") }
+            TextButton({ c.prefs().edit().putBoolean("noticeSetup:${d.id}", true).apply(); hidden = true }) { Text("Не нужно") }
+        }
+    } else if (granted && !phoneOk && !phoneHidden && c.allowed(d.id, "calls")) {
+        Muted("С разрешением «Телефон» «${d.name}» узнает о звонке, даже если уведомление звонилки не распознано.")
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            OutlinedButton({ phone.launch(android.Manifest.permission.READ_PHONE_STATE) }, Modifier.weight(1f)) { Text("Разрешить") }
+            TextButton({ c.prefs().edit().putBoolean("phoneSetup:${d.id}", true).apply(); phoneHidden = true }) { Text("Не нужно") }
+        }
+    }
 }
 
 /** Автобуфер для устройства: флаг хранит ядро (переживает перезапуск, общий для всех платформ). */
