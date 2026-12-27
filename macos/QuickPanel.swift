@@ -299,6 +299,8 @@ final class QuickPanel: NSObject, NSWindowDelegate {
             modal.makeKeyAndOrderFront(nil)
             return
         }
+        // Файлы могли убрать или вернуть, пока окно «Мостика» закрыто.
+        model.refreshLocalFiles()
         state.query = ""
         state.reset()
         let w = window ?? make()

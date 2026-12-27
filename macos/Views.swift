@@ -22,6 +22,7 @@ enum Page: String, CaseIterable, Identifiable {
 
 final class Navigation: ObservableObject {
     @Published var page: Page? = .devices
+    @Published var settings = SettingsTab.mac
 }
 
 struct MainView: View {
@@ -73,17 +74,15 @@ struct Card<Content: View, Header: View>: View {
     @ViewBuilder var content: () -> Content
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
+            if !title.isEmpty { HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(.title3.weight(.semibold))
                     if !subtitle.isEmpty { Text(subtitle).font(.callout).foregroundColor(.secondary) }
                 }
                 Spacer()
                 header()
-            }
-            VStack(spacing: 0) { content() }
-                .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(nsColor: .separatorColor).opacity(0.6)))
+            } }
+            VStack(spacing: 0) { content() }.cardBox()
         }
     }
 }
@@ -97,6 +96,8 @@ struct Row<Trailing: View>: View {
     var icon = ""
     let title: String
     var subtitle = ""
+    /// Подробности — по нажатию на «i».
+    var info = ""
     var last = false
     @ViewBuilder var trailing: () -> Trailing
     var body: some View {
@@ -112,28 +113,31 @@ struct Row<Trailing: View>: View {
                     }
                 }
                 Spacer(minLength: 12)
+                if !info.isEmpty { Info(text: info) }
                 trailing()
             }
-            .padding(.horizontal, 12).padding(.vertical, 9)
-            if !last { Divider().padding(.leading, icon.isEmpty ? 12 : 46) }
+            .padding(.horizontal, UI.pad).padding(.vertical, 9)
+            if !last { Divider().padding(.leading, icon.isEmpty ? UI.pad : 48) }
         }
     }
 }
 extension Row where Trailing == EmptyView {
-    init(icon: String = "", title: String, subtitle: String = "", last: Bool = false) {
-        self.init(icon: icon, title: title, subtitle: subtitle, last: last, trailing: { EmptyView() })
+    init(icon: String = "", title: String, subtitle: String = "", info: String = "", last: Bool = false) {
+        self.init(icon: icon, title: title, subtitle: subtitle, info: info, last: last, trailing: { EmptyView() })
     }
 }
 
 struct SwitchRow: View {
+    var icon = ""
     let title: String
     var subtitle = ""
+    var info = ""
     var last = false
     let isOn: Bool
     let set: (Bool) -> Void
     var body: some View {
-        Row(title: title, subtitle: subtitle, last: last) {
-            Toggle("", isOn: Binding(get: { isOn }, set: set)).toggleStyle(.switch).labelsHidden()
+        Row(icon: icon, title: title, subtitle: subtitle, info: info, last: last) {
+            Toggle(title, isOn: Binding(get: { isOn }, set: set)).toggleStyle(.switch).labelsHidden()
         }
     }
 }
@@ -169,6 +173,9 @@ func dropped(_ providers: [NSItemProvider], _ done: @escaping ([String]) -> Void
 
 struct DevicesPage: View {
     @EnvironmentObject var m: Model
+    @EnvironmentObject var nav: Navigation
+    /// Задержку служба присылает только с событиями: пока страница перед глазами, просим свежую.
+    @State private var timer = Timer.publish(every: 5, tolerance: 1, on: .main, in: .common).autoconnect()
     var body: some View {
         PageScroll {
             if m.diag.newBuild { NewBuildBanner() }
@@ -190,18 +197,11 @@ struct DevicesPage: View {
                         .foregroundColor(.secondary)
                 }
             }
-            ForEach(m.paired) { DeviceCard(d: $0) }
-            if !m.transfers.isEmpty {
-                Card(title: "Передачи") {
-                    let list = m.transfers.values.sorted { $0.id < $1.id }
-                    ForEach(Array(list.enumerated()), id: \.element.id) { i, t in
-                        Row(icon: t.incoming ? "arrow.down.circle" : "arrow.up.circle", title: t.name,
-                            subtitle: (t.incoming ? "от " : "для ") + m.name(t.source), last: i == list.count - 1) {
-                            ProgressView(value: t.total > 0 ? t.done / t.total : 0).frame(width: 160)
-                        }
-                    }
-                }
-            }
+            TransfersCard(flow: m.flow)
+            // Кто на связи — выше: с ними и работают.
+            ForEach(m.paired.filter(\.connected) + m.paired.filter { !$0.connected }) { DeviceCard(d: $0) }
+            // Часы идут и без новых записей: столбцы сдвигаются вместе с ними.
+            TimelineView(.everyMinute) { t in DayCard(stats: DayStats(m.items, now: t.date)) { nav.page = .feed } }
             Card(title: "Рядом", subtitle: "Устройства с «Мостиком» в этой сети", header: {
                 Button(m.searching ? "Поиск…" : "Обновить") { m.send("refresh") }.disabled(m.searching)
             }) {
@@ -218,164 +218,205 @@ struct DevicesPage: View {
             }
         }
         .navigationTitle("Устройства")
+        .onReceive(timer) { _ in if NSApp.isActive && m.hostReady { m.send("state") } }
     }
 }
 
 struct DeviceCard: View {
     @EnvironmentObject var m: Model
+    @EnvironmentObject var nav: Navigation
     let d: Device
     @State private var target = false
+    @State var more = false
 
     var body: some View {
-        Card(title: (d.favorite ? "★ " : "") + d.name, subtitle: d.status, header: {
-            HStack {
-                Button { m.pickFiles(d.id) } label: { Label(d.connected ? "Файлы" : "В очередь", systemImage: "doc.badge.arrow.up") }
-                    .help("Выбрать файлы или перетащить на карточку")
-                if d.connected {
-                    Button { m.clipboard(d.id) } label: { Label("Буфер", systemImage: "doc.on.clipboard") }
-                        .help("Отправить буфер обмена Mac")
-                }
-            }
-        }) {
+        VStack(alignment: .leading, spacing: 0) {
+            header.padding(UI.pad)
             if d.connected {
-                Row(icon: "folder", title: "Файлы устройства",
-                    subtitle: d.remoteFiles > 0 ? "Память устройства в Finder · " + (d.remoteFiles == 2 ? "просмотр и изменение" : "только просмотр")
-                        : "Включите на устройстве: Мостик → Устройства → «Показывать файлы на этом ПК»") {
-                    if d.remoteFiles > 0 { Button("Открыть") { m.openFiles(d.id) } }
-                }
-                if isAndroid(d) {
-                    let state = m.screens[d.id]
-                    Row(icon: "rectangle.on.rectangle", title: "Экран устройства",
-                        subtitle: state == .open ? "Открыт в отдельном окне · мышь и клавиатура Mac управляют устройством"
-                            : state == .connecting ? (d.screen ? "Подтвердите показ на устройстве…" : "Подключение по отладке Android…")
-                            : d.screen ? "Без отладки и кабеля; каждый раз подтвердите показ на устройстве. Для управления включите на нём «Общая мышь и клавиатура»"
-                            : "Окно scrcpy: нужна «Отладка по USB», в первый раз — кабель. Без отладки — с новой версией «Мостика» на устройстве") {
-                        switch state {
-                        case .open:
-                            Button("Показать") { m.openScreen(d) }
-                            Button("Закрыть") { m.closeScreen(d.id) }
-                        case .connecting:
-                            ProgressView().controlSize(.small)
-                            Button("Отмена") { m.closeScreen(d.id) }
-                        case nil:
-                            if d.screen { Button("scrcpy") { m.screen.open(d) }.help("Запасной вариант: через отладку Android") }
-                            Button("Открыть") { m.openScreen(d) }
-                        }
-                    }
-                }
-                if d.audio {
-                    let on = m.soundTarget == d.id
-                    Row(icon: on ? "speaker.wave.2.fill" : "speaker.wave.2", title: "Звук Mac на устройстве",
-                        subtitle: !MacSound.supported ? "Нужна macOS 14.2 или новее"
-                            : on ? "Звук Mac играет на устройстве · колонки Mac молчат"
-                            : "Всё, что играет на Mac, — из динамика или наушников устройства") {
-                        Button(on ? "Вернуть на Mac" : "Включить") { m.toggleSound(d.id) }.disabled(!MacSound.supported)
-                    }
-                }
-                do {
-                    let side = m.edgeSide(d.id)
-                    let pc = !isAndroid(d)
-                    Row(icon: "keyboard", title: "Клавиатура и мышь",
-                        subtitle: side != nil && m.edgeDenied ? "Не работает: дайте «Мостику» «Универсальный доступ» (Настройки → Конфиденциальность и безопасность)"
-                            : side == nil ? "Поставьте устройство к краю экрана: курсор Mac перейдёт на него за этот край"
-                            : m.edgeActive == d.id ? "Сейчас мышь и клавиатура \(pc ? "там" : "на устройстве") · назад — обратно за край или \(pc ? "⌃⌥Esc" : "Esc")"
-                            : !m.edgeOn ? "\(side!.title) от Mac · выключено в настройках «Мостика»"
-                            : m.desks[d.id] != nil ? "\(side!.title) от Mac · пока устройство показывает экран Mac, общая мышь на нём выключена"
-                            : m.edgeReady.contains(d.id) ? "\(side!.title) от Mac · проведите мышью за край; файлы — бросьте на полосу у края"
-                            : m.edgeIssues[d.id] != nil ? "\(side!.title) от Mac · " + EdgeIssue.text(m.edgeIssues[d.id]!, pc: pc)
-                            : pc ? "\(side!.title) от Mac · ждём компьютер: разрешите на нём управление с этого Mac"
-                            : "\(side!.title) от Mac · ждём устройство: включите на нём «Мостик · управление» и «Общая мышь и клавиатура» для этого Mac") {
-                        Picker("", selection: Binding(get: { side?.rawValue ?? "" }, set: { m.placeEdge(d.id, EdgeSide(rawValue: $0)) })) {
-                            Text("Не размещено").tag("")
-                            ForEach(EdgeSide.allCases) { Text($0.title).tag($0.rawValue) }
-                        }
-                        .labelsHidden()
-                        .frame(width: 150)
-                        if side != nil && m.edgeDenied {
-                            Button("Открыть") { m.openPrivacy("Privacy_Accessibility") }
-                        }
-                    }
-                }
-                if !isAndroid(d) {
-                    SwitchRow(title: "Разрешить управлять этим Mac",
-                              subtitle: m.edgeHostedBy == d.id ? "Сейчас мышь и клавиатура этого компьютера работают на Mac"
-                                  : m.edgeAccept.contains(d.id) && m.edgeDenied ? "Не работает: дайте «Мостику» «Универсальный доступ» (Настройки → Конфиденциальность и безопасность)"
-                                  : "Мышь и клавиатура этого компьютера перейдут на Mac, если Mac стоит у края его экрана. Ctrl там — это ⌘ здесь",
-                              isOn: m.edgeAccept.contains(d.id)) { on in
-                        if on { m.edgeAccept.insert(d.id) } else { m.edgeAccept.remove(d.id) }
-                    }
-                }
-                if isAndroid(d) {
-                    SwitchRow(title: "«Не беспокоить» вместе с Mac",
-                              subtitle: "Включили на Mac — включится на устройстве, и наоборот (настройка — в «Мостик» → Настройки → Телефон на Mac)",
-                              isOn: m.dndDevices.contains(d.id)) { m.focus.set(d.id, $0) }
-                }
-                if let mode = m.desks[d.id] {
-                    Row(icon: "display.2", title: mode == 0 ? "Второй экран Mac" : "Управление Mac",
-                        subtitle: mode == 0 ? "Монитор \((m.edgeSide(d.id) ?? .right).ofMain) показан на устройстве · перетащите туда окна"
-                            : "Экран Mac показан на устройстве · касания и клавиши идут на Mac") {
-                        Button("Закрыть") { m.desk.close(d.id) }
-                    }
-                } else if isAndroid(d) {
-                    Row(icon: "display.2", title: "Экран Mac на устройстве",
-                        subtitle: "На устройстве в карточке Mac: «Второй экран» или «Управлять ПК»") { EmptyView() }
-                }
-                if d.scan {
-                    Row(icon: "scanner", title: "Сканер", subtitle: "Снимите документ устройством — PDF откроется здесь") {
-                        Button("Отсканировать") { m.scan(d.id) }
-                    }
-                }
-                Row(icon: "doc.on.clipboard", title: "Буфер обмена", subtitle: "Отправить буфер Mac или забрать буфер устройства") {
-                    Button("Запросить") { m.send("request", d.id) }.help("Подтвердите на устройстве")
-                }
-                Row(icon: "bell.and.waves.left.and.right", title: "Найти устройство", subtitle: "Громкий звук, даже в беззвучном режиме") {
-                    Button("Позвонить") { m.send("ring", d.id) }
-                }
-            }
-            SwitchRow(title: "Автобуфер", subtitle: "Скопированное на Mac сразу появится на устройстве. Пароли и коды не уходят.",
-                      isOn: d.autoclip) { m.setAutoclip(d.id, $0) }
-            SwitchRow(title: "Предлагать продолжить с устройства", subtitle: "Ссылка или страница, открытая на устройстве, — кнопкой «Открыть»",
-                      isOn: !m.handoffOff.contains(d.id)) { on in
-                if on { m.handoffOff.remove(d.id) } else { m.handoffOff.insert(d.id) }
-            }
-            if d.presence {
-                SwitchRow(title: "Уведомления там, где вы работаете",
-                          subtitle: "Пока вы за устройством (Mac 2 минуты без ввода или заблокирован), его уведомления на Mac не всплывают, а ждут в списке.",
-                          isOn: !m.presenceOff.contains(d.id)) { on in
-                    if on { m.presenceOff.remove(d.id) } else { m.presenceOff.insert(d.id) }
-                }
-            }
-            let folders = m.sharedFolders.map(\.name).joined(separator: ", ")
-            SwitchRow(title: "Папки Mac на устройстве",
-                      subtitle: "Устройство увидит: \(folders.isEmpty ? "ничего (добавьте в «Настройках»)" : folders). Оно откроет их в «Файлах» Android и в окнах выбора файлов.",
-                      isOn: d.files > 0) { m.send("file-share", d.id, $0 ? "1" : "0") }
-            if d.files > 0 {
-                SwitchRow(title: "Разрешить изменения", subtitle: "Устройство сможет сохранять, переименовывать и удалять файлы в этих папках",
-                          isOn: d.files == 2) { m.send("file-share", d.id, $0 ? "2" : "1") }
-            }
-            SwitchRow(title: "Избранное", subtitle: "Первым в списках и в меню отправки", isOn: d.favorite) {
-                m.send("favorite", d.id, $0 ? "yes" : "no")
-            }
-            Row(icon: "", title: "Папка приёма", subtitle: d.folder) {
-                Button { m.openFolder(d.folder) } label: { Image(systemName: "folder") }.help("Открыть папку")
-                Button("Изменить") { m.pickFolder(d.id) }
-            }
-            HStack {
-                Spacer()
-                Button("Забыть устройство", role: .destructive) {
-                    if confirm("Забыть «\(d.name)»?", "Забыть", info: "Очередь отправки на это устройство будет отменена. Для новой связи понадобится сопряжение.") {
-                        m.send("forget", d.id)
-                    }
-                }
-                .foregroundColor(.red)
-                .buttonStyle(.borderless)
-                Spacer()
-            }
-            .padding(10)
+                tiles.padding(.horizontal, UI.pad).padding(.bottom, UI.pad)
+                Divider()
+                live
+            } else { Divider() }
+            settingsToggle
+            if more { settings }
         }
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.accentColor, lineWidth: 2).opacity(target ? 1 : 0).padding(-6))
+        .cardBox()
+        .overlay(RoundedRectangle(cornerRadius: UI.radius).stroke(Color.accentColor, lineWidth: 2).opacity(target ? 1 : 0))
         .onDrop(of: [UTType.fileURL], isTargeted: $target) { providers in
             dropped(providers) { m.sendFiles(d.id, $0) }
+        }
+    }
+
+    // Кто это, что с ним и главное действие.
+    var header: some View {
+        HStack(spacing: 12) {
+            DeviceBadge(d: d)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(d.name).font(.title3.weight(.semibold)).lineLimit(1)
+                    Button { m.send("favorite", d.id, d.favorite ? "no" : "yes") } label: {
+                        Image(systemName: d.favorite ? "star.fill" : "star").foregroundColor(d.favorite ? UI.warning : .secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help(d.favorite ? "Избранное: первым в списках, ему уходят файлы со значка и ⌃⌥S" : "Сделать избранным: первым в списках, ему уходят файлы со значка и ⌃⌥S")
+                    .accessibilityLabel(d.favorite ? "Убрать из избранного" : "В избранное")
+                }
+                if d.connected {
+                    HStack(spacing: 12) {
+                        Fact(icon: "circle.fill", text: d.active ? "Вы за ним" : "На связи", color: UI.good).help(d.addr)
+                        if d.battery >= 0 {
+                            Fact(icon: d.charging ? "bolt.fill" : "battery.100", text: "\(d.battery) %",
+                                 color: d.charging || d.battery > 25 ? .secondary : d.battery > 10 ? UI.warning : UI.critical)
+                        }
+                        Latency(now: d.rtt, history: m.latency[d.id] ?? [])
+                    }
+                } else {
+                    Fact(icon: "circle", text: "Не в сети · подключится само")
+                }
+            }
+            Spacer(minLength: 8)
+            Button { m.pickFiles(d.id) } label: { Label(d.connected ? "Отправить файлы" : "В очередь", systemImage: "arrow.up.doc") }
+                .controlSize(.large)
+                .help(d.connected ? "Или перетащите файлы на карточку" : "Файлы уйдут, когда устройство подключится")
+        }
+    }
+
+    var tiles: some View {
+        let state = m.screens[d.id]
+        let sound = m.soundTarget == d.id
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 96, maximum: 200), spacing: UI.gap)], spacing: UI.gap) {
+            Tile(icon: "doc.on.clipboard", title: "Дать буфер", hint: "Отправить буфер обмена Mac на устройство") { m.clipboard(d.id) }
+            Tile(icon: "arrow.down.doc", title: "Взять буфер", hint: "Забрать буфер устройства. Подтвердите на нём") { m.send("request", d.id) }
+            if isAndroid(d) {
+                Tile(icon: "rectangle.on.rectangle", title: state == .open ? "Экран открыт" : state == .connecting ? "Отменить" : "Экран",
+                     hint: state == .open ? "Показать окно с экраном устройства"
+                         : state == .connecting ? (d.screen ? "Подтвердите показ на устройстве. Нажмите, чтобы отменить" : "Подключение по отладке Android. Нажмите, чтобы отменить")
+                         : d.screen ? "Экран устройства в окне. Показ подтверждается на устройстве"
+                         : "Окно scrcpy: нужна «Отладка по USB», в первый раз — кабель",
+                     on: state == .open, busy: state == .connecting) {
+                    if state == .connecting { m.closeScreen(d.id) } else { m.openScreen(d) }
+                }
+                .contextMenu {
+                    if state == .open { Button("Закрыть экран") { m.closeScreen(d.id) } }
+                    if d.screen && state == nil { Button("Открыть через scrcpy (отладка Android)") { m.screen.open(d) } }
+                }
+            }
+            if d.audio {
+                Tile(icon: sound ? "speaker.wave.2.fill" : "speaker.wave.2", title: sound ? "Вернуть звук" : "Звук Mac",
+                     hint: !MacSound.supported ? "Нужна macOS 14.2 или новее"
+                         : sound ? "Звук Mac играет на устройстве, колонки Mac молчат. Нажмите, чтобы вернуть" : "Всё, что играет на Mac, — из динамика или наушников устройства",
+                     on: sound, enabled: MacSound.supported) { m.toggleSound(d.id) }
+            }
+            Tile(icon: "folder", title: "Файлы",
+                 hint: d.remoteFiles > 0 ? "Память устройства в Finder: " + (d.remoteFiles == 2 ? "просмотр и изменение" : "только просмотр")
+                     : "Включите на устройстве: Мостик → Устройства → «Показывать файлы на этом ПК»",
+                 enabled: d.remoteFiles > 0) { m.openFiles(d.id) }
+            if d.scan { Tile(icon: "scanner", title: "Сканер", hint: "Снимите документ устройством — PDF откроется здесь") { m.scan(d.id) } }
+            Tile(icon: "bell.and.waves.left.and.right", title: "Найти", hint: "Громкий звук на устройстве, даже в беззвучном режиме") { m.send("ring", d.id) }
+        }
+    }
+
+    // То, что сейчас работает или требует внимания.
+    @ViewBuilder var live: some View {
+        if m.screens[d.id] == .open {
+            Row(icon: "rectangle.on.rectangle", title: "Экран открыт в отдельном окне") { Button("Закрыть") { m.closeScreen(d.id) } }
+        }
+        if let mode = m.desks[d.id] {
+            Row(icon: "display.2", title: mode == 0 ? "Второй экран Mac" : "Управление Mac",
+                subtitle: mode == 0 ? "Монитор \((m.edgeSide(d.id) ?? .right).ofMain) · перетащите туда окна" : "Касания и клавиши устройства идут на Mac") {
+                Button("Закрыть") { m.desk.close(d.id) }
+            }
+        }
+        mouse
+        if !isAndroid(d) {
+            SwitchRow(icon: "cursorarrow.rays", title: "Может управлять этим Mac",
+                      subtitle: m.edgeHostedBy == d.id ? "Сейчас мышь и клавиатура этого компьютера работают на Mac"
+                          : m.edgeAccept.contains(d.id) && m.edgeDenied ? "Не работает: нужен «Универсальный доступ» для «Мостика»" : "",
+                      info: "Мышь и клавиатура этого компьютера перейдут на Mac, если Mac стоит у края его экрана. Ctrl там — это ⌘ здесь.",
+                      isOn: m.edgeAccept.contains(d.id)) { on in
+                if on { m.edgeAccept.insert(d.id) } else { m.edgeAccept.remove(d.id) }
+            }
+        }
+    }
+
+    var mouse: some View {
+        let side = m.edgeSide(d.id)
+        let pc = !isAndroid(d)
+        let text = side != nil && m.edgeDenied ? "Не работает: дайте «Мостику» «Универсальный доступ»"
+            : side == nil ? "Выберите край экрана, у которого стоит устройство"
+            : m.edgeActive == d.id ? "Сейчас \(pc ? "там" : "на устройстве") · назад — обратно за край или \(pc ? "⌃⌥Esc" : "Esc")"
+            : !m.edgeOn ? "Выключено в настройках «Мостика»"
+            : m.desks[d.id] != nil ? "Ждёт: устройство показывает экран Mac"
+            : m.edgeReady.contains(d.id) ? "Готово · проведите мышью за край, файлы бросьте на полосу у края"
+            : m.edgeIssues[d.id] != nil ? { $0.prefix(1).uppercased() + $0.dropFirst() }(EdgeIssue.text(m.edgeIssues[d.id]!, pc: pc))
+            : pc ? "Ждём компьютер: разрешите на нём управление с этого Mac"
+            : "Ждём устройство: включите на нём «Мостик · управление» и «Общая мышь и клавиатура»"
+        return Row(icon: "keyboard", title: "Общая мышь и клавиатура", subtitle: text) {
+            if side != nil && m.edgeDenied { Button("Открыть") { m.openPrivacy("Privacy_Accessibility") } }
+            Picker("Край экрана", selection: Binding(get: { side?.rawValue ?? "" }, set: { m.placeEdge(d.id, EdgeSide(rawValue: $0)) })) {
+                Text("Нет").tag("")
+                ForEach(EdgeSide.allCases) { Text($0.title).tag($0.rawValue) }
+            }
+            .labelsHidden()
+            .frame(width: 110)
+        }
+    }
+
+    var settingsToggle: some View {
+        Button { more.toggle() } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "chevron.right").imageScale(.small).rotationEffect(.degrees(more ? 90 : 0)).frame(width: 22)
+                Text("Настройки устройства")
+                Spacer()
+            }
+            .foregroundColor(.secondary)
+            .padding(.horizontal, UI.pad).padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Настройки устройства, " + (more ? "развёрнуты" : "свёрнуты"))
+    }
+
+    @ViewBuilder var settings: some View {
+        Divider()
+        SwitchRow(icon: "doc.on.clipboard", title: "Автобуфер", subtitle: "Скопированное на Mac сразу появится на устройстве, кроме паролей и кодов",
+                  isOn: d.autoclip) { m.setAutoclip(d.id, $0) }
+        SwitchRow(icon: "arrow.uturn.forward", title: "Продолжить с устройства", subtitle: "Ссылка, скопированная или открытая на нём, — кнопкой «Открыть»",
+                  isOn: !m.handoffOff.contains(d.id)) { on in
+            if on { m.handoffOff.remove(d.id) } else { m.handoffOff.insert(d.id) }
+        }
+        if d.presence {
+            SwitchRow(icon: "bell", title: "Уведомления там, где вы работаете", subtitle: "Пока вы за устройством, на Mac они не всплывают",
+                      info: "Вы за устройством, если Mac 2 минуты без ввода или заблокирован. Уведомления устройства в это время ждут на Mac в списке, без баннера и звука.",
+                      isOn: !m.presenceOff.contains(d.id)) { on in
+                if on { m.presenceOff.remove(d.id) } else { m.presenceOff.insert(d.id) }
+            }
+        }
+        if isAndroid(d) {
+            Row(icon: "display.2", title: "Экран Mac на устройстве", subtitle: "Включается на нём, в карточке Mac: «Второй экран» или «Управлять Mac»")
+            SwitchRow(icon: "moon", title: "«Не беспокоить» вместе с Mac", subtitle: "Включили на одном — включится на другом",
+                      info: "Для Mac нужны две Команды; что именно сделать — в «Настройках» «Мостика», раздел «Телефон».",
+                      isOn: m.dndDevices.contains(d.id)) { m.focus.set(d.id, $0) }
+        }
+        let folders = m.sharedFolders.map(\.name).joined(separator: ", ")
+        SwitchRow(icon: "folder.badge.person.crop", title: "Папки Mac на устройстве",
+                  subtitle: "Увидит: " + (folders.isEmpty ? "ничего, добавьте папки в «Настройках» → «Файлы»" : folders),
+                  isOn: d.files > 0) { m.send("file-share", d.id, $0 ? "1" : "0") }
+        if d.files > 0 {
+            SwitchRow(icon: "pencil", title: "Разрешить изменения", subtitle: "Сохранять, переименовывать и удалять файлы в этих папках",
+                      isOn: d.files == 2) { m.send("file-share", d.id, $0 ? "2" : "1") }
+        }
+        Row(icon: "tray.and.arrow.down", title: "Папка приёма", subtitle: d.folder) {
+            Button { m.openFolder(d.folder) } label: { Image(systemName: "folder") }.help("Открыть папку")
+            Button("Изменить") { m.pickFolder(d.id) }
+        }
+        Row(icon: "info.circle", title: d.model, subtitle: [d.short, d.addr].filter { !$0.isEmpty }.joined(separator: " · "), last: true) {
+            Button("Диагностика") { nav.page = .diagnostics }
+            Button("Забыть…", role: .destructive) {
+                if confirm("Забыть «\(d.name)»?", "Забыть", info: "Очередь отправки на это устройство будет отменена. Для новой связи понадобится сопряжение.") {
+                    m.send("forget", d.id)
+                }
+            }
         }
     }
 }
@@ -539,6 +580,8 @@ struct ShelfPage: View {
     var title: String { mode == .shelf ? "Полка" : mode == .history ? "История буфера" : "Лента" }
 
     var body: some View {
+        // Один раз за отрисовку: отбор и поиск идут по всем записям.
+        let shown = self.shown
         PageScroll {
             if mode == .feed {
                 Picker("", selection: $filter) {
@@ -566,16 +609,20 @@ struct ShelfPage: View {
                 Text(mode == .history && !m.history ? "История выключена" : "Здесь пока пусто")
                     .foregroundColor(.secondary).frame(maxWidth: .infinity).padding(30)
             } else {
-                Card(title: "Записи") {
-                    ForEach(Array(shown.enumerated()), id: \.element.id) { n, i in
-                        ItemRow(i: i, last: n == shown.count - 1)
+                // Строятся только видимые строки.
+                LazyVStack(spacing: 0) {
+                    ForEach(shown) { i in
+                        ItemRow(m: m, i: i, peer: m.device(i.peer)?.name ?? m.name(i.peer),
+                                selected: i.localFile != nil && m.selectedFile == i.localFile, last: i.id == shown.last?.id).equatable()
                     }
                 }
+                .cardBox()
             }
         }
         .navigationTitle(title)
         .quickLookPreview($m.previewURL, in: shown.compactMap { $0.localFile })
-        .onAppear { m.previewList = shown.compactMap { $0.localFile } }
+        .onAppear { m.refreshLocalFiles(); m.previewList = self.shown.compactMap { $0.localFile } }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in m.refreshLocalFiles() }
         .onChange(of: shown.map(\.id)) { _ in
             // Поиск или удаление убрали выделенное из списка — снимаем выделение.
             let list = shown.compactMap { $0.localFile }
@@ -612,10 +659,15 @@ struct ShelfPage: View {
     }
 }
 
-struct ItemRow: View {
-    @EnvironmentObject var m: Model
+/// Не следит за Model: строку перерисовывает только перемена в ней самой.
+struct ItemRow: View, Equatable {
+    let m: Model
     let i: ShelfItem
+    let peer: String
+    let selected: Bool
     let last: Bool
+    @State private var over = false
+    static func == (a: ItemRow, b: ItemRow) -> Bool { a.i == b.i && a.peer == b.peer && a.selected == b.selected && a.last == b.last }
     static let when: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "dd.MM HH:mm"
@@ -628,7 +680,7 @@ struct ItemRow: View {
     }
     var who: String {
         let elsewhere = ["page", "open"].contains(i.kind)
-        var s = (elsewhere ? "на " : i.incoming ? "от " : "для ") + m.name(i.peer)
+        var s = (elsewhere ? "на «" : i.incoming ? "от «" : "для «") + peer + "»"
         if i.kind == "page", let host = URL(string: i.path)?.host { s += " · " + host.replacingOccurrences(of: "www.", with: "") }
         return s
     }
@@ -658,6 +710,14 @@ struct ItemRow: View {
                 }
                 Spacer(minLength: 8)
                 Group {
+                    // Редкие кнопки — слева и при наведении: главные не сдвигаются из-под курсора.
+                    if over || selected {
+                        Button { m.send("edit", i.id, "remove") } label: { Image(systemName: "trash") }.help("Убрать запись")
+                    }
+                    if !i.pending && (over || selected || i.pinned) {
+                        Button { m.send("edit", i.id, "pin") } label: { Image(systemName: i.pinned ? "pin.slash" : "pin") }
+                            .help(i.pinned ? "Открепить" : "Закрепить")
+                    }
                     if i.kind == "image" {
                         Button { m.copyImage(i.path) } label: { Image(systemName: "doc.on.doc") }.help("Копировать картинку")
                     } else if !["file", "open"].contains(i.kind) {
@@ -672,17 +732,19 @@ struct ItemRow: View {
                             Image(systemName: ["link", "page"].contains(i.kind) ? "arrow.up.forward.square" : "arrow.up.doc")
                         }.help("Открыть")
                     }
-                    if !i.pending {
-                        Button { m.send("edit", i.id, "pin") } label: { Image(systemName: i.pinned ? "pin.slash" : "pin") }
-                            .help(i.pinned ? "Открепить" : "Закрепить")
-                    }
-                    Button { m.send("edit", i.id, "remove") } label: { Image(systemName: "trash") }.help("Убрать запись")
                 }
                 .buttonStyle(.borderless)
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
-            .background(fileURL != nil && m.selectedFile == fileURL ? Color.accentColor.opacity(0.15) : Color.clear)
+            .background(selected ? Color.accentColor.opacity(0.15) : over ? Color.primary.opacity(0.04) : Color.clear)
             .contentShape(Rectangle())
+            .onHover { over = $0 }
+            .contextMenu {
+                if let u = openURL { Button("Открыть") { NSWorkspace.shared.open(u) } }
+                if let f = fileURL { Button("Показать в Finder") { NSWorkspace.shared.activateFileViewerSelecting([f]) } }
+                if !i.pending { Button(i.pinned ? "Открепить" : "Закрепить") { m.send("edit", i.id, "pin") } }
+                Button("Убрать запись") { m.send("edit", i.id, "remove") }
+            }
             // Файл: клик — выделить сразу (пробел — просмотр), двойной клик — открыть.
             .onTapGesture {
                 if let f = fileURL { m.select(f) }
@@ -696,8 +758,14 @@ struct ItemRow: View {
 
 // MARK: Настройки
 
+enum SettingsTab: String, CaseIterable, Identifiable {
+    case mac = "Основные", mouse = "Мышь и клавиатура", phone = "Телефон", files = "Файлы"
+    var id: String { rawValue }
+}
+
 struct SettingsPage: View {
     @EnvironmentObject var m: Model
+    @EnvironmentObject var nav: Navigation
     var body: some View {
         // Автозапуск могли поменять в Системных настройках: сверяемся при показе и возвращении в «Мостик».
         content
@@ -710,48 +778,39 @@ struct SettingsPage: View {
     var content: some View {
         PageScroll {
             PermissionsCard()
-            PlacementCard()
-            Card(title: "Файлы") {
-                Row(icon: "tray.and.arrow.down", title: "Папка для принятых файлов", subtitle: m.downloadDir + " / имя устройства · ID") {
-                    Button { m.openFolder(m.downloadDir) } label: { Image(systemName: "folder") }.help("Открыть папку")
-                    Button("Изменить") { m.pickFolder("") }
-                }
-                Row(icon: "photo.on.rectangle", title: "Фото и скриншоты (умные папки)",
-                    subtitle: "«Изображения/Мостик/устройство/альбом» — включается на телефоне", last: true) {
-                    Button { NSWorkspace.shared.open(albumsDir) } label: { Image(systemName: "folder") }.help("Открыть папку")
-                }
+            Picker("Раздел настроек", selection: $nav.settings) {
+                ForEach(SettingsTab.allCases) { Text($0.rawValue).tag($0) }
             }
-            Card(title: "Папки Mac для устройств", subtitle: "Что увидят устройства, которым вы открыли папки Mac (переключатель в карточке устройства).", header: {
-                Button("Добавить папку…") { addFolder() }
-            }) {
-                if m.sharedFolders.isEmpty {
-                    Row(icon: "folder.badge.minus", title: "Ничего не открыто", last: true)
-                }
-                ForEach(Array(m.sharedFolders.enumerated()), id: \.element) { n, f in
-                    Row(icon: "folder", title: f.name, subtitle: f.path, last: n == m.sharedFolders.count - 1) {
-                        Button { m.sharedFolders.removeAll { $0 == f } } label: { Image(systemName: "minus.circle") }
-                            .buttonStyle(.borderless).help("Больше не показывать устройствам")
-                    }
-                }
+            .pickerStyle(.segmented).labelsHidden()
+            switch nav.settings {
+            case .mac: macTab
+            case .mouse: mouseTab
+            case .phone: phoneTab
+            case .files: filesTab
             }
-            Card(title: "Mac", subtitle: "Быстрый получатель — единственное избранное устройство на связи (★), иначе единственное на связи. Без него появится выбор.") {
-                SwitchRow(title: "Открывать «Мостик» при входе в систему",
-                          subtitle: !LoginItem.supported ? "Нужна macOS 13 или новее"
-                            : LoginItem.pending ? "Ждёт разрешения: Системные настройки → Основные → Объекты входа"
-                            : "Служба и значок в строке меню запускаются сами",
-                          isOn: m.loginItem) { on in
-                    if let error = LoginItem.set(on) { m.notify("Автозапуск", error) }
-                    m.loginItem = LoginItem.enabled
+        }
+        .navigationTitle("Настройки")
+    }
+
+    @ViewBuilder var macTab: some View {
+        Card(title: "Запуск и защита") {
+            SwitchRow(icon: "power", title: "Открывать при входе в систему",
+                      subtitle: !LoginItem.supported ? "Нужна macOS 13 или новее"
+                        : LoginItem.pending ? "Ждёт разрешения: Системные настройки → Основные → Объекты входа" : "",
+                      isOn: m.loginItem) { on in
+                if let error = LoginItem.set(on) { m.notify("Автозапуск", error) }
+                m.loginItem = LoginItem.enabled
+            }
+            Row(icon: "lock", title: "Блокировать Mac, когда вы уходите", subtitle: "Если это устройство пропало со связи",
+                info: "Устройство пропало со связи и не вернулось — Mac блокируется. Заметить уход сеть может до 2 минут, плюс задержка. Не блокирует, если за Mac работают или смотрят видео.", last: true) {
+                Picker("Устройство", selection: $m.awayDevice) {
+                    Text("Выключено").tag("")
+                    ForEach(m.paired) { Text($0.name).tag($0.id) }
                 }
-                Row(title: "Блокировать Mac, когда уходите с устройством",
-                    subtitle: "Устройство пропало со связи и не вернулось — Mac блокируется. Заметить уход сеть может до 2 минут — плюс к задержке. Не блокирует, если за Mac работают или смотрят видео.") {
-                    Picker("", selection: $m.awayDevice) {
-                        Text("Выключено").tag("")
-                        ForEach(m.paired) { Text($0.name).tag($0.id) }
-                    }
-                    .labelsHidden()
-                    .frame(width: 160)
-                    Picker("", selection: $m.awayDelay) {
+                .labelsHidden()
+                .frame(width: 150)
+                if !m.awayDevice.isEmpty {
+                    Picker("Задержка", selection: $m.awayDelay) {
                         Text("через 30 с").tag(30)
                         Text("через 1 мин").tag(60)
                         Text("через 3 мин").tag(180)
@@ -759,62 +818,79 @@ struct SettingsPage: View {
                     }
                     .labelsHidden()
                     .frame(width: 120)
-                    .disabled(m.awayDevice.isEmpty)
-                }
-                SwitchRow(title: "Горячие клавиши",
-                          subtitle: Hotkeys.keys.map(\.title).joined(separator: "\n")
-                            + (m.hotkeysBusy.isEmpty ? "" : "\nЗаняты другой программой: " + m.hotkeysBusy.map { String($0.prefix(3)) }.joined(separator: ", ")),
-                          isOn: m.hotkeysOn) { m.hotkeysOn = $0 }
-                SwitchRow(title: "Заряд устройства в строке меню",
-                          subtitle: "Процент быстрого получателя рядом со значком; файлы, брошенные на значок, уходят ему", isOn: m.batteryInBar) { m.batteryInBar = $0 }
-                SwitchRow(title: "Предупреждать о низком заряде",
-                          subtitle: "Уведомления, когда у устройства 15 % и 5 % и оно не заряжается", last: true, isOn: m.batteryWarn) { m.batteryWarn = $0 }
-            }
-            Card(title: "Телефон на Mac") {
-                SwitchRow(title: "Музыка телефона в «Сейчас играет»",
-                          subtitle: "Что играет на телефоне — в Пункте управления Mac; кнопки и медиаклавиши управляют плеером телефона. На телефоне нужен доступ к уведомлениям для «Мостика».",
-                          isOn: m.phoneMediaOn) { m.phoneMediaOn = $0 }
-                Row(icon: "moon", title: "«Не беспокоить» вместе с телефоном",
-                    subtitle: m.dndDenied
-                        ? "Чтобы видеть «Фокус» Mac, дайте «Мостику» «Полный доступ к диску». Включается в карточке устройства."
-                        : "Включается в карточке устройства. На Mac «Фокус» от телефона включают Команды «\(FocusSync.onShortcut)» и «\(FocusSync.offShortcut)» (действие «Включить/выключить фокус»); на телефоне нужен «Доступ к режиму „Не беспокоить“».") {
-                    if m.dndDenied {
-                        Button("Открыть") {
-                            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!)
-                        }
-                    }
-                }
-                Row(icon: "phone", title: "Звонки телефона",
-                    subtitle: "Входящий звонок — уведомление с «Отклонить» и «Ответить на телефоне». Включается на телефоне: «Мостик» → карточка Mac → «Звонки на …» (нужен доступ к уведомлениям).",
-                    last: true) { EmptyView() }
-            }
-            Card(title: "Продолжить на устройстве") {
-                SwitchRow(title: "Предлагать открытые PDF, видео и музыку",
-                          subtitle: "Просмотр, Skim, QuickTime и VLC: устройство откроет файл с той же страницы или секунды, а вернёт — сюда. macOS один раз спросит разрешение управлять этими программами.",
-                          last: true, isOn: m.continueOn) { m.continueOn = $0 }
-            }
-            Card(title: "Клавиатура и мышь", subtitle: "Устройство ставится к краю экрана в его карточке. Курсор, ушедший за этот край, управляет устройством без отладки; назад — обратно за край или Esc. С соседнего компьютера Esc заменяет ⌃⌥Esc.") {
-                SwitchRow(title: "Общая мышь и клавиатура",
-                          subtitle: "На устройстве нужна служба «Мостик · управление» (специальные возможности Android), на Mac — «Универсальный доступ» для «Мостика»",
-                          last: true, isOn: m.edgeOn) { m.edgeOn = $0 }
-            }
-            Card(title: "Служба") {
-                Row(icon: "antenna.radiowaves.left.and.right", title: "Найти устройства", subtitle: "Обновить список устройств в сети") {
-                    Button("Обновить") { m.send("refresh") }
-                }
-                Row(icon: "bell", title: "Уведомления", subtitle: "Баннеры, звук и кнопки ответа настраиваются в системных настройках", last: true) {
-                    Button("Открыть") {
-                        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.notifications")!)
-                    }
-                }
-            }
-            Card(title: "О программе") {
-                Row(icon: "", title: "Мостик", subtitle: "Прямой обмен между телефоном, планшетом и компьютером в локальной сети, без облака", last: true) {
-                    Link("Исходный код", destination: repoURL)
                 }
             }
         }
-        .navigationTitle("Настройки")
+        Card(title: "Строка меню и клавиши") {
+            SwitchRow(icon: "keyboard", title: "Горячие клавиши",
+                      subtitle: Hotkeys.keys.map(\.title).joined(separator: "\n")
+                        + (m.hotkeysBusy.isEmpty ? "" : "\nЗаняты другой программой: " + m.hotkeysBusy.map { String($0.prefix(3)) }.joined(separator: ", ")),
+                      info: "Быстрый получатель — единственное избранное устройство на связи (★), иначе единственное на связи. Без него появится выбор.",
+                      isOn: m.hotkeysOn) { m.hotkeysOn = $0 }
+            SwitchRow(icon: "battery.75", title: "Заряд устройства в строке меню", subtitle: "Файлы, брошенные на значок, уходят этому же устройству",
+                      isOn: m.batteryInBar) { m.batteryInBar = $0 }
+            SwitchRow(icon: "battery.25", title: "Предупреждать о низком заряде", subtitle: "На 15 % и 5 %, если устройство не заряжается", last: true,
+                      isOn: m.batteryWarn) { m.batteryWarn = $0 }
+        }
+        Card(title: "О программе") {
+            Row(icon: "bell", title: "Уведомления", subtitle: "Баннеры, звук и кнопки ответа — в системных настройках") {
+                Button("Открыть") { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.notifications")!) }
+            }
+            Row(icon: "info.circle", title: "Мостик \(Build.version)", subtitle: "Прямой обмен в локальной сети, без облака", last: true) {
+                Link("Исходный код", destination: repoURL)
+            }
+        }
+    }
+
+    @ViewBuilder var mouseTab: some View {
+        Card(title: "") {
+            SwitchRow(icon: "cursorarrow.rays", title: "Общая мышь и клавиатура", subtitle: "Курсор уходит за край экрана на устройство. Назад — обратно за край или Esc",
+                      info: "На устройстве нужна служба «Мостик · управление» (специальные возможности Android), на Mac — «Универсальный доступ» для «Мостика». С соседнего компьютера вместо Esc — ⌃⌥Esc.",
+                      last: true, isOn: m.edgeOn) { m.edgeOn = $0 }
+        }
+        PlacementCard()
+    }
+
+    @ViewBuilder var phoneTab: some View {
+        Card(title: "На Mac с телефона") {
+            Row(icon: "phone", title: "Звонки и сообщения", subtitle: "Включаются на телефоне: «Мостик» → карточка Mac → «Включить»",
+                info: "Входящий звонок — уведомление с «Отклонить» и «Ответить на телефоне», пропущенные и сообщения — обычные уведомления. На телефоне нужен доступ к уведомлениям для «Мостика».")
+            SwitchRow(icon: "music.note", title: "Музыка телефона в «Сейчас играет»", subtitle: "Кнопки Пункта управления и медиаклавиши управляют плеером телефона",
+                      info: "На телефоне нужен доступ к уведомлениям для «Мостика».", isOn: m.phoneMediaOn) { m.phoneMediaOn = $0 }
+            Row(icon: "moon", title: "«Не беспокоить» вместе с телефоном",
+                subtitle: m.dndDenied ? "Чтобы видеть «Фокус» Mac, нужен «Полный доступ к диску»" : "Включается в настройках устройства",
+                info: "На Mac «Фокус» от телефона включают Команды «\(FocusSync.onShortcut)» и «\(FocusSync.offShortcut)» (действие «Включить/выключить фокус»); на телефоне нужен «Доступ к режиму „Не беспокоить“».", last: true) {
+                if m.dndDenied { Button("Открыть") { m.openPrivacy("Privacy_AllFiles") } }
+            }
+        }
+        Card(title: "С Mac на телефон") {
+            SwitchRow(icon: "play.rectangle", title: "Предлагать открытые PDF, видео и музыку", subtitle: "Устройство откроет файл с той же страницы или секунды",
+                      info: "Просмотр, Skim, QuickTime и VLC. С устройства файл можно вернуть сюда. macOS один раз спросит разрешение управлять этими программами.",
+                      last: true, isOn: m.continueOn) { m.continueOn = $0 }
+        }
+    }
+
+    @ViewBuilder var filesTab: some View {
+        Card(title: "Куда приходит") {
+            Row(icon: "tray.and.arrow.down", title: "Принятые файлы", subtitle: m.downloadDir + " / имя устройства · ID") {
+                Button { m.openFolder(m.downloadDir) } label: { Image(systemName: "folder") }.help("Открыть папку")
+                Button("Изменить") { m.pickFolder("") }
+            }
+            Row(icon: "photo.on.rectangle", title: "Фото и скриншоты", subtitle: "«Изображения/Мостик» · включается на телефоне в «Умных папках»", last: true) {
+                Button { NSWorkspace.shared.open(albumsDir) } label: { Image(systemName: "folder") }.help("Открыть папку")
+            }
+        }
+        Card(title: "Папки Mac для устройств", subtitle: "Их увидят устройства, которым вы это разрешили в карточке", header: {
+            Button("Добавить папку…") { addFolder() }
+        }) {
+            if m.sharedFolders.isEmpty { Row(icon: "folder.badge.minus", title: "Ничего не открыто", last: true) }
+            ForEach(Array(m.sharedFolders.enumerated()), id: \.element) { n, f in
+                Row(icon: "folder", title: f.name, subtitle: f.path, last: n == m.sharedFolders.count - 1) {
+                    Button { m.sharedFolders.removeAll { $0 == f } } label: { Image(systemName: "minus.circle") }
+                        .buttonStyle(.borderless).help("Больше не показывать устройствам")
+                }
+            }
+        }
     }
     func addFolder() {
         let panel = NSOpenPanel()
@@ -832,7 +908,7 @@ struct SettingsPage: View {
 extension ShelfItem {
     /// Файл или картинка записи, если он есть на этом Mac.
     var localFile: URL? {
-        ["file", "image"].contains(kind) && FileManager.default.fileExists(atPath: path) ? URL(fileURLWithPath: path) : nil
+        onDisk ? URL(fileURLWithPath: path) : nil
     }
 }
 
@@ -872,46 +948,54 @@ struct PermissionsCard: View {
 struct PlacementCard: View {
     @EnvironmentObject var m: Model
     var body: some View {
-        Card(title: "Расположение устройств",
-             subtitle: "Где стоит устройство относительно экрана Mac. Курсор, ушедший за этот край, управляет им; файл, перетащенный к краю, уходит на него.") {
-            VStack(spacing: 8) {
+        Card(title: "Где стоят устройства", subtitle: "Нажмите на край и выберите устройство. Файл, перетащенный к краю, тоже уйдёт на него") {
+            VStack(spacing: 6) {
                 tile(.top)
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     tile(.left)
-                    VStack(spacing: 2) {
-                        Image(systemName: "laptopcomputer").font(.title2)
-                        Text("Этот Mac").font(.headline)
+                    VStack(spacing: 4) {
+                        Image(systemName: "laptopcomputer").font(.system(size: 34)).foregroundColor(.accentColor)
+                        Text("Этот Mac").font(.callout)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 66)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.accentColor.opacity(0.12)))
+                    .frame(width: 170, height: 96)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.accentColor.opacity(0.1)))
                     tile(.right)
                 }
                 tile(.bottom)
                 if m.edgeDenied && !m.edgeSides.isEmpty {
-                    Label("Курсор не перейдёт: нужен «Универсальный доступ» (см. «Разрешения macOS» выше)", systemImage: "exclamationmark.triangle")
-                        .font(.caption).foregroundColor(.orange)
+                    Label("Курсор не перейдёт: нужен «Универсальный доступ»", systemImage: "exclamationmark.triangle.fill").font(.callout)
                 }
             }
-            .padding(12)
+            .frame(maxWidth: .infinity)
+            .padding(UI.pad)
         }
     }
 
+    /// Сторона экрана: кто там стоит и готов ли он. Нажатие — выбор устройства.
     func tile(_ side: EdgeSide) -> some View {
         let fp = m.edgeSides[side.rawValue]
         let d = fp.flatMap { m.device($0) }
-        let status = d == nil ? "＋" : (d!.connected ? (m.edgeReady.contains(d!.id) ? "● " : "◐ ") : "○ ") + d!.name
-        return Menu {
-            Button("Никого") { if let fp = fp { m.placeEdge(fp, nil) } }
-            ForEach(m.paired) { dev in
-                Button(dev.name) { m.placeEdge(dev.id, side) }
+        let ready = d.map { $0.connected && m.edgeReady.contains($0.id) } ?? false
+        let state = d == nil ? "Свободно" : !d!.connected ? "Не в сети" : ready ? "Готово" : "Ждём устройство"
+        return ZStack {
+            RoundedRectangle(cornerRadius: 10).fill(d == nil ? Color.clear : Color.primary.opacity(0.045))
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(ready ? UI.good : UI.line, style: StrokeStyle(lineWidth: ready ? 1.5 : 1, dash: d == nil ? [5, 4] : []))
+            VStack(spacing: 3) {
+                Image(systemName: d == nil ? "plus" : DeviceBadge(d: d!).icon).font(.system(size: 18)).foregroundColor(d == nil ? .secondary : .accentColor)
+                Text(d?.name ?? side.title).font(.callout).lineLimit(1)
+                Text(d == nil ? state : side.title + " · " + state.lowercased()).font(.caption).foregroundColor(.secondary).lineLimit(1)
             }
-        } label: {
-            // Меню в стиле кнопки показывает одну строку: сторона и устройство вместе.
-            Text(side.title + ": " + status).lineLimit(1)
+            .padding(.horizontal, 6)
+            // Меню поверх рисунка, во всю плитку: без размера у подписи нажималась бы одна точка в середине.
+            Menu {
+                Button("Никого") { if let fp = fp { m.placeEdge(fp, nil) } }
+                ForEach(m.paired) { dev in Button(dev.name) { m.placeEdge(dev.id, side) } }
+            } label: { Color.clear.frame(width: 170, height: 78).contentShape(Rectangle()) }
+                .buttonStyle(.plain).menuIndicator(.hidden)
+                .accessibilityLabel("\(side.title): \(d?.name ?? "свободно"), \(state)")
         }
-        .menuStyle(.borderlessButton)
-        .frame(maxWidth: 220)
-        .background(RoundedRectangle(cornerRadius: 10).stroke(Color(nsColor: .separatorColor)))
-        .help(d == nil ? "Выберите устройство у этого края" : "● готово · ◐ ждём устройство · ○ не на связи")
+        .frame(width: 170, height: 78)
+        .help(d == nil ? "Выберите устройство у этого края" : state)
     }
 }

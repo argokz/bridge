@@ -48,23 +48,43 @@ struct Device: Identifiable, Equatable {
     }
 }
 
-struct ShelfItem: Identifiable {
+struct ShelfItem: Identifiable, Equatable {
     var id = "", peer = "", kind = "", text = "", path = ""
     var incoming = false, pinned = false, pending = false
     var time = Date()
+    /// Файл записи есть на этом Mac (узнаётся один раз, а не при каждой отрисовке; см. refreshLocalFiles).
+    var onDisk = false
     init(_ o: Object) {
         id = o["id"] as? String ?? ""; peer = o["peer"] as? String ?? ""; kind = o["kind"] as? String ?? ""
         text = o["text"] as? String ?? ""; path = o["path"] as? String ?? ""
         incoming = o["incoming"] as? Bool ?? false; pinned = o["pinned"] as? Bool ?? false
         pending = o["pending"] as? Bool ?? false
         time = Date(timeIntervalSince1970: o["time"] as? Double ?? 0)
+        checkDisk()
     }
+    mutating func checkDisk() { onDisk = ["file", "image"].contains(kind) && FileManager.default.fileExists(atPath: path) }
     var isClip: Bool { kind == "clip" || kind == "image" }
     var isPhoto: Bool { kind == "image" || (kind == "file" && isImageFile(path)) }
 }
 
 struct Transfer: Identifiable {
     var id: Int, source: String, name: String, done: Double, total: Double, incoming: Bool
+    /// Скорость, байт/с, сглаженная; когда и с чего замеряли.
+    var rate = 0.0, at = Date(), from = 0.0
+    init(id: Int, source: String, name: String, done: Double, total: Double, incoming: Bool) {
+        self.id = id; self.source = source; self.name = name; self.done = done; self.total = total; self.incoming = incoming
+        from = done
+    }
+    mutating func measure(after old: Transfer?, now: Date = Date()) {
+        at = now
+        // Запись из очереди (ещё ничего не ушло) — не начало отсчёта: ожидание и докачанное раньше — не скорость.
+        guard let old = old, old.done > 0, done >= old.from else { return }
+        let dt = now.timeIntervalSince(old.at)
+        // Копим полсекунды: по коротким отрезкам скорость скачет.
+        guard dt >= 0.5 else { rate = old.rate; at = old.at; from = old.from; return }
+        let speed = (done - old.from) / dt
+        rate = old.rate == 0 ? speed : old.rate * 0.6 + speed * 0.4
+    }
 }
 
 struct Offer {
@@ -88,7 +108,14 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     @Published var downloadDir = ""
     @Published var history = false
     @Published var items: [ShelfItem] = []
-    @Published var transfers: [Int: Transfer] = [:]
+    let flow = Flow()
+    var transfers: [Int: Transfer] {
+        get { flow.transfers }
+        set { flow.transfers = newValue }
+    }
+    /// Последние задержки каждого устройства, мс (для линии в карточке).
+    private(set) var latency: [String: [Int]] = [:]
+    var latencyAt = Date.distantPast
     @Published var offer: Offer? {
         didSet { if offer == nil && oldValue != nil { notices.removeDeliveredNotifications(withIdentifiers: ["offer"]) } }
     }
@@ -166,7 +193,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     @Published var awayDelay: Int { didSet { UserDefaults.standard.set(awayDelay, forKey: "awayDelay"); updateAway() } }
     lazy var away: AwayLock = {
         let a = AwayLock { [weak self] name, ok in
-            if ok { self?.notify("Mac заблокирован", "«\(name)» ушёл со связи. Выключить — настройки «Мостика» → Mac.") }
+            if ok { self?.notify("Mac заблокирован", "«\(name)» ушёл со связи. Выключить — настройки «Мостика» → Основные.") }
             else { self?.notify("Mac не заблокирован", "«\(name)» ушёл со связи, но экран только погас: включите «Запрашивать пароль сразу» в настройках экрана блокировки.") }
         }
         // Открыт экран устройства, второй экран или мышь на нём — оно рядом, даже если связь моргнула.
@@ -380,8 +407,9 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
             }
         }
         // У macOS нет события «буфер изменился»: сверяем счётчик изменений, это дёшево.
-        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.watchClipboard() }
-        Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.watchPresence() }
+        // Допуск даёт системе собирать пробуждения вместе — меньше расход батареи.
+        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.watchClipboard() }.tolerance = 0.1
+        Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.watchPresence() }.tolerance = 0.5
         DispatchQueue.global(qos: .utility).async { recoverRecordings() }
     }
     func stop() {
@@ -454,9 +482,11 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         if let s = e["state"] as? Object { receiveState(s); return }
         let name = device(source)?.name ?? "Мостик"
         if let id = e["progress"] as? Int {
-            transfers[id] = Transfer(id: id, source: source, name: e["name"] as? String ?? "",
-                                     done: e["done"] as? Double ?? 0, total: e["total"] as? Double ?? 0,
-                                     incoming: e["incoming"] as? Bool ?? false)
+            var t = Transfer(id: id, source: source, name: e["name"] as? String ?? "",
+                             done: e["done"] as? Double ?? 0, total: e["total"] as? Double ?? 0,
+                             incoming: e["incoming"] as? Bool ?? false)
+            t.measure(after: transfers[id])
+            transfers[id] = t
             return
         }
         if let uri = e["files_uri"] as? String { mountFiles(uri, name); return }
@@ -519,16 +549,31 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
             fileDone(e, source, name)
         }
     }
+    /// Файлы могли убрать или вернуть в Finder.
+    func refreshLocalFiles() {
+        var list = items
+        for n in list.indices { list[n].checkDisk() }
+        if list != items { items = list }
+    }
     func receiveState(_ s: Object) {
         hostReady = true
-        devices = (s["devices"] as? [Object] ?? []).map(Device.init)
+        let fresh = (s["devices"] as? [Object] ?? []).map(Device.init)
+        // Замеры — не чаще раза в 3 секунды: состояния приходят и пачками.
+        if Date().timeIntervalSince(latencyAt) > 3 {
+            latencyAt = Date()
+            latency = latency.filter { id, _ in fresh.contains { $0.id == id && $0.connected } }
+            for d in fresh where d.paired && d.connected { latency[d.id] = Array(((latency[d.id] ?? []) + [d.rtt]).suffix(24)) }
+        }
+        // Каждая запись в @Published перерисовывает окно: пишем только перемены.
+        if fresh != devices { devices = fresh }
         if s["devices"] is [Object] {
             // Забыли компьютер — забываем и разрешение управлять Mac: после нового сопряжения его дают заново.
             let keep = edgeAccept.intersection(devices.filter(\.paired).map(\.id))
             if keep != edgeAccept { edgeAccept = keep }
         }
-        searching = s["searching"] as? Bool ?? false
-        downloadDir = s["download_dir"] as? String ?? downloadDir
+        let looking = s["searching"] as? Bool ?? false
+        if looking != searching { searching = looking }
+        if let dir = s["download_dir"] as? String, dir != downloadDir { downloadDir = dir }
         let online = Set(devices.filter(\.connected).map(\.id))
         desk.keep(online)
         updateEdges()
@@ -550,7 +595,8 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         if let t = sound.target, !online.contains(t) { sound.stop(tell: false) }
         // Телефон на минуту ушёл со связи — ссылка от этого не хуже; убираем, только если устройство забыли или прошло 15 минут.
         if let o = offer, s["devices"] is [Object], device(o.source)?.paired != true || Date().timeIntervalSince(o.at) >= 900 { offer = nil }
-        transfers = transfers.filter { online.contains($0.value.source) }
+        let left = transfers.filter { online.contains($0.value.source) }
+        if left.count != transfers.count { transfers = left }
         if let token = s["request_id"] as? String, let code = s["pairing_code"] as? String,
            let name = s["pairing_name"] as? String, token != prompted {
             prompted = token
@@ -1015,7 +1061,7 @@ extension Model {
             // Сообщаем, когда устройство точно согласилось (иначе за секунду придёт отказ).
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
                 guard let self = self, self.sound.target == fp else { return }
-                self.notify("Звук Mac на «\(self.name(fp))»", "Колонки Mac молчат. Вернуть — «Вернуть на Mac» в карточке устройства или «Вернуть на компьютер» на устройстве.")
+                self.notify("Звук Mac на «\(self.name(fp))»", "Колонки Mac молчат. Вернуть — «Вернуть звук» в карточке устройства или «Вернуть на компьютер» на устройстве.")
             }
         } catch {
             notify("\(name(fp)): звук не включён", error.localizedDescription)
