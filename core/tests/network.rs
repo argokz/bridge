@@ -1309,3 +1309,84 @@ async fn device_screen_quality_and_turn_need_an_open_show() {
     sleep(Duration::from_millis(100)).await;
     assert_eq!(failed().len(), 1);
 }
+
+/// Разблокировка показанного устройства (mostik/17): только у открытого показа, в обе стороны.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_unlock_needs_an_open_show() {
+    let (pc, tab) = (TestNode::new("Mac"), TestNode::new("Телефон"));
+    pair(&pc, &tab).await;
+    assert!(pc.node.state().devices.iter().any(|d| d.id == tab.id() && d.screen_lock));
+    assert!(!pc.node.screen_unlock(tab.id(), "1234".into()), "экран не открыт");
+    tab.node.desk_lock(pc.id(), 1, 1, String::new());
+
+    let video = Arc::new(Frames::default());
+    assert!(pc.node.screen_start(tab.id(), 1920, 1920, 60, 12000, video.clone()));
+    assert!(!pc.node.screen_unlock(tab.id(), "9".repeat(300)), "слишком длинный код");
+    assert!(pc.node.screen_unlock(tab.id(), String::new()));
+    assert!(pc.node.screen_unlock(tab.id(), "1234".into()));
+    let asked = || tab.log.0.lock().unwrap().iter().filter_map(|(_, e)| match e { Event::DeskUnlock { secret } => Some(secret.clone()), _ => None }).collect::<Vec<_>>();
+    wait(|| asked() == ["", "1234"]).await;
+    tab.node.desk_lock(pc.id(), 9, 0, String::new());
+    tab.node.desk_lock(pc.id(), 1, 1, "Код не подошёл".into());
+    tab.node.desk_lock(pc.id(), 0, 0, String::new());
+    let told = || pc.log.0.lock().unwrap().iter().filter_map(|(_, e)| match e { Event::DeskLock { state, kind, reason } => Some((*state, *kind, reason.clone())), _ => None }).collect::<Vec<_>>();
+    wait(|| told() == [(1, 1, "Код не подошёл".to_string()), (0, 0, String::new())]).await;
+
+    pc.node.desk_stop(tab.id());
+    assert!(!pc.node.screen_unlock(tab.id(), "1234".into()));
+    wait(|| tab.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::DeskStopped))).await;
+    tab.node.desk_lock(pc.id(), 1, 1, "поздно".into());
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(told().len(), 2);
+}
+
+/// Зритель не успевает показывать: устройство пропускает кадры и снижает битрейт, а потом догоняет с опорного.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_viewer_gets_fresh_frames_not_a_backlog() {
+    struct Slow(Frames, std::sync::atomic::AtomicBool);
+    impl VideoSink for Slow {
+        fn on_frame(&self, data: Vec<u8>, pts_us: u64) {
+            if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            self.0.on_frame(data, pts_us);
+        }
+        fn on_end(&self, reason: String) {
+            self.0.on_end(reason);
+        }
+    }
+    let (pc, tab) = (TestNode::new("Mac"), TestNode::new("Телефон"));
+    pair(&pc, &tab).await;
+    let video = Arc::new(Slow(Frames::default(), true.into()));
+    assert!(pc.node.screen_start(tab.id(), 1920, 1920, 60, 12000, video.clone()));
+    wait(|| tab.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::DeskRequest { .. }))).await;
+    let start = std::time::Instant::now();
+    let mut worst = 0;
+    let send = |n: u64, worst: &mut u64| {
+        let key = n == 0 || tab.node.desk_needs_key(pc.id());
+        let mut f = vec![0, 0, 0, 1, if key { 0x65 } else { 0x41 }, 7];
+        f.resize(20_000, 7);
+        assert!(tab.node.desk_frame(pc.id(), f, start.elapsed().as_micros() as u64));
+        if let Some((_, pts)) = video.0 .0.lock().unwrap().last() {
+            *worst = (*worst).max(start.elapsed().as_micros() as u64 - pts);
+        }
+    };
+    for n in 0..150 {
+        send(n, &mut worst);
+        sleep(Duration::from_millis(16)).await;
+    }
+    assert!(tab.node.desk_rate(pc.id()) < 100);
+    // Без учёта кадров за это время накопилось бы больше полутора секунд.
+    assert!(worst < 1_000_000, "отставание {worst} мкс");
+    video.1.store(false, std::sync::atomic::Ordering::SeqCst);
+    sleep(Duration::from_millis(1200)).await;
+    let before = video.0 .0.lock().unwrap().len();
+    for n in 1..30 {
+        send(n, &mut worst);
+        sleep(Duration::from_millis(16)).await;
+    }
+    sleep(Duration::from_millis(200)).await;
+    let v = video.0 .0.lock().unwrap();
+    assert!(v.len() > before + 20, "показ продолжился: {} → {}", before, v.len());
+    assert_eq!(v[before].0[4], 0x65, "после пропуска — с опорного");
+}

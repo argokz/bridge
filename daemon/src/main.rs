@@ -515,7 +515,8 @@ async fn on_event(app: &Arc<App>, source: String, e: Event) {
         // Звук устройства на ПК пока не играем: ПК только отдаёт свой звук.
         Event::AudioStart { .. } => {}
         // Звук к экрану, качество и поворот просят у телефона, не у ПК.
-        Event::DeskSound { .. } | Event::DeskQuality { .. } | Event::DeskTurn { .. } | Event::DeskTurnFailed { .. } => {}
+        Event::DeskSound { .. } | Event::DeskQuality { .. } | Event::DeskTurn { .. } | Event::DeskTurnFailed { .. }
+        | Event::DeskLock { .. } | Event::DeskUnlock { .. } => {}
         // Сканирует устройство, ПК только просит.
         Event::ScanRequest => {}
         Event::AudioStopped => {

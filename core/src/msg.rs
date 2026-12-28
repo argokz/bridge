@@ -204,6 +204,14 @@ pub enum Msg {
     DeskTurn { turn: u8 },
     /// 16: устройство не повернуло экран и вернулось к AUTO.
     DeskTurnFailed { turn: u8, reason: String },
+    /// 17: зритель показал столько кадров этого видеопотока: источник видит, сколько ещё в пути.
+    DeskSeen { frames: u32 },
+    /// 17: экран показываемого устройства: lock::OPEN, LOCKED, ASLEEP; kind — чем открывается (lock::PIN …),
+    /// reason — почему отсюда не открыть или почему не вышло.
+    DeskLock { state: u8, kind: u8, reason: String },
+    /// 17: разблокировать показываемое устройство. Пусто — разбудить и показать ввод кода; иначе код,
+    /// пароль или точки узора (1–9, по порядку). Нигде не хранится.
+    DeskUnlock { secret: String },
 }
 
 /// Наибольшая обложка трека.
@@ -226,6 +234,22 @@ pub mod turn {
     pub const PORTRAIT: u8 = 1;
     pub const LANDSCAPE: u8 = 2;
 }
+
+/// Блокировка показываемого устройства (Msg::DeskLock). Значения выбирает само устройство.
+#[allow(dead_code)]
+pub mod lock {
+    pub const OPEN: u8 = 0;
+    pub const LOCKED: u8 = 1;
+    /// Экран погашен.
+    pub const ASLEEP: u8 = 2;
+    /// Чем открывается: пока неизвестно.
+    pub const UNKNOWN: u8 = 0;
+    pub const PIN: u8 = 1;
+    pub const PASSWORD: u8 = 2;
+    pub const PATTERN: u8 = 3;
+}
+/// Самый длинный код разблокировки.
+pub const MAX_SECRET: usize = 256;
 
 /// Звонки (Msg::Call и Msg::CallControl).
 pub mod call {

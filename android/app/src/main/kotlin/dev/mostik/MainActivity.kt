@@ -213,6 +213,9 @@ internal val requestedTab = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
                                         Toggle("Показывать экран на «${d.name}» (каждый раз с вопросом)", "screen:${d.id}", true) {
                                             if (!c.allowed(d.id, "screen")) ScreenShare.revoked(c, d.id)
                                         }
+                                        Toggle("Разблокировка с компьютера: пока экран открыт на «${d.name}», код можно набрать там", "unlock:${d.id}", false) {
+                                            ScreenService.current?.lockChanged()
+                                        }
                                         Toggle("Разрешить звуковой поиск", "ring:${d.id}", false)
                                         SmartFolders(d)
                                         if (d.connected) TextButton({ Core.node?.requestClip(d.id) }) { Text("Запросить буфер") }
@@ -253,7 +256,7 @@ internal val requestedTab = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
             if (Core.node?.unpair(d.id) == true) {
                 Storage.choose(c, d.id, null)
                 c.prefs().edit().apply {
-                    listOf("notices","calls","noticeSetup","phoneSetup","clip","ring","handoff","edge").forEach { remove("$it:${d.id}") }
+                    listOf("notices","calls","noticeSetup","phoneSetup","clip","ring","handoff","edge","unlock").forEach { remove("$it:${d.id}") }
                 AutoSync.forget(c, d.id)
                 }.apply()
             }

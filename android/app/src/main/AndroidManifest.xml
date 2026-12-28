@@ -3,6 +3,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- Экран открыт на компьютере: не гасить устройство и не давать Wi‑Fi дремать. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
@@ -50,6 +52,9 @@
         <activity android:name=".ScanActivity" android:exported="false" android:theme="@style/Mostik"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:launchMode="singleTop" />
         <activity android:name=".ScreenActivity" android:exported="false"
+            android:theme="@style/Mostik.Invisible" android:excludeFromRecents="true" android:taskAffinity=""
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden" />
+        <activity android:name=".UnlockActivity" android:exported="false"
             android:theme="@style/Mostik.Invisible" android:excludeFromRecents="true" android:taskAffinity=""
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden" />
         <activity android:name=".SoundActivity" android:exported="false"

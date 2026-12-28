@@ -18,7 +18,7 @@ let secretTypes: Set<String> = ["org.nspasteboard.ConcealedType", "org.nspastebo
 struct Device: Identifiable, Equatable {
     var id = "", name = "", model = "", addr = "", folder = ""
     var connected = false, paired = false, favorite = false, autoclip = false
-    var shelf = false, scan = false, presence = false, active = false, charging = false, audio = false, screen = false, screenSound = false, screenView = false
+    var shelf = false, scan = false, presence = false, active = false, charging = false, audio = false, screen = false, screenSound = false, screenView = false, screenLock = false
     var battery = -1, rtt = 0, files = 0, remoteFiles = 0
     init(_ o: Object) {
         id = o["id"] as? String ?? ""; name = o["name"] as? String ?? ""; model = o["model"] as? String ?? ""
@@ -32,6 +32,7 @@ struct Device: Identifiable, Equatable {
         screen = o["screen"] as? Bool ?? false
         screenSound = o["screen_sound"] as? Bool ?? false
         screenView = o["screen_view"] as? Bool ?? false
+        screenLock = o["screen_lock"] as? Bool ?? false
         battery = o["battery"] as? Int ?? -1; rtt = o["rtt_ms"] as? Int ?? 0
         files = o["files"] as? Int ?? 0; remoteFiles = o["remote_files"] as? Int ?? 0
     }
@@ -503,6 +504,10 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         if let n = e["notif"] as? Object { phoneNotif(n, source, name); return }
         if let reason = e["screen_end"] as? String { phoneScreen.ended(source, e["session"] as? Int ?? 0, reason); return }
         if let reason = e["screen_turn_failed"] as? String { phoneScreen.turnFailed(source, e["turn"] as? Int ?? 0, reason); return }
+        if let lock = e["screen_lock"] as? Object {
+            phoneScreen.locked(source, PhoneLock(state: lock["state"] as? Int ?? 0, kind: lock["kind"] as? Int ?? 0, reason: lock["reason"] as? String ?? ""))
+            return
+        }
         if let reason = e["screen_sound_end"] as? String { phoneScreen.soundEnded(source, e["session"] as? Int ?? 0, reason); return }
         if let packet = e["edge"] as? String {
             if !edgeHost.receive(source, packet) { edges.reply(source, packet) }

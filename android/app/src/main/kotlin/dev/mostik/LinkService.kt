@@ -248,6 +248,9 @@ class LinkService : Service() {
             is Event.DeskTurn -> withContext(Dispatchers.Main) {
                 ScreenService.current?.takeIf { it.request?.id == id }?.turn(e.turn.toInt())
             }
+            is Event.DeskUnlock -> withContext(Dispatchers.Main) {
+                ScreenService.current?.takeIf { it.request?.id == id }?.unlock(e.secret)
+            }
             is Event.DeskTouch -> withContext(Dispatchers.Main) {
                 ScreenService.current?.takeIf { it.request?.id == id && e.slot.toInt() == 0 }?.touch(e.phase.toInt(), e.x, e.y)
             }

@@ -201,6 +201,7 @@ class ScreenService : Service() {
     private var thread: HandlerThread? = null
     private var input: ScreenInput? = null
     private var turn: ScreenTurn? = null
+    private var lock: ScreenLock? = null
     private var sound: ScreenSound? = null
     /// Ждём разрешения Android на запись звука.
     var waitsSound = false
@@ -263,12 +264,18 @@ class ScreenService : Service() {
         projection = p
         // Android 14+: слушатель обязателен до создания экрана; onStop — остановили из шторки или заблокировали.
         p.registerCallback(object : MediaProjection.Callback() {
-            override fun onStop() { if (projection === p) finish("Показ остановлен на устройстве") }
+            override fun onStop() {
+                if (projection !== p) return
+                // Новые версии Android сами заканчивают показ при блокировке, и начать его снова можно только с вопросом.
+                val locked = getSystemService(KeyguardManager::class.java).isKeyguardLocked
+                finish(if (locked) "Устройство заблокировалось, и Android закончил показ. Разблокируйте его и откройте экран снова" else "Показ остановлен на устройстве")
+            }
         }, main)
         thread = HandlerThread("mostik-screen", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
         input = ScreenInput(this)
         turn = ScreenTurn(this)
         restart(r)
+        lock = ScreenLock(this)
         getSystemService(DisplayManager::class.java).registerDisplayListener(rotation, main)
         sound()
     }
@@ -347,6 +354,11 @@ class ScreenService : Service() {
         if (!done) turn?.set(to) { reason -> Core.node?.deskTurnFailed(id, to.toUByte(), reason) }
     }
 
+    /** Разблокировать по просьбе компьютера: пусто — разбудить и показать ввод кода. */
+    fun unlock(secret: String) { if (!done) lock?.unlock(secret) }
+    /** Проверить, не изменилась ли блокировка или разрешение на неё. */
+    fun lockChanged() { if (!done) lock?.changed() }
+
     /** Компьютеру запретили управлять: экран возвращается к своей ориентации. */
     fun turnRevoked() { turn?.revoked() }
 
@@ -379,10 +391,11 @@ class ScreenService : Service() {
         // Крупный кадр не каждый кодировщик тянет с запрошенной частотой.
         val top = runCatching { video?.getSupportedFrameRatesFor(w, h)?.upper?.toInt() }.getOrNull() ?: r.fps
         val fps = minOf(r.fps, maxOf(top, 10))
-        val rate = r.kbps * 1000
-        val f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+        val rate = (r.kbps * 1000).let { video?.bitrateRange?.clamp(it) ?: it }
+        // quick: кадр — сразу на выход, без очереди внутри кодировщика.
+        fun format(quick: Boolean) = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, video?.bitrateRange?.clamp(rate) ?: rate)
+            setInteger(MediaFormat.KEY_BIT_RATE, rate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             // Экран с частотой 90–120 Гц отдаёт больше кадров, чем просили: лишние — мимо кодировщика.
             if (Build.VERSION.SDK_INT >= 29) setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
@@ -391,10 +404,21 @@ class ScreenService : Service() {
             // Экран стоит — повторяем кадр, чтобы последний не застрял в декодере.
             setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000)
             setInteger(MediaFormat.KEY_PRIORITY, 0)
+            if (quick) {
+                setInteger(MediaFormat.KEY_LATENCY, 1)
+                if (Build.VERSION.SDK_INT >= 29) setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            }
         }
         val next = try {
-            c.setCallback(Output(r.id, c), Handler(thread!!.looper))
-            c.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val output = Output(r.id, c, rate)
+            c.setCallback(output, Handler(thread!!.looper))
+            // Быстрый режим принимает не каждый кодировщик: тогда как обычно.
+            runCatching { c.configure(format(true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE) }.onFailure {
+                Log.w(LinkService.TAG, "кодировщик без быстрого режима", it)
+                c.reset()
+                c.setCallback(output, Handler(thread!!.looper))
+                c.configure(format(false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            }
             c.createInputSurface()
         } catch (e: Exception) {
             c.release()
@@ -435,18 +459,23 @@ class ScreenService : Service() {
     private fun checkKey(id: String) {
         if (keyCheck) return
         keyCheck = true
+        fun ask() = runCatching { codec?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }) }
+        // Первая просьба — сразу: каждые лишние 100 мс — замершая картинка.
+        main.post { if (!done) ask() }
         main.postDelayed({
             keyCheck = false
             if (done || Core.node?.deskNeedsKey(id) != true) return@postDelayed
+            ask()
             runCatching {
-                codec?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
                 display?.let { it.surface = null; it.surface = surface }
             }
             checkKey(id)
         }, 400)
     }
 
-    private inner class Output(val id: String, val own: MediaCodec) : MediaCodec.Callback() {
+    private inner class Output(val id: String, val own: MediaCodec, val rate: Int) : MediaCodec.Callback() {
+        /// Какую долю битрейта сейчас тянет сеть, в процентах.
+        private var share = 100
         private var head = ByteArray(0)
         override fun onInputBufferAvailable(c: MediaCodec, index: Int) {}
         override fun onOutputFormatChanged(c: MediaCodec, format: MediaFormat) {}
@@ -468,11 +497,16 @@ class ScreenService : Service() {
             val frame = if (key) head + data else data
             if (Core.node?.deskFrame(id, frame, info.presentationTimeUs.coerceAtLeast(0).toULong()) != true) main.post { if (codec === own) finish(null) }
             else if (Core.node?.deskNeedsKey(id) == true) checkKey(id)
+            val now = Core.node?.deskRate(id)?.toInt() ?: return
+            if (now != share) {
+                share = now
+                runCatching { c.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, (rate.toLong() * now / 100).toInt()) }) }
+            }
         }
     }
 
-    fun touch(phase: Int, x: Float, y: Float) { if (!done) input?.touch(phase, (x * size.first).toInt(), (y * size.second).toInt(), size.first, size.second) }
-    fun key(keysym: Long, down: Boolean) { if (!done) input?.key(keysym, down) }
+    fun touch(phase: Int, x: Float, y: Float) { if (!done) lock?.used(); if (!done) input?.touch(phase, (x * size.first).toInt(), (y * size.second).toInt(), size.first, size.second) }
+    fun key(keysym: Long, down: Boolean) { if (!done) lock?.used(); if (!done) input?.key(keysym, down) }
 
     /** reason null — компьютер сам закончил или пропал: отвечать не нужно. */
     fun finish(reason: String?) {
@@ -493,6 +527,8 @@ class ScreenService : Service() {
         input = null
         turn?.close()
         turn = null
+        lock?.close()
+        lock = null
         display?.release()
         display = null
         codec?.let { runCatching { it.stop() }; it.release() }

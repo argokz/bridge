@@ -173,6 +173,8 @@ pub(crate) struct Peer {
     pub sound: bool,
     /// Сосед меняет качество показа и поворачивает экран (протокол mostik/16).
     pub view: bool,
+    /// Сосед разблокируется с компьютера и считает показанные кадры (протокол mostik/17).
+    pub lock: bool,
     /// За соседом сейчас работают.
     active: bool,
     /// Доступ к файлам соседа, который он дал нам.
@@ -421,6 +423,7 @@ impl Hub {
                 screen: p.is_some_and(|p| p.screen),
                 screen_sound: p.is_some_and(|p| p.sound),
                 screen_view: p.is_some_and(|p| p.view),
+                screen_lock: p.is_some_and(|p| p.lock),
                 active: p.is_some_and(|p| p.active),
                 shelf: p.is_some_and(|p| p.shelf),
                 battery: p.map_or(-1, |p| p.battery),
@@ -1114,7 +1117,12 @@ impl Node {
     #[allow(clippy::too_many_arguments)]
     pub fn desk_start(&self, fp: String, mode: u8, width: u32, height: u32, fps: u32, kbps: u32, sink: Arc<dyn crate::desk::VideoSink>) -> bool {
         let Some(l) = self.h.link(&fp) else { return false };
-        l.st.lock().unwrap().desk.watch(Some(sink));
+        {
+            let mut st = l.st.lock().unwrap();
+            let count = mode == crate::desk::MODE_DEVICE && st.peer.as_ref().is_some_and(|p| p.lock);
+            st.desk.watch(Some(sink));
+            st.desk.count_frames(count);
+        }
         if l.send(Msg::DeskStart { mode, width, height, fps, kbps }) {
             true
         } else {
@@ -1163,6 +1171,31 @@ impl Node {
     /// Компьютер: повернуть экран устройства на время показа (msg::turn::*, mostik/16).
     pub fn screen_turn(&self, fp: String, turn: u8) -> bool {
         self.screen_view(&fp, Msg::DeskTurn { turn })
+    }
+    /// Компьютер: разблокировать показываемое устройство (mostik/17). Пусто — разбудить и показать ввод кода;
+    /// иначе код, пароль или точки узора. Ответ — Event::DeskLock.
+    pub fn screen_unlock(&self, fp: String, secret: String) -> bool {
+        let Some(l) = self.h.link(&fp) else { return false };
+        let can = {
+            let st = l.st.lock().unwrap();
+            st.desk.watching() && st.peer.as_ref().is_some_and(|p| p.lock)
+        };
+        can && secret.len() <= msg::MAX_SECRET && l.send(Msg::DeskUnlock { secret })
+    }
+    /// Устройство: состояние блокировки — тому, кто смотрит экран (msg::lock::*).
+    pub fn desk_lock(&self, fp: String, state: u8, kind: u8, reason: String) {
+        let Some(l) = self.h.link(&fp) else { return };
+        let can = {
+            let st = l.st.lock().unwrap();
+            st.desk.watched() && st.peer.as_ref().is_some_and(|p| p.lock)
+        };
+        if can {
+            l.send(Msg::DeskLock { state, kind, reason });
+        }
+    }
+    /// Источник: какую долю обычного битрейта сейчас тянет сеть, в процентах (25–100).
+    pub fn desk_rate(&self, fp: String) -> u32 {
+        self.h.link(&fp).map_or(100, |l| l.st.lock().unwrap().desk.rate())
     }
     /// Устройство: экран не повернулся.
     pub fn desk_turn_failed(&self, fp: String, turn: u8, reason: String) {
@@ -1749,6 +1782,7 @@ async fn session(
             screen: tls::at_least(protocol, tls::SCREEN),
             sound: tls::at_least(protocol, tls::SOUND),
             view: tls::at_least(protocol, tls::VIEW),
+            lock: tls::at_least(protocol, tls::LOCK),
             active: false,
             remote_files: 0,
             conn_id: cid,
@@ -1972,7 +2006,12 @@ fn dispatch(h: &Hub, l: &Arc<Inner>, cid: u64, m: Msg) {
             l.emit(Event::Clip { text })
         }
         Msg::DeskStart { mode, width, height, fps, kbps } => {
-            l.st.lock().unwrap().desk.want(true);
+            {
+                let mut st = l.st.lock().unwrap();
+                let pace = mode == crate::desk::MODE_DEVICE && st.peer.as_ref().is_some_and(|p| p.lock);
+                st.desk.want(true);
+                st.desk.pace(pace);
+            }
             l.emit(Event::DeskRequest {
                 mode,
                 width: width.clamp(320, 7680),
@@ -2039,6 +2078,17 @@ fn dispatch(h: &Hub, l: &Arc<Inner>, cid: u64, m: Msg) {
         Msg::DeskTurnFailed { turn, reason } => {
             if l.st.lock().unwrap().desk.sink.is_some() {
                 l.emit(Event::DeskTurnFailed { turn, reason })
+            }
+        }
+        Msg::DeskSeen { frames } => l.st.lock().unwrap().desk.seen(frames),
+        Msg::DeskLock { state, kind, reason } if state <= msg::lock::ASLEEP && kind <= msg::lock::PATTERN => {
+            if l.st.lock().unwrap().desk.watching() {
+                l.emit(Event::DeskLock { state, kind, reason: reason.chars().take(300).collect() })
+            }
+        }
+        Msg::DeskUnlock { secret } if secret.len() <= msg::MAX_SECRET => {
+            if l.st.lock().unwrap().desk.watched() {
+                l.emit(Event::DeskUnlock { secret })
             }
         }
         Msg::DeskSoundEnded { reason } => {

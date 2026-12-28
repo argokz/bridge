@@ -29,8 +29,8 @@ class ScreenInput(private val s: ScreenService) {
 
     private fun service(): EdgeInput? {
         val id = s.request?.id ?: return null
-        // Экран блокировки с компьютера не открыть и его кнопок не нажать.
-        if (lock.isKeyguardLocked || !power.isInteractive) return null
+        // Кнопок экрана блокировки мышью не нажать: он открывается только кодом (ScreenLock).
+        if (lock.isKeyguardLocked || !power.isInteractive) { s.lockChanged(); return null }
         val e = EdgeInput.current.value
         if (e != null && s.allowed(id, "edge")) return e
         if (!warned) {
@@ -137,6 +137,7 @@ class ScreenInput(private val s: ScreenService) {
     }
 
     private companion object {
-        const val PART_MS = 20L
+        /// Кусок жеста: короче — палец ближе к мыши, меньше шага жестов Android (10 мс) — нельзя.
+        const val PART_MS = 10L
     }
 }

@@ -7,7 +7,8 @@ import Foundation
 // (системный вопрос Android) и шлёт H.264 по соединению «Мостика». Мышь — палец, колесо и тачпад — прокрутка,
 // правая кнопка и Esc — «Назад», клавиатура печатает в активное поле. Управление выполняет служба
 // «Мостик · управление» на устройстве. Кнопка звука — то, что играют приложения устройства (mostik/15).
-// Качество меняется на ходу, а экран устройства поворачивается, пока открыт (mostik/16). scrcpy (Screen.swift) — запасной вариант с отладкой.
+// Качество меняется на ходу, а экран устройства поворачивается, пока открыт (mostik/16). Заблокированное устройство
+// открывается кодом, набранным здесь (mostik/17, PhoneLock.swift). scrcpy (Screen.swift) — запасной вариант с отладкой.
 
 /// Поток службы: строки JSON, а за заголовком кадра или звука — столько байт, сколько в нём сказано.
 struct HostStream {
@@ -74,6 +75,9 @@ final class PhoneVideo {
     private var recorder: PhoneRecorder?
     /// Размер кадра (первый и после поворота) — на главном потоке.
     var resized: (CGSize) -> Void = { _ in }
+    /// Приложение закрыло себя от показа: вместо него чёрное (главный поток).
+    var hidden: (Bool) -> Void = { _ in }
+    private var isHidden = false
 
     init() {
         layer.videoGravity = .resizeAspect
@@ -125,6 +129,21 @@ final class PhoneVideo {
         guard key || !waitKey else { return }
         waitKey = false
         layer.enqueue(sample)
+        if key { checkHidden(sample) }
+    }
+
+    /// Опорный кадр приходит раз в две секунды: по нему и видно, не чёрная ли картинка. Обычный экран весит больше.
+    private func checkHidden(_ sample: CMSampleBuffer) {
+        let maybe = CMSampleBufferGetTotalSampleSize(sample) < 80_000
+        guard maybe || isHidden else { return }
+        shotQueue.async { [weak self] in
+            let black = maybe && lastPicture([sample]).map(isBlack) ?? false
+            self?.queue.async {
+                guard let self = self, self.isHidden != black else { return }
+                self.isHidden = black
+                DispatchQueue.main.async { self.hidden(black) }
+            }
+        }
     }
 
     private func remember(_ sample: CMSampleBuffer, _ key: Bool) {
@@ -183,6 +202,27 @@ final class PhoneVideo {
     }
 }
 
+/// Середина картинки (без строки состояния и кнопок) — сплошь чёрная.
+func isBlack(_ image: CGImage) -> Bool {
+    let side = 48
+    var px = [UInt8](repeating: 255, count: side * side * 4)
+    let drawn = px.withUnsafeMutableBytes { raw -> Bool in
+        guard let c = CGContext(data: raw.baseAddress, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
+        c.interpolationQuality = .medium
+        c.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+        return true
+    }
+    guard drawn else { return false }
+    for y in side / 8..<side * 7 / 8 {
+        for x in 1..<side - 1 {
+            let i = (y * side + x) * 4
+            if px[i] > 6 || px[i + 1] > 6 || px[i + 2] > 6 { return false }
+        }
+    }
+    return true
+}
+
 /// Клавиши Mac (kVK_*) → X11, которые понимает устройство.
 private let phoneKeys: [UInt16: UInt32] = [
     51: 0xff08, 117: 0xffff, 36: 0xff0d, 76: 0xff0d, 53: 0xff1b,
@@ -190,6 +230,78 @@ private let phoneKeys: [UInt16: UInt32] = [
 ]
 enum PhoneKey {
     static let back: UInt32 = 0x1008ff26, home: UInt32 = 0x1008ff18, recents: UInt32 = 0x1008ff7f, ctrl: UInt32 = 0xffe3
+}
+
+/// Прокрутка — один палец на экране устройства. Первое движение решает, листают вбок или прокручивают вверх-вниз;
+/// отпущенный на ходу палец даёт инерцию самого устройства. Координаты — доли кадра (y вниз).
+struct PhoneScroll {
+    typealias Move = (phase: Int, at: CGPoint)
+    private enum Axis { case free, x, y }
+    private var from = CGPoint.zero, at = CGPoint.zero
+    private var axis = Axis.free
+    private var sent = false
+    /// Страница уже перелистнута: остаток того же движения вторую не листает.
+    private var spent = false
+    private(set) var active = false
+    /// Недавний путь пальца: из него скорость при отпускании.
+    private var trail: [(at: CGPoint, time: TimeInterval)] = []
+    /// Столько времени устройство ведёт последний отрезок (ScreenInput.PART_MS).
+    private static let part = 0.01
+
+    /// Сдвиг в точках окна; size — размер картинки в окне.
+    mutating func move(_ dx: CGFloat, _ dy: CGFloat, from p: CGPoint, in size: CGSize, at time: TimeInterval, trackpad: Bool) -> [Move] {
+        guard dx != 0 || dy != 0, !(active && spent) else { return [] }
+        // Палец ставим не у края: там Android ждёт свои жесты, и вести его было бы некуда.
+        func inside(_ v: CGFloat, _ gap: CGFloat) -> CGFloat { min(max(v, gap), 1 - gap) }
+        if !active {
+            active = true
+            from = CGPoint(x: inside(p.x, 0.15), y: inside(p.y, 0.15))
+            at = from
+            trail = [(at, time)]
+        }
+        if axis != .y { at.x += dx / size.width }
+        if axis != .x { at.y += dy / size.height }
+        var out: [Move] = []
+        if !sent {
+            // Сдвиг меньше порога Android принял бы за нажатие: копим и до порога ничего не шлём.
+            let x = abs(at.x - from.x) * size.width, y = abs(at.y - from.y) * size.height
+            guard hypot(x, y) > 0.03 * min(size.width, size.height) else { return [] }
+            axis = x > 1.5 * y ? .x : y > 1.5 * x ? .y : .free
+            if axis == .x { at.y = from.y } else if axis == .y { at.x = from.x }
+            sent = true
+            out.append((0, from))
+        }
+        trail.append((at, time))
+        trail.removeAll { time - $0.time > 0.1 }
+        let shown = CGPoint(x: inside(at.x, 0.04), y: inside(at.y, 0.04))
+        out.append((1, shown))
+        // Палец дошёл до края. Прокрутку следующее движение продолжит новым пальцем, а страница уже перевёрнута.
+        if shown != at {
+            let side = trackpad && axis == .x
+            at = shown
+            out += lift(fling: trackpad, at: time)
+            if side { (active, spent) = (true, true) }
+        }
+        return out
+    }
+
+    /// fling — палец сняли на ходу.
+    mutating func end(fling: Bool, at time: TimeInterval) -> [Move] {
+        defer { self = PhoneScroll() }
+        return sent ? lift(fling: fling, at: time) : []
+    }
+
+    private mutating func lift(fling: Bool, at time: TimeInterval) -> [Move] {
+        defer { self = PhoneScroll() }
+        var to = at
+        // Пальцы постояли перед тем, как отпустить, — инерции нет.
+        if fling, let first = trail.first, let last = trail.last, time - last.time < 0.05, last.time - first.time > 0.004 {
+            let k = PhoneScroll.part / (last.time - first.time)
+            to.x += (last.at.x - first.at.x) * k
+            to.y += (last.at.y - first.at.y) * k
+        }
+        return [(2, CGPoint(x: min(max(to.x, 0), 1), y: min(max(to.y, 0), 1)))]
+    }
 }
 
 /// Экран устройства: видео и ввод.
@@ -206,8 +318,7 @@ final class PhoneView: NSView {
     private let frameLayer = CALayer()
     var videoSize = CGSize.zero { didSet { needsLayout = true } }
     private var pressed = false
-    /// Прокрутка — тот же палец: откуда начал, где он сейчас и нажат ли уже; отпускаем, когда прокрутка затихла.
-    private var scroll: (from: CGPoint, at: CGPoint, sent: Bool)?
+    private var scroll = PhoneScroll()
     private var scrollEnd: DispatchWorkItem?
 
     init(_ video: PhoneVideo) {
@@ -299,47 +410,29 @@ final class PhoneView: NSView {
     }
 
     override func scrollWheel(with e: NSEvent) {
-        let r = videoRect
-        guard !pressed, r.width > 0, let p = fraction(convert(e.locationInWindow, from: nil), strict: true) else { return }
+        // Инерцию добавит само устройство: палец отпущен с той скоростью, с которой его вели.
+        guard e.momentumPhase.isEmpty else { return }
+        let r = videoRect, trackpad = !e.phase.isEmpty
+        if e.phase.contains(.ended) || e.phase.contains(.cancelled) { return endScroll(fling: e.phase.contains(.ended), at: e.timestamp) }
+        guard !pressed, r.width > 0 else { return }
+        if e.phase.contains(.began) { endScroll() }
+        // Палец ведут дальше края картинки — жест продолжается; начать его можно только на ней.
+        guard let p = fraction(convert(e.locationInWindow, from: nil), strict: !scroll.active) else { return }
         // Колесо мыши шлёт строки (медленное — сотые доли), тачпад — точки.
         func points(_ d: CGFloat) -> CGFloat {
             e.hasPreciseScrollingDeltas || d == 0 ? d : (d < 0 ? -1 : 1) * max(abs(d), 1) * 24
         }
-        let dx = points(e.scrollingDeltaX), dy = points(e.scrollingDeltaY)
-        guard dx != 0 || dy != 0 else { return }
-        // Палец ставим не у края: там Android ждёт свои жесты, и вести его было бы некуда.
-        func inside(_ v: CGFloat, _ gap: CGFloat) -> CGFloat { min(max(v, gap), 1 - gap) }
-        let start = CGPoint(x: inside(p.x, 0.15), y: inside(p.y, 0.15))
-        var s = scroll ?? (start, start, false)
-        s.at.x += dx / r.width
-        s.at.y += dy / r.height
-        if !s.sent {
-            // Сдвиг меньше порога Android принял бы за нажатие: копим и до порога ничего не шлём.
-            let far = hypot((s.at.x - s.from.x) * r.width, (s.at.y - s.from.y) * r.height) > 0.035 * min(r.width, r.height)
-            if far {
-                send(0, s.from)
-                s.sent = true
-            }
-        }
-        let at = CGPoint(x: inside(s.at.x, 0.06), y: inside(s.at.y, 0.06))
-        scroll = s
-        if s.sent {
-            send(1, at)
-            // Палец дошёл до края: отпустить, следующее движение поставит его заново.
-            if at != s.at {
-                scroll?.at = at
-                return endScroll()
-            }
-        }
+        let moves = scroll.move(points(e.scrollingDeltaX), points(e.scrollingDeltaY), from: p, in: r.size, at: e.timestamp, trackpad: trackpad)
+        for (phase, at) in moves { send(phase, at) }
+        // Колесо не скажет, что остановилось; у тачпада это запас на случай потерянного конца жеста.
         scrollEnd?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.endScroll() }
         scrollEnd = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + (s.sent ? 0.12 : 0.45), execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (trackpad ? 5 : 0.12), execute: work)
     }
-    private func endScroll() {
+    private func endScroll(fling: Bool = false, at time: TimeInterval = 0) {
         scrollEnd?.cancel()
-        if let s = scroll, s.sent { send(2, s.at) }
-        scroll = nil
+        for (phase, at) in scroll.end(fling: fling, at: time) { send(phase, at) }
     }
 
     override func keyDown(with e: NSEvent) {
@@ -536,6 +629,10 @@ final class PhoneWindow: NSObject, NSWindowDelegate {
     var flexible = false { didSet { showTurn() } }
     var turn = PhoneTurn.auto
     var quality = PhoneQuality.auto
+    /// Код, набранный на Mac (пусто — разбудить устройство и показать ввод).
+    let lockPanel = PhoneLockPanel()
+    private let blackNote = PhoneNote("Это приложение запретило показывать себя на других экранах, и вместо картинки Android отдаёт чёрное. "
+        + "Так защищены банки, пароли и часть видео. Посмотрите на само устройство; мышь и клавиатура работают.")
     private var turnButton: NSButton!
     private var viewButton: NSButton!
     private var clock: Timer?
@@ -589,7 +686,7 @@ final class PhoneWindow: NSObject, NSWindowDelegate {
         let bar = NSStackView(views: buttons + [turnButton, viewButton, shotButton, recordButton, soundButton])
         bar.distribution = .fillEqually
         let root = NSView()
-        for v in [view, hint, bar] as [NSView] {
+        for v in [view, hint, blackNote, lockPanel, bar] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(v)
         }
@@ -600,12 +697,34 @@ final class PhoneWindow: NSObject, NSWindowDelegate {
             bar.bottomAnchor.constraint(equalTo: root.bottomAnchor), bar.heightAnchor.constraint(equalToConstant: PhoneWindow.bar),
             hint.centerXAnchor.constraint(equalTo: view.centerXAnchor), hint.centerYAnchor.constraint(equalTo: view.centerYAnchor),
             hint.widthAnchor.constraint(equalTo: view.widthAnchor, constant: -40),
+            lockPanel.topAnchor.constraint(equalTo: view.topAnchor), lockPanel.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            lockPanel.leadingAnchor.constraint(equalTo: view.leadingAnchor), lockPanel.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            blackNote.centerXAnchor.constraint(equalTo: view.centerXAnchor), blackNote.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            blackNote.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -32), blackNote.widthAnchor.constraint(lessThanOrEqualToConstant: 340),
         ])
         window.contentView = root
         window.center()
         video.resized = { [weak self] in self?.fit($0) }
+        lockPanel.isHidden = true
+        blackNote.isHidden = true
+        video.hidden = { [weak self] in
+            self?.black = $0
+            self?.showBlack()
+        }
         showRecording(false)
         showTurn()
+    }
+
+    /// Картинка чёрная; экран устройства заблокирован (тогда чернота — не вина приложения).
+    private var black = false
+    private func showBlack() { blackNote.isHidden = !black || !lockPanel.isHidden }
+
+    /// Устройство заблокировали, погасили или открыли.
+    func show(_ lock: PhoneLock) {
+        let was = !lockPanel.isHidden
+        lockPanel.show(lock, name: name)
+        showBlack()
+        if was && lockPanel.isHidden { window.makeFirstResponder(view) }
     }
 
     /// Длинная сторона картинки в точках экрана Mac. До первого кадра — какой она будет, когда окно подстроится.
@@ -807,6 +926,7 @@ final class PhoneScreens {
         lock.lock()
         videos[id] = (w.session, w.video)
         lock.unlock()
+        w.lockPanel.unlock = { [weak self] in self?.send("screen-unlock", id, ["secret": $0]) }
         w.view.files = { [weak self] in self?.files(id, $0) }
         w.view.snapshot = { [weak self] in self?.snapshot(id) }
         w.recordPressed = { [weak self] in self?.toggleRecording(id) }
@@ -883,6 +1003,9 @@ final class PhoneScreens {
         w.turn = .auto
         notify("Экран «\(w.name)» не повёрнут", reason)
     }
+
+    /// Экран устройства погас, заблокирован или открыт.
+    func locked(_ id: String, _ lock: PhoneLock) { windows[id]?.show(lock) }
 
     // MARK: снимок и запись
 

@@ -24,6 +24,7 @@ internal val edgePeer = MutableStateFlow<EdgePeer?>(null)
     val input by EdgeInput.current.collectAsStateWithLifecycle()
     Toggle("Общая мышь и клавиатура", "edge:" + d.id, false) {
         if (!c.allowed(d.id, "edge")) ScreenService.current?.takeIf { it.request?.id == d.id }?.turnRevoked()
+        ScreenService.current?.lockChanged()
     }
     if (input == null) {
         Muted("Управление без отладки. Служба специальных возможностей выполняет жесты и изменяет текст активного поля. Включайте её только для доверенного ПК. Пароли не поддерживаются.")

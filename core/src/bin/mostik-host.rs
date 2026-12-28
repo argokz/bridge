@@ -76,6 +76,7 @@ impl Events for Output {
                 json!({"desk":{"mode":mode,"width":width,"height":height,"fps":fps,"kbps":kbps}})
             }
             Event::DeskTurnFailed { turn, reason } => json!({"screen_turn_failed":reason,"turn":turn}),
+            Event::DeskLock { state, kind, reason } => json!({"screen_lock":{"state":state,"kind":kind,"reason":reason}}),
             Event::DeskStopped => json!({"desk_stop":true}),
             Event::DeskTouch { slot, phase, x, y } => json!({"desk_touch":[slot, phase, x, y]}),
             Event::DeskKey { keysym, down } => json!({"desk_key":[keysym, down]}),
@@ -258,6 +259,11 @@ fn command(node: &Arc<Node>, dav: Option<&dav::Gateway>, v: Value) -> Result<boo
         }
         "screen-turn" => {
             node.screen_turn(id, v["turn"].as_u64().unwrap_or(0).min(2) as u8);
+            true
+        }
+        // Разблокировать показанное устройство (mostik/17): код только передаётся дальше.
+        "screen-unlock" => {
+            node.screen_unlock(id, field("secret"));
             true
         }
         // Звук к открытому экрану (mostik/15).

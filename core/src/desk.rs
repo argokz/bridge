@@ -3,13 +3,17 @@
 //!
 //! Поток видео: байт вида (1), затем кадры: u32 BE длина, u64 BE метка времени (мкс), данные (Annex-B, один кадр).
 //! При перегрузке сети кадры отбрасываются до следующего опорного (IDR), чтобы задержка не копилась.
-use std::sync::Arc;
+use std::{
+    collections::VecDeque,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{bail, Result};
 use log::info;
 use tokio::sync::mpsc;
 
-use crate::{audio::AudioSink, node::Inner};
+use crate::{audio::AudioSink, msg::Msg, node::Inner};
 
 pub const STREAM_VIDEO: u8 = 1;
 /// Звук к экрану устройства (mostik/15): пакеты как у «Звука ПК на устройстве».
@@ -20,6 +24,69 @@ pub const MODE_DEVICE: u8 = 2;
 const MAX_FRAME: usize = 8 << 20;
 /// Очередь отправки: больше — растёт задержка, меньше — лишние пропуски.
 const QUEUE: usize = 6;
+/// Показ устройства: кадр в пути дольше этого (сверх двух оборотов сети) — сеть не успевает. Сетевой буфер
+/// вмещает десятки мегабайт, поэтому без подтверждений зрителя отставание росло бы незаметно.
+const LATE: Duration = Duration::from_millis(250);
+/// Подтверждений нет так долго — больше их не ждём: иначе показ замер бы навсегда.
+const LOST: Duration = Duration::from_secs(3);
+/// Битрейт: наименьшая доля и как часто пробовать больше.
+const MIN_RATE: u32 = 25;
+const RATE_STEP: Duration = Duration::from_secs(2);
+
+/// Кадры, которые зритель ещё не показал, и посильный сети битрейт.
+#[derive(Default)]
+struct Pace {
+    /// Отправлено в этот видеопоток.
+    sent: u32,
+    /// Номер кадра и когда он ушёл.
+    flying: VecDeque<(u32, Instant)>,
+    /// Не успеваем: пока всё отправленное не показано, новое не шлём.
+    late: bool,
+    /// На сколько процентов битрейт снижен и когда менялся.
+    cut: u32,
+    changed: Option<Instant>,
+}
+
+impl Pace {
+    fn slower(&mut self, now: Instant) {
+        self.cut = 100 - ((100 - self.cut) * 7 / 10).max(MIN_RATE);
+        self.changed = Some(now);
+    }
+    /// Перед отправкой кадра. false — кадр лишний: сеть ещё везёт прежние.
+    fn ready(&mut self, now: Instant, rtt: Duration) -> bool {
+        let age = self.flying.front().map_or(Duration::ZERO, |(_, at)| now.saturating_duration_since(*at));
+        if age > LOST {
+            self.flying.clear();
+        } else if !self.late && self.flying.len() > 2 && age > LATE + 2 * rtt {
+            self.late = true;
+            self.slower(now);
+        }
+        if self.flying.is_empty() {
+            self.late = false;
+        }
+        if !self.late && self.cut > 0 && self.changed.is_none_or(|t| now.saturating_duration_since(t) > RATE_STEP) {
+            self.cut = self.cut.saturating_sub(5);
+            self.changed = Some(now);
+        }
+        !self.late
+    }
+    fn sent(&mut self, now: Instant) {
+        self.sent = self.sent.wrapping_add(1);
+        self.flying.push_back((self.sent, now));
+    }
+    fn seen(&mut self, frames: u32) {
+        // Подтверждение от прежнего потока (больше, чем отправлено в этот) ничего не значит.
+        if frames <= self.sent {
+            while self.flying.front().is_some_and(|(n, _)| *n <= frames) {
+                self.flying.pop_front();
+            }
+        }
+    }
+    /// Новый видеопоток: счёт кадров заново, битрейт прежний.
+    fn restart(&mut self) {
+        *self = Pace { cut: self.cut, changed: self.changed, ..Pace::default() };
+    }
+}
 
 /// Куда планшет отдаёт кадры (реализует хост: декодер Android).
 #[cfg_attr(feature = "ffi", uniffi::export(with_foreign))]
@@ -47,6 +114,10 @@ pub(crate) struct DeskState {
     /// Зритель: получатель звука и номер просьбы о нём (звук прежней просьбы не попадёт в новую).
     sound_sink: Option<Arc<dyn AudioSink>>,
     sound_generation: u64,
+    /// Источник: зритель подтверждает кадры (mostik/17).
+    pace: Option<Pace>,
+    /// Зритель: подтверждать показанные кадры.
+    counts: bool,
 }
 
 impl DeskState {
@@ -66,12 +137,34 @@ impl DeskState {
         self.hear(false);
         self.out = None;
         self.wanted = on;
+        self.pace = None;
+    }
+    /// Источник: зритель подтверждает кадры — следить за отставанием.
+    pub fn pace(&mut self, on: bool) {
+        self.pace = on.then(Pace::default);
+    }
+    pub fn seen(&mut self, frames: u32) {
+        if let Some(p) = &mut self.pace {
+            p.seen(frames)
+        }
+    }
+    pub fn rate(&self) -> u32 {
+        100 - self.pace.as_ref().map_or(0, |p| p.cut)
     }
     /// Зритель: новый получатель кадров или никакого.
     pub fn watch(&mut self, sink: Option<Arc<dyn VideoSink>>) {
         self.listen(None);
         self.generation += 1;
         self.sink = sink;
+        self.counts = false;
+    }
+    /// Зритель: подтверждать кадры этого показа.
+    pub fn count_frames(&mut self, on: bool) {
+        self.counts = on;
+    }
+    /// Зритель: экран соседа открыт здесь.
+    pub fn watching(&self) -> bool {
+        self.sink.is_some()
     }
     /// Зритель: показ закончился на той стороне.
     pub fn finish(&mut self) -> Option<Arc<dyn VideoSink>> {
@@ -104,7 +197,8 @@ impl DeskState {
     }
     /// Кадры отбрасываются до опорного: кодировщику пора его сделать (экран стоит — сам он не появится).
     pub fn needs_key(&self) -> bool {
-        self.wanted && self.out.is_some() && self.waiting_key
+        // Пока сеть везёт прежние кадры, опорный тоже был бы лишним.
+        self.wanted && self.out.is_some() && self.waiting_key && !self.pace.as_ref().is_some_and(|p| p.late)
     }
 }
 
@@ -139,24 +233,43 @@ pub(crate) fn push_frame(inner: &Arc<Inner>, data: Vec<u8>, pts_us: u64) -> bool
     if !st.desk.wanted {
         return false;
     }
+    let rtt = conn.rtt();
     if st.desk.out.as_ref().is_none_or(|tx| tx.is_closed()) {
         let (tx, rx) = mpsc::channel(QUEUE);
         st.desk.out = Some(tx);
         st.desk.waiting_key = true;
+        if let Some(p) = &mut st.desk.pace {
+            p.restart();
+        }
         inner.handle.spawn(async move {
             if let Err(e) = write_video(conn, rx).await {
                 info!("видеопоток: {e:#}");
             }
         });
     }
+    let now = Instant::now();
+    if st.desk.pace.as_mut().is_some_and(|p| !p.ready(now, rtt)) {
+        st.desk.waiting_key = true;
+        return true;
+    }
     if st.desk.waiting_key && !key {
         return true;
     }
     let tx = st.desk.out.clone().unwrap();
     match tx.try_send((data, pts_us)) {
-        Ok(()) => st.desk.waiting_key = false,
+        Ok(()) => {
+            st.desk.waiting_key = false;
+            if let Some(p) = &mut st.desk.pace {
+                p.sent(now);
+            }
+        }
         // Сеть не успевает: не копим задержку, ждём следующий опорный кадр.
-        Err(mpsc::error::TrySendError::Full(_)) => st.desk.waiting_key = true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            st.desk.waiting_key = true;
+            if let Some(p) = &mut st.desk.pace {
+                p.slower(now);
+            }
+        }
         Err(mpsc::error::TrySendError::Closed(_)) => st.desk.out = None,
     }
     true
@@ -210,6 +323,7 @@ async fn write_video(conn: quinn::Connection, mut rx: mpsc::Receiver<(Vec<u8>, u
 pub(crate) async fn recv_video(inner: Arc<Inner>, mut r: quinn::RecvStream) -> Result<()> {
     let generation = inner.st.lock().unwrap().desk.generation;
     let mut hdr = [0u8; 12];
+    let mut shown = 0u32;
     loop {
         match r.read_exact(&mut hdr).await {
             Ok(()) => {}
@@ -228,7 +342,15 @@ pub(crate) async fn recv_video(inner: Arc<Inner>, mut r: quinn::RecvStream) -> R
             st.desk.sink.clone().filter(|_| st.desk.generation == generation)
         };
         match sink {
-            Some(s) => s.on_frame(data, pts),
+            Some(s) => {
+                s.on_frame(data, pts);
+                shown = shown.wrapping_add(1);
+                let counts = inner.st.lock().unwrap().desk.counts;
+                // Очередь сообщений полна — не страшно: следующее подтверждение включает и этот кадр.
+                if counts {
+                    inner.send(Msg::DeskSeen { frames: shown });
+                }
+            }
             None => return Ok(()),
         }
     }
@@ -244,7 +366,39 @@ pub(crate) async fn recv_video(inner: Arc<Inner>, mut r: quinn::RecvStream) -> R
 
 #[cfg(test)]
 mod tests {
-    use super::is_keyframe;
+    use super::*;
+    #[test]
+    fn late_frames_stop_the_show_until_seen_and_lower_the_rate() {
+        let (t, rtt) = (Instant::now(), Duration::from_millis(10));
+        let ms = |n| t + Duration::from_millis(n);
+        let mut p = Pace::default();
+        for n in 0..4 {
+            assert!(p.ready(ms(n * 16), rtt));
+            p.sent(ms(n * 16));
+        }
+        p.seen(9); // прежний поток
+        assert_eq!(p.flying.len(), 4);
+        assert!(!p.ready(ms(300), rtt));
+        assert_eq!(p.cut, 30);
+        p.seen(3);
+        assert!(!p.ready(ms(310), rtt), "один кадр ещё в пути");
+        p.seen(4);
+        assert!(p.ready(ms(320), rtt));
+        assert_eq!(p.cut, 30);
+        assert!(p.ready(ms(2400), rtt) && p.cut == 25);
+        // Подтверждения пропали: показ не замирает навсегда.
+        for n in 0..4 {
+            p.sent(ms(2400 + n));
+        }
+        assert!(!p.ready(ms(3000), rtt));
+        assert!(p.ready(ms(5500), rtt));
+        for _ in 0..20 {
+            p.slower(ms(5500));
+        }
+        assert_eq!(p.cut, 100 - MIN_RATE);
+        p.restart();
+        assert_eq!((p.sent, p.cut), (0, 75));
+    }
     #[test]
     fn keyframe_detection() {
         assert!(is_keyframe(&[0, 0, 0, 1, 9, 0xf0, 0, 0, 0, 1, 0x67, 1, 2]));
