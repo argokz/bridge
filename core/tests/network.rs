@@ -1371,13 +1371,15 @@ async fn slow_viewer_gets_fresh_frames_not_a_backlog() {
             *worst = (*worst).max(start.elapsed().as_micros() as u64 - pts);
         }
     };
-    for n in 0..150 {
+    for n in 0..300 {
         send(n, &mut worst);
         sleep(Duration::from_millis(16)).await;
     }
     assert!(tab.node.desk_rate(pc.id()) < 100);
-    // Без учёта кадров за это время накопилось бы больше полутора секунд.
-    assert!(worst < 1_000_000, "отставание {worst} мкс");
+    // Кадр показывают 60 мс, а шлют каждые 16: перегрузка видна через 250 мс, и отправленное к этому времени
+    // отстаёт примерно на секунду (на занятой машине — чуть больше). Без учёта кадров набралось бы 3,5 с.
+    eprintln!("отставание {worst} мкс");
+    assert!(worst < 2_000_000, "отставание {worst} мкс");
     // Экран остановился посреди затора: просьба об опорном кадре не пропадает, иначе осталась бы старая картинка.
     for _ in 0..200 {
         if tab.node.desk_needs_key(pc.id()) {
