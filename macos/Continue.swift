@@ -70,9 +70,10 @@ func localPath(_ raw: String) -> String? {
 }
 
 /// Страница «3 из 10» / «Page 3 of 10» в заголовке окна Просмотра → 2 (с нуля).
+private let pageTitle = try? NSRegularExpression(pattern: #"(\d+)\s+(?:из|of|von|de|sur|di|van|z)\s+(\d+)"#, options: [.caseInsensitive])
 func pageFromTitle(_ text: String) -> UInt64? {
-    let pattern = #"(\d+)\s+(?:из|of|von|de|sur|di|van|z)\s+(\d+)"#
-    guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+    // Почти все строки в окне — без цифр: регулярное выражение на них не тратим.
+    guard text.utf8.contains(where: { $0 >= 48 && $0 <= 57 }), let re = pageTitle,
           let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
           let r = Range(m.range(at: 1), in: text), let page = UInt64(text[r]), page >= 1,
           let t = Range(m.range(at: 2), in: text), let total = UInt64(text[t]), page <= total else { return nil }
@@ -156,14 +157,41 @@ func continueCandidates(known: [String: UInt64] = [:]) -> [ContinueCandidate] {
             out.append(ContinueCandidate(kind: ContinueKind.pdf, path: path, title: title(path), position: page - 1, playing: false))
         }
     }
-    if running.contains(preview), let text = runAppleScript("""
+    guard running.contains(preview) else { return out }
+    if AXIsProcessTrusted() {
+        // И путь, и страница видны в самих окнах: отдельный osascript каждый раз не нужен.
+        let pages = previewPages()
+        for (path, page) in pages {
+            guard let page = page ?? known[path] else { continue }
+            out.append(ContinueCandidate(kind: ContinueKind.pdf, path: path, title: title(path), position: page, playing: false))
+        }
+        // Окна на другом рабочем столе и во весь экран так не видны: пропавший документ сверяем с самим Просмотром.
+        let listed = Set(out.map(\.path))
+        let lost = known.keys.filter { ($0 as NSString).pathExtension.lowercased() == "pdf" && !listed.contains($0) }
+        guard !lost.isEmpty else { return out }
+        let open = previewDocuments()
+        for path in lost where open.contains(path) {
+            out.append(ContinueCandidate(kind: ContinueKind.pdf, path: path, title: title(path), position: known[path]!, playing: false))
+        }
+    } else {
+        // Без Универсального доступа страницу узнать нельзя — тогда с первой.
+        for path in previewDocuments() {
+            out.append(ContinueCandidate(kind: ContinueKind.pdf, path: path, title: title(path), position: known[path] ?? 0, playing: false))
+        }
+    }
+    return out
+}
+
+/// PDF, открытые в Просмотре, — со слов самой программы.
+private func previewDocuments() -> Set<String> {
+    let text = runAppleScript("""
         with timeout of 2 seconds
         if application id "\(preview)" is running then
         tell application id "\(preview)"
             set out to ""
             repeat with w in windows
                 try
-                    set out to out & (path of document of w) & tab & (name of w) & linefeed
+                    set out to out & (path of document of w) & linefeed
                 end try
             end repeat
             return out
@@ -171,52 +199,56 @@ func continueCandidates(known: [String: UInt64] = [:]) -> [ContinueCandidate] {
         end if
         return ""
         end timeout
-        """) {
-        let pdfs = text.split(separator: "\n").compactMap { line -> String? in
-            let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
-            guard f.count == 2, let path = localPath(f[0]), (path as NSString).pathExtension.lowercased() == "pdf" else { return nil }
-            return path
-        }
-        let trusted = AXIsProcessTrusted()
-        let pages = pdfs.isEmpty || !trusted ? [:] : previewPages(Set(pdfs))
-        for path in Set(pdfs) {
-            // Страница из окна этого документа; не прочиталась — прежняя; не знаем вовсе — не предлагаем (как Linux),
-            // а без Универсального доступа страницу узнать нельзя — тогда с первой.
-            guard let page = pages[path] ?? known[path] ?? (trusted ? nil : 0) else { continue }
-            out.append(ContinueCandidate(kind: ContinueKind.pdf, path: path, title: title(path), position: page, playing: false))
-        }
-    }
-    return out
+        """) ?? ""
+    return Set(text.split(separator: "\n").compactMap { localPath(String($0)) }.filter { ($0 as NSString).pathExtension.lowercased() == "pdf" })
 }
 
-/// Страницы PDF в окнах Просмотра (путь → страница): окно узнаём по его документу (AXDocument), страницу —
+/// Где в окне документа нашли «N из M»: в следующий раз читаем сразу это место. Только из опроса (он не идёт дважды).
+private var pagePlaces: [String: (window: AXUIElement, place: AXUIElement)] = [:]
+
+/// Страницы PDF в окнах Просмотра (путь → страница; nil — сейчас не прочитать): окно узнаём по его документу (AXDocument), страницу —
 /// по «N из M» в заголовке окна и панели инструментов. Содержимое документа не просматриваем.
-private func previewPages(_ paths: Set<String>) -> [String: UInt64] {
+private func previewPages() -> [String: UInt64?] {
     guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == preview }) else { return [:] }
     let ax = AXUIElementCreateApplication(app.processIdentifier)
     AXUIElementSetMessagingTimeout(ax, 1)
     var value: CFTypeRef?
     guard AXUIElementCopyAttributeValue(ax, kAXWindowsAttribute as CFString, &value) == .success,
           let windows = value as? [AXUIElement] else { return [:] }
-    var out: [String: UInt64] = [:]
+    var out: [String: UInt64?] = [:]
+    defer { pagePlaces = pagePlaces.filter { out.keys.contains($0.key) } }
     for w in windows {
         AXUIElementSetMessagingTimeout(w, 1)
         var doc: CFTypeRef?
         guard AXUIElementCopyAttributeValue(w, kAXDocumentAttribute as CFString, &doc) == .success,
-              let raw = doc as? String, let path = localPath(raw), paths.contains(path), out[path] == nil else { continue }
+              let raw = doc as? String, let path = localPath(raw), (path as NSString).pathExtension.lowercased() == "pdf", out[path] == nil else { continue }
         // Сам заголовок окна — имя файла («Часть 2 из 5.pdf»): его не читаем, только подзаголовок и детей.
         var sub: CFTypeRef?
         if AXUIElementCopyAttributeValue(w, "AXSubtitle" as CFString, &sub) == .success, let s = sub as? String, let p = pageFromTitle(s) {
-            out[path] = p
+            out[path] = .some(p)
+            continue
+        }
+        if let known = pagePlaces[path], CFEqual(known.window, w), let p = pageIn(known.place) {
+            out[path] = .some(p)
             continue
         }
         var budget = 300
-        if let p = findPage(w, depth: 0, budget: &budget, root: true) { out[path] = p }
+        let found = findPage(w, depth: 0, budget: &budget, root: true)
+        out[path] = .some(found?.page)
+        pagePlaces[path] = found.map { (w, $0.place) }
     }
     return out
 }
 
-private func findPage(_ e: AXUIElement, depth: Int, budget: inout Int, root: Bool = false) -> UInt64? {
+private func pageIn(_ e: AXUIElement) -> UInt64? {
+    for attr in [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute] {
+        var v: CFTypeRef?
+        if AXUIElementCopyAttributeValue(e, attr as CFString, &v) == .success, let s = v as? String, let p = pageFromTitle(s) { return p }
+    }
+    return nil
+}
+
+private func findPage(_ e: AXUIElement, depth: Int, budget: inout Int, root: Bool = false) -> (page: UInt64, place: AXUIElement)? {
     budget -= 1
     guard budget > 0, depth < 8 else { return nil }
     if !root {
@@ -224,10 +256,7 @@ private func findPage(_ e: AXUIElement, depth: Int, budget: inout Int, root: Boo
         AXUIElementCopyAttributeValue(e, kAXRoleAttribute as CFString, &role)
         // Область документа — текст страниц (там бывают свои «стр. 2 из 9»): пропускаем.
         if let r = role as? String, r == kAXScrollAreaRole as String || r == "AXGroup" && depth > 3 { return nil }
-        for attr in [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute] {
-            var v: CFTypeRef?
-            if AXUIElementCopyAttributeValue(e, attr as CFString, &v) == .success, let s = v as? String, let p = pageFromTitle(s) { return p }
-        }
+        if let p = pageIn(e) { return (p, e) }
     }
     var kids: CFTypeRef?
     guard AXUIElementCopyAttributeValue(e, kAXChildrenAttribute as CFString, &kids) == .success, let list = kids as? [AXUIElement] else { return nil }
@@ -241,6 +270,7 @@ private func findPage(_ e: AXUIElement, depth: Int, budget: inout Int, root: Boo
 final class MacContinue {
     private let offer: (ContinueCandidate?) -> Void
     private var timer: Timer?
+    private var last: [ContinueCandidate] = []
     private var busy = false
     private var seen: [String: (position: UInt64, playing: Bool, at: Date)] = [:]
     private var sent: (offer: ContinueCandidate, at: Date)?
@@ -255,7 +285,8 @@ final class MacContinue {
 
     func setEnabled(_ on: Bool) {
         if on, timer == nil {
-            let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.poll() }
+            let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.tick() }
+            t.tolerance = 0.5
             RunLoop.main.add(t, forMode: .common)
             timer = t
         } else if !on, timer != nil {
@@ -266,6 +297,21 @@ final class MacContinue {
             current = nil
             seen.removeAll()
         }
+    }
+
+    /// Ничего не меняется минуту — спрашиваем раз в 6 секунд: программы и батарея целее.
+    private var still = 0, skip = 0, linked = 0
+    func tick() {
+        // Связь смотрим каждый раз: вернувшемуся устройству предложение нужно заново.
+        let n = online()
+        if n != linked {
+            peers = min(peers, n)
+            linked = n
+            still = 0
+        }
+        if still > 30 && skip < 2 { skip += 1; return }
+        skip = 0
+        poll()
     }
 
     private func poll() {
@@ -287,6 +333,8 @@ final class MacContinue {
             DispatchQueue.main.async {
                 self.busy = false
                 guard self.timer != nil else { return }
+                self.still = found == self.last && !found.contains(where: \.playing) ? self.still + 1 : 0
+                self.last = found
                 self.decide(found, online: now)
             }
         }

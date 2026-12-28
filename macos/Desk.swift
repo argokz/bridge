@@ -21,6 +21,28 @@ struct DeskError: LocalizedError {
 /// Что запросил планшет.
 struct DeskRequest {
     let mode: Int, width: Int, height: Int, fps: Int, kbps: Int
+    /// С какой стороны от основного экрана стоит планшет: там и появится второй экран.
+    var side = EdgeSide.right
+}
+
+/// Левый верхний угол второго экрана: с нужной стороны, вплотную к крайнему там экрану — за тем же краем,
+/// за который уходит общая мышь. screens — основной первым; координаты CG, y вниз.
+func deskOrigin(_ side: EdgeSide, _ screens: [CGRect], _ size: CGSize) -> CGPoint {
+    var main = screens.first ?? .zero
+    for s in screens {
+        switch side {
+        case .left: if s.minX < main.minX { main = s }
+        case .right: if s.maxX > main.maxX { main = s }
+        case .top: if s.minY < main.minY { main = s }
+        case .bottom: if s.maxY > main.maxY { main = s }
+        }
+    }
+    switch side {
+    case .left: return CGPoint(x: main.minX - size.width, y: main.minY)
+    case .right: return CGPoint(x: main.maxX, y: main.minY)
+    case .top: return CGPoint(x: main.minX, y: main.minY - size.height)
+    case .bottom: return CGPoint(x: main.minX, y: main.maxY)
+    }
 }
 
 /// Сеанс показа: остановить и получить ввод.
@@ -206,7 +228,7 @@ final class DeskSession: NSObject, DeskRunning, SCStreamOutput, SCStreamDelegate
         var made: DeskSession?
         let id: CGDirectDisplayID
         if r.mode == 0 {
-            let v = try await MainActor.run { try makeDisplay(fp: fp, width: r.width, height: r.height, fps: r.fps) }
+            let v = try await MainActor.run { try makeDisplay(fp: fp, r) }
             virtual = v
             id = v.displayID
         } else {
@@ -265,9 +287,10 @@ final class DeskSession: NSObject, DeskRunning, SCStreamOutput, SCStreamDelegate
         }
     }
 
-    /// Монитор под размер планшета справа от основного; живёт, пока жив объект.
+    /// Монитор под размер планшета рядом с основным; живёт, пока жив объект.
     @MainActor
-    private static func makeDisplay(fp: String, width: Int, height: Int, fps: Int) throws -> CGVirtualDisplay {
+    private static func makeDisplay(fp: String, _ r: DeskRequest) throws -> CGVirtualDisplay {
+        let (width, height, fps) = (r.width, r.height, r.fps)
         let d = CGVirtualDisplayDescriptor()
         d.queue = DispatchQueue.main
         d.name = "Мостик"
@@ -285,11 +308,11 @@ final class DeskSession: NSObject, DeskRunning, SCStreamOutput, SCStreamDelegate
         settings.hiDPI = 0
         settings.modes = [CGVirtualDisplayMode(width: UInt32(width), height: UInt32(height), refreshRate: Double(max(fps, 30)))]
         guard v.apply(settings), v.displayID != 0 else { throw DeskError("macOS не включила виртуальный монитор") }
-        // Как в Linux: справа от основного экрана.
-        let main = CGDisplayBounds(CGMainDisplayID())
+        // Там, где стоит сам планшет: иначе курсор уходил бы на него с другой стороны.
+        let at = deskOrigin(r.side, displayBounds(except: v.displayID), CGSize(width: width, height: height))
         var config: CGDisplayConfigRef?
         if CGBeginDisplayConfiguration(&config) == .success {
-            CGConfigureDisplayOrigin(config, v.displayID, Int32(main.maxX), Int32(main.minY))
+            CGConfigureDisplayOrigin(config, v.displayID, Int32(at.x), Int32(at.y))
             if CGCompleteDisplayConfiguration(config, .forSession) != .success { CGCancelDisplayConfiguration(config) }
         }
         return v

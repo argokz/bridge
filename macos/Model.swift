@@ -18,7 +18,7 @@ let secretTypes: Set<String> = ["org.nspasteboard.ConcealedType", "org.nspastebo
 struct Device: Identifiable, Equatable {
     var id = "", name = "", model = "", addr = "", folder = ""
     var connected = false, paired = false, favorite = false, autoclip = false
-    var shelf = false, scan = false, presence = false, active = false, charging = false, audio = false, screen = false, screenSound = false
+    var shelf = false, scan = false, presence = false, active = false, charging = false, audio = false, screen = false, screenSound = false, screenView = false
     var battery = -1, rtt = 0, files = 0, remoteFiles = 0
     init(_ o: Object) {
         id = o["id"] as? String ?? ""; name = o["name"] as? String ?? ""; model = o["model"] as? String ?? ""
@@ -31,6 +31,7 @@ struct Device: Identifiable, Equatable {
         audio = o["audio"] as? Bool ?? false
         screen = o["screen"] as? Bool ?? false
         screenSound = o["screen_sound"] as? Bool ?? false
+        screenView = o["screen_view"] as? Bool ?? false
         battery = o["battery"] as? Int ?? -1; rtt = o["rtt_ms"] as? Int ?? 0
         files = o["files"] as? Int ?? 0; remoteFiles = o["remote_files"] as? Int ?? 0
     }
@@ -47,23 +48,43 @@ struct Device: Identifiable, Equatable {
     }
 }
 
-struct ShelfItem: Identifiable {
+struct ShelfItem: Identifiable, Equatable {
     var id = "", peer = "", kind = "", text = "", path = ""
     var incoming = false, pinned = false, pending = false
     var time = Date()
+    /// Файл записи есть на этом Mac (узнаётся один раз, а не при каждой отрисовке; см. refreshLocalFiles).
+    var onDisk = false
     init(_ o: Object) {
         id = o["id"] as? String ?? ""; peer = o["peer"] as? String ?? ""; kind = o["kind"] as? String ?? ""
         text = o["text"] as? String ?? ""; path = o["path"] as? String ?? ""
         incoming = o["incoming"] as? Bool ?? false; pinned = o["pinned"] as? Bool ?? false
         pending = o["pending"] as? Bool ?? false
         time = Date(timeIntervalSince1970: o["time"] as? Double ?? 0)
+        checkDisk()
     }
+    mutating func checkDisk() { onDisk = ["file", "image"].contains(kind) && FileManager.default.fileExists(atPath: path) }
     var isClip: Bool { kind == "clip" || kind == "image" }
     var isPhoto: Bool { kind == "image" || (kind == "file" && isImageFile(path)) }
 }
 
 struct Transfer: Identifiable {
     var id: Int, source: String, name: String, done: Double, total: Double, incoming: Bool
+    /// Скорость, байт/с, сглаженная; когда и с чего замеряли.
+    var rate = 0.0, at = Date(), from = 0.0
+    init(id: Int, source: String, name: String, done: Double, total: Double, incoming: Bool) {
+        self.id = id; self.source = source; self.name = name; self.done = done; self.total = total; self.incoming = incoming
+        from = done
+    }
+    mutating func measure(after old: Transfer?, now: Date = Date()) {
+        at = now
+        // Запись из очереди (ещё ничего не ушло) — не начало отсчёта: ожидание и докачанное раньше — не скорость.
+        guard let old = old, old.done > 0, done >= old.from else { return }
+        let dt = now.timeIntervalSince(old.at)
+        // Копим полсекунды: по коротким отрезкам скорость скачет.
+        guard dt >= 0.5 else { rate = old.rate; at = old.at; from = old.from; return }
+        let speed = (done - old.from) / dt
+        rate = old.rate == 0 ? speed : old.rate * 0.6 + speed * 0.4
+    }
 }
 
 struct Offer {
@@ -87,8 +108,17 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     @Published var downloadDir = ""
     @Published var history = false
     @Published var items: [ShelfItem] = []
-    @Published var transfers: [Int: Transfer] = [:]
-    @Published var offer: Offer?
+    let flow = Flow()
+    var transfers: [Int: Transfer] {
+        get { flow.transfers }
+        set { flow.transfers = newValue }
+    }
+    /// Последние задержки каждого устройства, мс (для линии в карточке).
+    private(set) var latency: [String: [Int]] = [:]
+    var latencyAt = Date.distantPast
+    @Published var offer: Offer? {
+        didSet { if offer == nil && oldValue != nil { notices.removeDeliveredNotifications(withIdentifiers: ["offer"]) } }
+    }
     /// Растёт с каждым принятым снимком: вкладка «Фото» перечитывает папку.
     @Published var photosVersion = 0
     /// Экраны устройств (scrcpy), которые открываются или открыты.
@@ -100,7 +130,9 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     lazy var phoneScreen = PhoneScreens(send: { [weak self] in self?.sendWith($0, $1, "", $2) },
                                         paste: { [weak self] in _ = self?.clipboard($0, quiet: true) },
                                         changed: { [weak self] in self?.phoneScreens = $0 },
-                                        notify: { [weak self] in self?.notify($0, $1) })
+                                        notify: { [weak self] in self?.notify($0, $1) },
+                                        files: { [weak self] in self?.sendFiles($0, $1) },
+                                        saved: { [weak self] in self?.screenSaved($0, $1) })
     /// Открыть или показать экран: без отладки, если устройство умеет; иначе scrcpy.
     func openScreen(_ d: Device) {
         if adbScreens[d.id] == nil && (d.screen || phoneScreen.has(d.id)) { phoneScreen.open(d) } else { screen.open(d) }
@@ -161,7 +193,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     @Published var awayDelay: Int { didSet { UserDefaults.standard.set(awayDelay, forKey: "awayDelay"); updateAway() } }
     lazy var away: AwayLock = {
         let a = AwayLock { [weak self] name, ok in
-            if ok { self?.notify("Mac заблокирован", "«\(name)» ушёл со связи. Выключить — настройки «Мостика» → Mac.") }
+            if ok { self?.notify("Mac заблокирован", "«\(name)» ушёл со связи. Выключить — настройки «Мостика» → Основные.") }
             else { self?.notify("Mac не заблокирован", "«\(name)» ушёл со связи, но экран только погас: включите «Запрашивать пароль сразу» в настройках экрана блокировки.") }
         }
         // Открыт экран устройства, второй экран или мышь на нём — оно рядом, даже если связь моргнула.
@@ -248,7 +280,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     /// «Диагностика»: то, что macOS сообщает не сразу, и установлена ли сборка новее запущенной.
     @Published var diag = DiagState()
     /// Экран Mac на устройствах: устройство → режим (0 — второй экран, 1 — управление Mac).
-    @Published var desks: [String: Int] = [:]
+    @Published var desks: [String: Int] = [:] { didSet { if desks != oldValue { updateEdges() } } }
     lazy var desk = Desks(changed: { [weak self] in self?.desks = $0 },
                           started: { [weak self] in self?.deskStarted($0, $1) },
                           ended: { [weak self] in self?.deskEnded($0, $1, $2) },
@@ -375,8 +407,10 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
             }
         }
         // У macOS нет события «буфер изменился»: сверяем счётчик изменений, это дёшево.
-        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.watchClipboard() }
-        Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.watchPresence() }
+        // Допуск даёт системе собирать пробуждения вместе — меньше расход батареи.
+        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.watchClipboard() }.tolerance = 0.1
+        Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.watchPresence() }.tolerance = 0.5
+        DispatchQueue.global(qos: .utility).async { recoverRecordings() }
     }
     func stop() {
         stopping = true
@@ -388,6 +422,8 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         sound.stop(tell: true)
         send("shutdown")
         input.fileHandleForWriting.closeFile()
+        // Файл идущей записи экрана без этого не открылся бы.
+        _ = PhoneRecorder.unfinished.wait(timeout: .now() + 4)
     }
     /// Команда с числами и флагами в полях (send передаёт только строки).
     func sendWith(_ op: String, _ id: String, _ value: String, _ extra: [String: Any]) {
@@ -446,15 +482,18 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         if let s = e["state"] as? Object { receiveState(s); return }
         let name = device(source)?.name ?? "Мостик"
         if let id = e["progress"] as? Int {
-            transfers[id] = Transfer(id: id, source: source, name: e["name"] as? String ?? "",
-                                     done: e["done"] as? Double ?? 0, total: e["total"] as? Double ?? 0,
-                                     incoming: e["incoming"] as? Bool ?? false)
+            var t = Transfer(id: id, source: source, name: e["name"] as? String ?? "",
+                             done: e["done"] as? Double ?? 0, total: e["total"] as? Double ?? 0,
+                             incoming: e["incoming"] as? Bool ?? false)
+            t.measure(after: transfers[id])
+            transfers[id] = t
             return
         }
         if let uri = e["files_uri"] as? String { mountFiles(uri, name); return }
         if let activity = e["handoff"] as? String {
             if activity.isEmpty { if offer?.source == source { offer = nil }; return }
-            offerContinue(source, activity, e["label"] as? String ?? "")
+            // Вкладка другого компьютера меняется часто: тихо, в список.
+            offerContinue(source, activity, e["label"] as? String ?? "", quiet: true)
             return
         }
         if let path = e["clip_image"] as? String, let image = NSImage(contentsOfFile: path) {
@@ -463,6 +502,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         }
         if let n = e["notif"] as? Object { phoneNotif(n, source, name); return }
         if let reason = e["screen_end"] as? String { phoneScreen.ended(source, e["session"] as? Int ?? 0, reason); return }
+        if let reason = e["screen_turn_failed"] as? String { phoneScreen.turnFailed(source, e["turn"] as? Int ?? 0, reason); return }
         if let reason = e["screen_sound_end"] as? String { phoneScreen.soundEnded(source, e["session"] as? Int ?? 0, reason); return }
         if let packet = e["edge"] as? String {
             if !edgeHost.receive(source, packet) { edges.reply(source, packet) }
@@ -509,16 +549,31 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
             fileDone(e, source, name)
         }
     }
+    /// Файлы могли убрать или вернуть в Finder.
+    func refreshLocalFiles() {
+        var list = items
+        for n in list.indices { list[n].checkDisk() }
+        if list != items { items = list }
+    }
     func receiveState(_ s: Object) {
         hostReady = true
-        devices = (s["devices"] as? [Object] ?? []).map(Device.init)
+        let fresh = (s["devices"] as? [Object] ?? []).map(Device.init)
+        // Замеры — не чаще раза в 3 секунды: состояния приходят и пачками.
+        if Date().timeIntervalSince(latencyAt) > 3 {
+            latencyAt = Date()
+            latency = latency.filter { id, _ in fresh.contains { $0.id == id && $0.connected } }
+            for d in fresh where d.paired && d.connected { latency[d.id] = Array(((latency[d.id] ?? []) + [d.rtt]).suffix(24)) }
+        }
+        // Каждая запись в @Published перерисовывает окно: пишем только перемены.
+        if fresh != devices { devices = fresh }
         if s["devices"] is [Object] {
             // Забыли компьютер — забываем и разрешение управлять Mac: после нового сопряжения его дают заново.
             let keep = edgeAccept.intersection(devices.filter(\.paired).map(\.id))
             if keep != edgeAccept { edgeAccept = keep }
         }
-        searching = s["searching"] as? Bool ?? false
-        downloadDir = s["download_dir"] as? String ?? downloadDir
+        let looking = s["searching"] as? Bool ?? false
+        if looking != searching { searching = looking }
+        if let dir = s["download_dir"] as? String, dir != downloadDir { downloadDir = dir }
         let online = Set(devices.filter(\.connected).map(\.id))
         desk.keep(online)
         updateEdges()
@@ -538,8 +593,10 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
             browser.broadcast(browserDevices)
         }
         if let t = sound.target, !online.contains(t) { sound.stop(tell: false) }
-        if let o = offer, !online.contains(o.source) { offer = nil }
-        transfers = transfers.filter { online.contains($0.value.source) }
+        // Телефон на минуту ушёл со связи — ссылка от этого не хуже; убираем, только если устройство забыли или прошло 15 минут.
+        if let o = offer, s["devices"] is [Object], device(o.source)?.paired != true || Date().timeIntervalSince(o.at) >= 900 { offer = nil }
+        let left = transfers.filter { online.contains($0.value.source) }
+        if left.count != transfers.count { transfers = left }
         if let token = s["request_id"] as? String, let code = s["pairing_code"] as? String,
            let name = s["pairing_name"] as? String, token != prompted {
             prompted = token
@@ -648,6 +705,16 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         }
         notices.add(UNNotificationRequest(identifier: key, content: content, trigger: nil), withCompletionHandler: nil)
     }
+    /// Снимок или запись экрана устройства сохранены на этом Mac.
+    func screenSaved(_ name: String, _ path: String) {
+        photosVersion += 1
+        let content = UNMutableNotificationContent()
+        content.title = (isVideoFile(path) ? "Запись экрана · " : "Снимок экрана · ") + name
+        content.body = (path as NSString).lastPathComponent
+        content.categoryIdentifier = isVideoFile(path) ? "file" : "photo"
+        content.userInfo = ["paths": [path]]
+        notices.add(UNNotificationRequest(identifier: "screen/" + path, content: content, trigger: nil), withCompletionHandler: nil)
+    }
     func registerFileCategories() {
         categories["file"] = UNNotificationCategory(identifier: "file", actions: [
             UNNotificationAction(identifier: "open", title: "Открыть", options: [.foreground]),
@@ -657,6 +724,9 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
             UNNotificationAction(identifier: "open", title: "Открыть", options: [.foreground]),
             UNNotificationAction(identifier: "copy", title: "Копировать", options: []),
             UNNotificationAction(identifier: "photos", title: "Все фото", options: [.foreground]),
+        ], intentIdentifiers: [], options: [])
+        categories["offer"] = UNNotificationCategory(identifier: "offer", actions: [
+            UNNotificationAction(identifier: "offer-open", title: "Открыть", options: [.foreground]),
         ], intentIdentifiers: [], options: [])
         // Входящий звонок на телефоне (mostik/13).
         categories["call"] = UNNotificationCategory(identifier: "call", actions: [
@@ -685,9 +755,19 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
 
     // MARK: Продолжить
 
-    func offerContinue(_ source: String, _ link: String, _ title: String) {
+    func offerContinue(_ source: String, _ link: String, _ title: String, quiet: Bool = false) {
         guard !handoffOff.contains(source), let url = URL(string: link), ["http", "https"].contains(url.scheme ?? "") else { return }
+        let again = offer?.url == url && offer?.source == source
         offer = Offer(source: source, url: url, title: title.isEmpty ? (url.host ?? link) : title, at: Date())
+        // Та же ссылка ещё раз — не всплываем заново.
+        if again { return }
+        let content = UNMutableNotificationContent()
+        content.title = "Продолжить с «\(name(source))»"
+        content.body = offer?.title ?? link
+        content.categoryIdentifier = "offer"
+        content.userInfo = ["offer": link]
+        if quiet { content.interruptionLevel = .passive }
+        notices.add(UNNotificationRequest(identifier: "offer", content: content, trigger: nil), withCompletionHandler: nil)
     }
     func takeOffer() {
         guard let o = offer, Date().timeIntervalSince(o.at) < 900 else { offer = nil; return }
@@ -764,10 +844,12 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
 
     // MARK: Уведомления
 
-    func notify(_ title: String, _ text: String) {
+    /// urgent — со звуком и поверх «Фокусирования» (если пользователь это разрешил).
+    func notify(_ title: String, _ text: String, urgent: Bool = false) {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = text
+        if urgent { content.sound = .default; content.interruptionLevel = .timeSensitive }
         notices.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil), withCompletionHandler: nil)
     }
     func phoneNotif(_ n: Object, _ source: String, _ name: String) {
@@ -848,6 +930,12 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
             batches = batches.filter { $0.value.paths != paths }
             return
         }
+        if let link = info["offer"] as? String {
+            guard let url = URL(string: link), ["http", "https"].contains(url.scheme ?? "") else { return }
+            if offer?.url == url { offer = nil }
+            NSWorkspace.shared.open(url)
+            return
+        }
         if let phone = info["call"] as? String {
             // msg::call: 0 — отклонить, 2 — ответить.
             if action == "call-reject" { sendWith("call-control", phone, "", ["action": "0"]) }
@@ -909,7 +997,7 @@ extension Model {
             desk.stopped(fp)
         } else if let r = e["desk"] as? Object {
             let n = { (k: String) in (r[k] as? NSNumber)?.intValue ?? 0 }
-            desk.request(fp, DeskRequest(mode: n("mode"), width: n("width"), height: n("height"), fps: n("fps"), kbps: n("kbps")))
+            desk.request(fp, DeskRequest(mode: n("mode"), width: n("width"), height: n("height"), fps: n("fps"), kbps: n("kbps"), side: edgeSide(fp) ?? .right))
         } else {
             return false
         }
@@ -918,7 +1006,7 @@ extension Model {
 
     func deskStarted(_ fp: String, _ mode: Int) {
         let what = mode == 0 ? "второй экран" : "управление Mac"
-        let hint = mode == 0 ? "Монитор справа от основного: перетащите туда окна. " : ""
+        let hint = mode == 0 ? "Монитор \((edgeSide(fp) ?? .right).ofMain): перетащите туда окна. " : ""
         notify("\(name(fp)): \(what)", hint + "Закрыть — «Назад» на устройстве или кнопка в окне «Мостика».")
         if !AXIsProcessTrusted() {
             notify("Разрешите управление Mac",
@@ -937,7 +1025,8 @@ extension Model {
 extension Model {
     func updateEdges() {
         guard worker.isRunning else { return }
-        edges.update(devices: devices, sides: edgeSides, enabled: edgeOn)
+        // Планшет показывает экран Mac: курсор на нём уже есть, второй (от общей мыши) нажимал бы на тот же показ.
+        edges.update(devices: devices, sides: edgeSides.filter { desks[$0.value] == nil }, enabled: edgeOn)
         edgeHost.recheck()
     }
 
@@ -972,7 +1061,7 @@ extension Model {
             // Сообщаем, когда устройство точно согласилось (иначе за секунду придёт отказ).
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
                 guard let self = self, self.sound.target == fp else { return }
-                self.notify("Звук Mac на «\(self.name(fp))»", "Колонки Mac молчат. Вернуть — «Вернуть на Mac» в карточке устройства или «Вернуть на компьютер» на устройстве.")
+                self.notify("Звук Mac на «\(self.name(fp))»", "Колонки Mac молчат. Вернуть — «Вернуть звук» в карточке устройства или «Вернуть на компьютер» на устройстве.")
             }
         } catch {
             notify("\(name(fp)): звук не включён", error.localizedDescription)

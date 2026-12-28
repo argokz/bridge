@@ -84,6 +84,10 @@ impl DeskState {
         self.sound_out = None;
         std::mem::replace(&mut self.sound, on) != on
     }
+    /// Источник: сосед просил показ и ещё смотрит.
+    pub fn watched(&self) -> bool {
+        self.wanted
+    }
     /// Источник: звук сейчас нужен.
     pub fn sounding(&self) -> bool {
         self.sound

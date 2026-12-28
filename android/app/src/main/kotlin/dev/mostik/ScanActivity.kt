@@ -36,8 +36,8 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
@@ -108,10 +108,7 @@ class ScanActivity : ComponentActivity() {
                     }
                 }
             } else {
-                Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    TextButton({ finish() }) { Text("Отмена") }
-                    Text("Скан для «$peer» · страниц: ${pages.size}", Modifier.weight(1f).padding(horizontal = 8.dp),
-                        style = MaterialTheme.typography.titleMedium)
+                val sendButton = @Composable { m: Modifier ->
                     Button({
                         busy = "Собираю PDF…"
                         scope.launch {
@@ -120,21 +117,30 @@ class ScanActivity : ComponentActivity() {
                             if (ok) { toast("Скан отправлен на «$peer»"); finish() }
                             else toast("Не удалось отправить. Проверьте связь с ПК")
                         }
-                    }, enabled = pages.isNotEmpty() && busy == null) { Text("Отправить на «$peer»") }
+                    }, m, enabled = pages.isNotEmpty() && busy == null) { Text("Отправить на «$peer»", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                }
+                val wide = isWide()
+                Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton({ finish() }) { Text("Отмена", maxLines = 1) }
+                    Text("Скан для «$peer» · страниц: ${pages.size}", Modifier.weight(1f).padding(horizontal = 8.dp),
+                        style = MaterialTheme.typography.titleMedium)
+                    if (wide) sendButton(Modifier.widthIn(max = 320.dp))
                 }
                 Row(Modifier.fillMaxWidth().weight(1f).horizontalScroll(rememberScrollState()).padding(16.dp),
                     horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                     pages.forEachIndexed { i, p ->
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Image(p.thumb.asImageBitmap(), "Страница ${i + 1}", Modifier.height(420.dp).background(Color.White))
+                            // Экран низкий (телефон на боку) — страница сжимается, а не выталкивает «Убрать».
+                            Image(p.thumb.asImageBitmap(), "Страница ${i + 1}", Modifier.weight(1f, fill = false).heightIn(max = 420.dp).background(Color.White))
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text("${i + 1}")
                                 TextButton({ pages.removeAt(i); p.file.delete() }) { Text("Убрать", color = MaterialTheme.colorScheme.error) }
                             }
                         }
                     }
-                    OutlinedButton(::take, Modifier.height(420.dp).width(240.dp)) { Text(if (pages.isEmpty()) "Снять страницу" else "Ещё страница") }
+                    OutlinedButton(::take, Modifier.heightIn(max = 420.dp).fillMaxHeight().width(240.dp)) { Text(if (pages.isEmpty()) "Снять страницу" else "Ещё страница") }
                 }
+                if (!wide) sendButton(Modifier.fillMaxWidth().padding(16.dp))
             }
         }
         busy?.let { text ->
@@ -146,47 +152,68 @@ class ScanActivity : ComponentActivity() {
         }
     }
 
+    /** Кнопки помещаются в одну строку: планшет или телефон на боку, если шрифт в Android не слишком крупный. */
+    @Composable private fun isWide() = LocalConfiguration.current.let { it.screenWidthDp / it.fontScale >= 600 }
+
+    /** Где в области w×h лежит снимок (вписан по центру): доли снимка ↔ точки области. */
+    private class Fit(val b: Bitmap, w: Float, h: Float) {
+        val scale = minOf(w / b.width, h / b.height)
+        private val ox = (w - b.width * scale) / 2
+        private val oy = (h - b.height * scale) / 2
+        fun toScreen(p: Offset) = Offset(ox + p.x * b.width * scale, oy + p.y * b.height * scale)
+        fun moved(p: Offset, by: Offset) = if (scale <= 0f) p else
+            Offset((p.x + by.x / (b.width * scale)).coerceIn(0f, 1f), (p.y + by.y / (b.height * scale)).coerceIn(0f, 1f))
+    }
+
     /** Углы документа на снимке: тянуть ближайший к пальцу. Координаты — доли снимка. */
     @Composable private fun ColumnScope.Crop(s: Shot, onRetake: () -> Unit, onDone: (List<Offset>, Boolean) -> Unit) {
         var corners by remember(s) { mutableStateOf(findCorners(s.preview)) }
         var doc by remember { mutableStateOf(true) }
-        var box by remember { mutableStateOf(IntSize.Zero) }
-        Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onRetake) { Text("Переснять") }
-            Text("Подвиньте углы к краям листа", Modifier.weight(1f).padding(horizontal = 8.dp))
-            FilterChip(doc, { doc = true }, { Text("Документ") })
+        val hint = "Подвиньте углы к краям листа"
+        val retake = @Composable { TextButton(onRetake) { Text("Переснять", maxLines = 1) } }
+        val done = @Composable { Button({ onDone(corners, doc) }) { Text("Готово", maxLines = 1) } }
+        val chips = @Composable {
+            FilterChip(doc, { doc = true }, { Text("Документ", maxLines = 1) })
             Spacer(Modifier.width(8.dp))
-            FilterChip(!doc, { doc = false }, { Text("Цвет") })
-            Spacer(Modifier.width(16.dp))
-            Button({ onDone(corners, doc) }) { Text("Готово") }
+            FilterChip(!doc, { doc = false }, { Text("Цвет", maxLines = 1) })
         }
-        // Где на экране лежит снимок (вписан по центру).
-        val bw = s.preview.width.toFloat(); val bh = s.preview.height.toFloat()
-        val scale = if (box.width == 0) 1f else minOf(box.width / bw, box.height / bh)
-        val ox = (box.width - bw * scale) / 2; val oy = (box.height - bh * scale) / 2
-        fun toScreen(p: Offset) = Offset(ox + p.x * bw * scale, oy + p.y * bh * scale)
-        Box(Modifier.fillMaxWidth().weight(1f).padding(24.dp).onSizeChanged { box = it }) {
+        val wide = isWide()
+        if (wide) Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            retake()
+            Text(hint, Modifier.weight(1f).padding(horizontal = 8.dp))
+            chips()
+            Spacer(Modifier.width(16.dp))
+            done()
+        } else Column(Modifier.fillMaxWidth().padding(16.dp, 16.dp, 16.dp, 0.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(hint)
+            Row(verticalAlignment = Alignment.CenterVertically) { chips() }
+        }
+        Box(Modifier.fillMaxWidth().weight(1f).padding(24.dp)) {
             Image(s.preview.asImageBitmap(), "Снимок", Modifier.fillMaxSize())
             var grabbed by remember { mutableIntStateOf(-1) }
-            DrawCanvas(Modifier.fillMaxSize().pointerInput(s, box) {
+            DrawCanvas(Modifier.fillMaxSize().pointerInput(s) {
+                // Размер — самой области в момент касания: снимок и рамка не расходятся при повороте экрана.
+                fun fit() = Fit(s.preview, size.width.toFloat(), size.height.toFloat())
                 detectDragGestures(
-                    onDragStart = { at -> grabbed = corners.indices.minBy { (toScreen(corners[it]) - at).getDistance() } },
+                    onDragStart = { at -> fit().let { f -> grabbed = corners.indices.minBy { (f.toScreen(corners[it]) - at).getDistance() } } },
                     onDragEnd = { grabbed = -1 },
                 ) { change, drag ->
                     change.consume()
                     val i = grabbed.takeIf { it >= 0 } ?: return@detectDragGestures
-                    val p = corners[i]
-                    corners = corners.toMutableList().also {
-                        it[i] = Offset((p.x + drag.x / (bw * scale)).coerceIn(0f, 1f), (p.y + drag.y / (bh * scale)).coerceIn(0f, 1f))
-                    }
+                    corners = corners.toMutableList().also { it[i] = fit().moved(it[i], drag) }
                 }
             }) {
-                val pts = corners.map(::toScreen)
+                val f = Fit(s.preview, size.width, size.height)
+                val pts = corners.map(f::toScreen)
                 val path = Path().apply { moveTo(pts[0].x, pts[0].y); pts.drop(1).forEach { lineTo(it.x, it.y) }; close() }
                 drawPath(path, Color(0x3300BFA5))
                 drawPath(path, Color(0xFF00BFA5), style = Stroke(4f))
                 pts.forEachIndexed { i, p -> drawCircle(Color(0xFF00BFA5), if (i == grabbed) 34f else 26f, p); drawCircle(Color.White, 10f, p) }
             }
+        }
+        if (!wide) Row(Modifier.fillMaxWidth().padding(16.dp, 0.dp, 16.dp, 16.dp), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+            retake()
+            done()
         }
     }
 

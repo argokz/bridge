@@ -19,7 +19,7 @@ enum CheckLevel: String {
 
 /// Куда ведёт кнопка строки.
 enum CheckFix: Equatable {
-    case privacy(String), notifications, firewall, restart, refresh, page(Page)
+    case privacy(String), notifications, firewall, restart, refresh, page(Page, SettingsTab = .mac)
     var title: String {
         switch self {
         case .restart: return "Перезапустить"
@@ -140,7 +140,9 @@ extension Model {
         case .firewall: NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Firewall")!)
         case .restart: Build.restart()
         case .refresh: send("refresh")
-        case .page(let p): nav.page = p
+        case .page(let p, let tab):
+            nav.page = p
+            if p == .settings { nav.settings = tab }
         }
     }
 
@@ -208,13 +210,14 @@ extension Model {
 
     private func mouseCheck(_ d: Device, _ pc: Bool) -> Check {
         guard let side = edgeSide(d.id) else {
-            return Check(.info, "Общая мышь не настроена", "Поставьте устройство к краю экрана: Настройки → Расположение устройств.", fix: .page(.settings))
+            return Check(.info, "Общая мышь не настроена", "Поставьте устройство к краю экрана: Настройки → Мышь и клавиатура.", fix: .page(.settings, .mouse))
         }
-        if !edgeOn { return Check(.info, "Общая мышь выключена на этом Mac", "Включается в настройках: «Клавиатура и мышь».", fix: .page(.settings)) }
+        if !edgeOn { return Check(.info, "Общая мышь выключена на этом Mac", "Включается в настройках: «Мышь и клавиатура».", fix: .page(.settings, .mouse)) }
         if edgeActive == d.id { return Check(.ok, "Мышь сейчас \(pc ? "на том компьютере" : "на устройстве")") }
         if edgeDenied || !permissions.accessibility {
             return Check(.bad, "Мышь не перейдёт", "У «Мостика» на этом Mac нет «Универсального доступа».", fix: .privacy("Privacy_Accessibility"))
         }
+        if desks[d.id] != nil { return Check(.info, "Общая мышь ждёт", "Устройство сейчас показывает экран Mac: курсор на нём и так есть.") }
         if edgeReady.contains(d.id) { return Check(.ok, "Общая мышь готова", "Край: \(side.title.lowercased())") }
         guard let why = edgeIssues[d.id] else { return Check(.info, "Общая мышь подключается…") }
         let text = EdgeIssue.text(why, pc: pc)

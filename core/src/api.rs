@@ -49,6 +49,8 @@ pub struct Device {
     pub screen: bool,
     /// Устройство может слать звук вместе с экраном (протокол mostik/15).
     pub screen_sound: bool,
+    /// Устройство меняет качество показа на ходу и поворачивает экран по просьбе (протокол mostik/16).
+    pub screen_view: bool,
     /// За устройством сейчас работают (экран включён и разблокирован, недавний ввод).
     pub active: bool,
 }
@@ -132,6 +134,12 @@ pub enum Event {
     DeskStopped,
     /// Устройство: компьютер хочет звук к идущему показу экрана (или больше не хочет). Пакеты — в desk_sound.
     DeskSound { on: bool },
+    /// Устройство: компьютер меняет качество идущего показа (mostik/16).
+    DeskQuality { width: u32, height: u32, fps: u32, kbps: u32 },
+    /// Устройство: компьютер просит повернуть экран (msg::turn::*); не вышло — ответить desk_turn_failed.
+    DeskTurn { turn: u8 },
+    /// Компьютер: устройство не повернуло экран.
+    DeskTurnFailed { turn: u8, reason: String },
     /// Устройство: ПК начинает слать свой звук — подготовить выход и вызвать audio_play.
     AudioStart {
         rate: u32,

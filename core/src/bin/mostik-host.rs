@@ -75,6 +75,7 @@ impl Events for Output {
             Event::DeskRequest { mode, width, height, fps, kbps } if mode < 2 => {
                 json!({"desk":{"mode":mode,"width":width,"height":height,"fps":fps,"kbps":kbps}})
             }
+            Event::DeskTurnFailed { turn, reason } => json!({"screen_turn_failed":reason,"turn":turn}),
             Event::DeskStopped => json!({"desk_stop":true}),
             Event::DeskTouch { slot, phase, x, y } => json!({"desk_touch":[slot, phase, x, y]}),
             Event::DeskKey { keysym, down } => json!({"desk_key":[keysym, down]}),
@@ -247,6 +248,16 @@ fn command(node: &Arc<Node>, dav: Option<&dav::Gateway>, v: Value) -> Result<boo
         }
         "screen-stop" => {
             node.desk_stop(id);
+            true
+        }
+        // Качество и поворот открытого экрана (mostik/16). Окно успели закрыть — не ошибка.
+        "screen-quality" => {
+            let num = |k: &str| v[k].as_u64().unwrap_or(0) as u32;
+            node.screen_quality(id, num("width"), num("height"), num("fps"), num("kbps"));
+            true
+        }
+        "screen-turn" => {
+            node.screen_turn(id, v["turn"].as_u64().unwrap_or(0).min(2) as u8);
             true
         }
         // Звук к открытому экрану (mostik/15).

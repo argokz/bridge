@@ -86,7 +86,14 @@ var first: Data?
 var connected = connectApp()
 if connected == nil {
     // Как в Linux: на каждый запрос — понятная ошибка, пока браузер держит соединение.
-    while let msg = readMessage() {
+    // Приложение могли открыть позже (или перезапустить): раз в 3 секунды пробуем подключиться сами.
+    while true {
+        var input = pollfd(fd: 0, events: Int16(POLLIN), revents: 0)
+        let ready = poll(&input, 1, 3000)
+        if ready < 0 && errno == EINTR { continue }
+        if let fd = connectApp() { connected = fd; break }
+        if ready == 0 { continue }
+        guard let msg = readMessage() else { break }
         let object = (try? JSONSerialization.jsonObject(with: msg)) as? [String: Any] ?? [:]
         if userActions.contains(object["cmd"] as? String ?? ""), let fd = launchApp() {
             connected = fd
@@ -130,6 +137,8 @@ Thread.detachNewThread {
 
 // Расширение → приложение.
 if let m = first, !forward(m) { exit(0) }
+// Свежий список устройств — расширению: оно могло остаться с «не запущен».
+if !forward(Data(#"{"id":-1,"cmd":"devices"}"#.utf8)) { exit(0) }
 while let body = readMessage() {
     if !forward(body) { break }
 }

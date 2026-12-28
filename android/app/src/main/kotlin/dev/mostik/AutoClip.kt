@@ -13,6 +13,7 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -68,8 +69,10 @@ object AutoClip {
         }
         if (s.checkSelfPermission(Manifest.permission.READ_LOGS) != PackageManager.PERMISSION_GRANTED) return null
         return scope.launch(Dispatchers.IO) {
-            runCatching {
-                val p = Runtime.getRuntime().exec(arrayOf("logcat", "-T", "1", "-v", "raw", "-s", "ClipboardService:*"))
+            var from = "1"
+            // Система может закрыть чтение журнала: открываем снова, уже без старых строк.
+            while (isActive) { runCatching {
+                val p = Runtime.getRuntime().exec(arrayOf("logcat", "-T", from, "-v", "raw", "-s", "ClipboardService:*"))
                 try {
                     p.inputStream.bufferedReader().useLines { lines ->
                         for (line in lines) {
@@ -89,6 +92,9 @@ object AutoClip {
                     p.destroy()
                 }
             }.onFailure { Log.w(TAG, "наблюдатель буфера остановлен", it) }
+                from = String.format(java.util.Locale.US, "%.3f", System.currentTimeMillis() / 1000.0)
+                delay(30_000)
+            }
         }
     }
 }

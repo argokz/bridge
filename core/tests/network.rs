@@ -1276,3 +1276,36 @@ async fn device_screen_sound_follows_the_show_and_does_not_touch_pc_sound() {
     wait(|| tab.log.0.lock().unwrap().iter().filter(|(_, e)| matches!(e, Event::DeskRequest { .. })).count() == 2).await;
     assert!(!tab.node.desk_sound(pc.id(), vec![9; 1920]));
 }
+
+/// Качество и поворот экрана устройства (mostik/16): только у открытого показа; отказ в повороте доходит до
+/// компьютера и ничего не закрывает.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_screen_quality_and_turn_need_an_open_show() {
+    let (pc, tab) = (TestNode::new("Mac"), TestNode::new("Телефон"));
+    pair(&pc, &tab).await;
+    assert!(pc.node.state().devices.iter().any(|d| d.id == tab.id() && d.screen_view));
+    assert!(!pc.node.screen_quality(tab.id(), 1280, 1280, 30, 3000), "экран не открыт");
+    assert!(!pc.node.screen_turn(tab.id(), 2), "экран не открыт");
+    tab.node.desk_turn_failed(pc.id(), 2, "никто не просил".into());
+
+    let video = Arc::new(Frames::default());
+    assert!(pc.node.screen_start(tab.id(), 1920, 1920, 60, 12000, video.clone()));
+    assert!(pc.node.screen_quality(tab.id(), 9000, 9000, 500, 1));
+    assert!(pc.node.screen_turn(tab.id(), 7), "неизвестный поворот отбрасывает устройство");
+    assert!(pc.node.screen_turn(tab.id(), 2));
+    let turned = || tab.log.0.lock().unwrap().iter().filter_map(|(_, e)| match e { Event::DeskTurn { turn } => Some(*turn), _ => None }).collect::<Vec<_>>();
+    wait(|| turned() == [2]).await;
+    assert!(tab.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::DeskQuality { width: 7680, height: 4320, fps: 120, kbps: 1000 })));
+
+    tab.node.desk_turn_failed(pc.id(), 2, "Служба выключена".into());
+    let failed = || pc.log.0.lock().unwrap().iter().filter_map(|(_, e)| match e { Event::DeskTurnFailed { turn, reason } => Some((*turn, reason.clone())), _ => None }).collect::<Vec<_>>();
+    wait(|| failed() == [(2, "Служба выключена".to_string())]).await;
+    assert!(video.1.lock().unwrap().is_none(), "экран показывается дальше");
+
+    pc.node.desk_stop(tab.id());
+    assert!(!pc.node.screen_turn(tab.id(), 1));
+    wait(|| tab.log.0.lock().unwrap().iter().any(|(_, e)| matches!(e, Event::DeskStopped))).await;
+    tab.node.desk_turn_failed(pc.id(), 2, "поздно".into());
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(failed().len(), 1);
+}

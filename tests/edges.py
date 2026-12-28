@@ -22,6 +22,19 @@ class Edges(unittest.TestCase):
         self.assertEqual(list(segments([screen,(1200,1080,-1200,0)],"left")),
                          [(-1200,32,-1200,1047)])
 
+    def test_screen_on_device_turns_its_edge_off(self):
+        m = edge["Manager"].__new__(edge["Manager"])
+        m.locked, m.targets, m.peers, m.ready, m.pending = False, {}, {}, {}, {}
+        m.clear_capture = m.rebuild = m.edge_send = Mock()
+        device = lambda i: {"id":i,"name":i,"addr":"1","paired":True,"connected":True}
+        state = {"devices":[device("tab"),device("phone")],"edges":{"left":"tab","right":"phone"},"edge_input":True}
+        m.update(state)
+        self.assertEqual(m.targets,{"left":"tab","right":"phone"})
+        m.update({**state,"desk_peers":["tab"]})
+        self.assertEqual(m.targets,{"right":"phone"})
+        m.update({**state,"desk_peers":[]})
+        self.assertEqual(m.targets,{"left":"tab","right":"phone"})
+
     def test_session_binding(self):
         manager = edge["Manager"].__new__(edge["Manager"])
         t = edge["Tablet"]({"id":"x","name":"test"},Mock(),"left")

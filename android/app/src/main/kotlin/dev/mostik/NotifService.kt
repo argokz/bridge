@@ -3,9 +3,11 @@ package dev.mostik
 import android.app.Notification
 import android.app.RemoteInput
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Bundle
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.telephony.TelephonyManager
 import kotlinx.coroutines.*
 import uniffi.mostik_core.NotifAction
 import uniffi.mostik_core.NotifData
@@ -13,10 +15,12 @@ import uniffi.mostik_core.NotifData
 class NotifService : NotificationListenerService() {
     companion object {
         @Volatile private var inst: NotifService? = null
+        val connected get() = inst != null
         fun snapshot() { inst?.let { s -> s.scope.launch { s.sync(); MediaShare.refresh() } } }
-        fun dismiss(key: String) { inst?.let { s -> s.scope.launch { if (s.find(key) != null) s.cancelNotification(key) } } }
-        fun action(key: String, i: Int) { inst?.perform(key, i, null) }
-        fun reply(key: String, i: Int, text: String) { inst?.perform(key, i, text) }
+        /** С компьютера id: только то, что ему самому разрешено видеть. */
+        fun dismiss(id: String, key: String) { inst?.let { s -> s.scope.launch { if (s.find(id, key) != null) s.cancelNotification(key) } } }
+        fun action(id: String, key: String, i: Int) { inst?.perform(id, key, i, null) }
+        fun reply(id: String, key: String, i: Int, text: String) { inst?.perform(id, key, i, text) }
         /** Звонок: ответ с компьютера и смена переключателя «Звонки на компьютере». */
         fun call(action: Int) { inst?.let { s -> s.scope.launch { CallShare.control(s, action) } } }
         fun callsChanged(id: String) { inst?.let { s -> s.scope.launch { CallShare.changed(s, id) } } }
@@ -26,15 +30,26 @@ class NotifService : NotificationListenerService() {
     private val sent = mutableMapOf<String, MutableMap<String, Int>>()
 
     // Доступ к уведомлениям даёт и доступ к плеерам: «Сейчас играет» для компьютера (MediaShare).
-    override fun onListenerConnected() { inst = this; sync(); MediaShare.start(this); CallShare.resync(this) }
-    override fun onListenerDisconnected() { inst = null; MediaShare.stop(); CallShare.reset(this) }
-    override fun onDestroy() { if (inst === this) inst = null; MediaShare.stop(); scope.cancel(); super.onDestroy() }
+    override fun onListenerConnected() {
+        inst = this; sync(); MediaShare.start(this); CallShare.resync(this)
+        if (!watching) watching = runCatching { registerReceiver(CallShare.phoneState, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED)) }.isSuccess
+    }
+    override fun onListenerDisconnected() { inst = null; unwatch(); MediaShare.stop(); CallShare.reset(this) }
+    override fun onDestroy() { if (inst === this) inst = null; unwatch(); MediaShare.stop(); scope.cancel(); super.onDestroy() }
+    private var watching = false
+    private fun unwatch() {
+        if (watching) runCatching { unregisterReceiver(CallShare.phoneState) }
+        watching = false
+    }
+    /** Кому можно это уведомление: где включены уведомления, а пропущенный вызов — и где включены только звонки. */
+    private fun permitted(id: String, sbn: StatusBarNotification) =
+        allowed(id, "notices") || (allowed(id, "calls") && CallShare.isMissed(sbn))
 
-    private fun find(key: String) = runCatching { getActiveNotifications(arrayOf(key)).firstOrNull() }.getOrNull()
-        ?.takeIf { toData(it) != null }
-    private fun perform(key: String, i: Int, text: String?) {
+    private fun find(id: String, key: String) = runCatching { getActiveNotifications(arrayOf(key)).firstOrNull() }.getOrNull()
+        ?.takeIf { toData(it) != null && permitted(id, it) }
+    private fun perform(id: String, key: String, i: Int, text: String?) {
         scope.launch {
-            val a = find(key)?.notification?.actions?.getOrNull(i) ?: return@launch
+            val a = find(id, key)?.notification?.actions?.getOrNull(i) ?: return@launch
             runCatching {
                 if (text == null) a.actionIntent.send() else {
                     val inputs = a.remoteInputs ?: return@launch
@@ -58,7 +73,7 @@ class NotifService : NotificationListenerService() {
             delay(250)
             pending.remove(sbn.key)
             val n = toData(sbn) ?: return@launch
-            Core.online.filter { allowed(it.id, "notices") }.forEach { d ->
+            Core.online.filter { permitted(it.id, sbn) }.forEach { d ->
                 val cache = sent.getOrPut(d.id) { mutableMapOf() }
                 if (cache[n.key] != n.hashCode() && Core.node?.notifPost(d.id, n) == true) cache[n.key] = n.hashCode()
             }
@@ -78,10 +93,10 @@ class NotifService : NotificationListenerService() {
         val packages = active.map { it.packageName }.filterNot { it in setOf(packageName, "android", "com.android.systemui") }
         Core.apps.value = Core.apps.value + packages
         prefs().edit().putStringSet("apps", Core.apps.value).apply()
-        val data = active.mapNotNull { toData(it) }
+        val data = active.mapNotNull { s -> toData(s)?.let { s to it } }
         sent.clear()
         Core.online.forEach { d ->
-            val permitted = if (allowed(d.id, "notices")) data else emptyList()
+            val permitted = data.filter { permitted(d.id, it.first) }.map { it.second }
             val cache = mutableMapOf<String, Int>()
             sent[d.id] = cache
             node.notifSync(d.id, permitted.map { it.key })

@@ -6,7 +6,8 @@ import Foundation
 // Экран устройства в окне Mac без отладки (протокол mostik/14). Mac просит — устройство спрашивает пользователя
 // (системный вопрос Android) и шлёт H.264 по соединению «Мостика». Мышь — палец, колесо и тачпад — прокрутка,
 // правая кнопка и Esc — «Назад», клавиатура печатает в активное поле. Управление выполняет служба
-// «Мостик · управление» на устройстве. Кнопка звука — то, что играют приложения устройства (mostik/15). scrcpy (Screen.swift) — запасной вариант с отладкой.
+// «Мостик · управление» на устройстве. Кнопка звука — то, что играют приложения устройства (mostik/15).
+// Качество меняется на ходу, а экран устройства поворачивается, пока открыт (mostik/16). scrcpy (Screen.swift) — запасной вариант с отладкой.
 
 /// Поток службы: строки JSON, а за заголовком кадра или звука — столько байт, сколько в нём сказано.
 struct HostStream {
@@ -67,6 +68,10 @@ final class PhoneVideo {
     private var sps = Data(), pps = Data()
     /// После сбоя слоя и до первого опорного кадра показывать нечего.
     private var waitKey = true
+    /// Кадры от последнего опорного: из них собирается снимок и начинается запись.
+    private var group: [CMSampleBuffer] = []
+    private var groupSize = 0
+    private var recorder: PhoneRecorder?
     /// Размер кадра (первый и после поворота) — на главном потоке.
     var resized: (CGSize) -> Void = { _ in }
 
@@ -76,6 +81,21 @@ final class PhoneVideo {
     }
 
     func push(_ data: Data) { queue.async { self.decode(data) } }
+
+    /// Картинка на экране сейчас (nil — кадров ещё не было). done — на очереди снимков.
+    func picture(_ done: @escaping (CGImage?) -> Void) {
+        queue.async {
+            let group = self.group
+            shotQueue.async { done(lastPicture(group)) }
+        }
+    }
+    /// Писать кадры сюда (nil — перестать). Начинается с текущей картинки.
+    func record(_ r: PhoneRecorder?) {
+        queue.async {
+            self.recorder = r
+            r?.begin(self.group)
+        }
+    }
 
     private func decode(_ data: Data) {
         var slices: [Data] = []
@@ -100,9 +120,20 @@ final class PhoneVideo {
             layer.flush()
             waitKey = true
         }
-        guard let format = format, !slices.isEmpty, key || !waitKey, let sample = makeSample(slices, format) else { return }
+        guard let format = format, !slices.isEmpty, let sample = makeSample(slices, format, key: key) else { return }
+        remember(sample, key)
+        guard key || !waitKey else { return }
         waitKey = false
         layer.enqueue(sample)
+    }
+
+    private func remember(_ sample: CMSampleBuffer, _ key: Bool) {
+        if key { (group, groupSize) = ([], 0) } else if group.isEmpty { return }
+        group.append(sample)
+        groupSize += CMSampleBufferGetTotalSampleSize(sample)
+        // Опорного кадра давно нет: память не растим, следующий опорный начнёт заново.
+        if groupSize > 64 << 20 { (group, groupSize) = ([], 0) }
+        recorder?.video(sample, key: key)
     }
 
     private func makeFormat() -> CMVideoFormatDescription? {
@@ -119,7 +150,7 @@ final class PhoneVideo {
         return out
     }
 
-    private func makeSample(_ slices: [Data], _ format: CMVideoFormatDescription) -> CMSampleBuffer? {
+    private func makeSample(_ slices: [Data], _ format: CMVideoFormatDescription, key: Bool) -> CMSampleBuffer? {
         var avcc = Data()
         for s in slices {
             var n = UInt32(s.count).bigEndian
@@ -142,6 +173,11 @@ final class PhoneVideo {
             let dict = unsafeBitCast(CFArrayGetValueAtIndex(list, 0), to: CFMutableDictionary.self)
             CFDictionarySetValue(dict, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
                                  Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+            // Для записи: с каких кадров файл можно открыть и перематывать.
+            if !key {
+                CFDictionarySetValue(dict, Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(),
+                                     Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+            }
         }
         return out
     }
@@ -164,6 +200,10 @@ final class PhoneView: NSView {
     var key: (UInt32, Bool) -> Void = { _, _ in }
     /// ⌘V: текст Mac уходит в буфер устройства, затем вставляется.
     var paste: () -> Void = {}
+    /// Файлы Mac, брошенные на экран; ⌘S.
+    var files: ([String]) -> Void = { _ in }
+    var snapshot: () -> Void = {}
+    private let frameLayer = CALayer()
     var videoSize = CGSize.zero { didSet { needsLayout = true } }
     private var pressed = false
     /// Прокрутка — тот же палец: откуда начал, где он сейчас и нажат ли уже; отпускаем, когда прокрутка затихла.
@@ -176,6 +216,40 @@ final class PhoneView: NSView {
         wantsLayer = true
         layer?.backgroundColor = .black
         layer?.addSublayer(video.layer)
+        frameLayer.borderWidth = 4
+        frameLayer.borderColor = NSColor.controlAccentColor.cgColor
+        frameLayer.isHidden = true
+        layer?.addSublayer(frameLayer)
+        registerForDraggedTypes([.fileURL])
+    }
+
+    // Файлы из Finder → на устройство, как на его карточке.
+    private func dropped(_ info: NSDraggingInfo) -> [String] {
+        let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        return urls.map(\.path).filter { path in
+            var dir: ObjCBool = false
+            return FileManager.default.fileExists(atPath: path, isDirectory: &dir) && !dir.boolValue
+        }
+    }
+    private func target(_ on: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        frameLayer.isHidden = !on
+        CATransaction.commit()
+    }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard !dropped(sender).isEmpty else { return [] }
+        target(true)
+        return .copy
+    }
+    override func draggingExited(_ sender: NSDraggingInfo?) { target(false) }
+    override func draggingEnded(_ sender: NSDraggingInfo) { target(false) }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        target(false)
+        let paths = dropped(sender)
+        guard !paths.isEmpty else { return false }
+        files(paths)
+        return true
     }
     required init?(coder: NSCoder) { nil }
     override var acceptsFirstResponder: Bool { true }
@@ -185,6 +259,7 @@ final class PhoneView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         video.layer.frame = bounds
+        frameLayer.frame = bounds
         CATransaction.commit()
     }
 
@@ -274,12 +349,12 @@ final class PhoneView: NSView {
             tap(u.value < 0x7f ? u.value : 0x0100_0000 + u.value)
         }
     }
-    /// ⌘A, ⌘C, ⌘X, ⌘V — на устройстве, раньше меню «Правка» Mac.
+    /// ⌘A, ⌘C, ⌘X, ⌘V — на устройстве, раньше меню «Правка» Mac; ⌘S — снимок его экрана.
     override func performKeyEquivalent(with e: NSEvent) -> Bool {
         guard window?.firstResponder === self, e.type == .keyDown,
               e.modifierFlags.intersection([.command, .option, .control, .shift]) == .command,
-              let c = KeyLayout.shared.latin(CGKeyCode(e.keyCode), command: true), "acxv".contains(c) else { return super.performKeyEquivalent(with: e) }
-        if c == "v" { paste() } else { shortcut(c) }
+              let c = KeyLayout.shared.latin(CGKeyCode(e.keyCode), command: true), "acxvs".contains(c) else { return super.performKeyEquivalent(with: e) }
+        if c == "v" { paste() } else if c == "s" { if !e.isARepeat { snapshot() } } else { shortcut(c) }
         return true
     }
     func shortcut(_ c: Character) {
@@ -400,9 +475,48 @@ final class PhoneSound {
     }
 }
 
+/// Качество картинки, которое выбрал человек.
+enum PhoneQuality: String, CaseIterable {
+    case auto, sharp, light
+    var title: String {
+        switch self {
+        case .auto: return "Авто — под размер окна"
+        case .sharp: return "Чётко — разрешение устройства"
+        case .light: return "Экономно — для слабого Wi‑Fi"
+        }
+    }
+    /// Что просить у устройства. side — длинная сторона картинки на экране Mac, в точках экрана.
+    func picture(_ side: CGFloat) -> PhonePicture {
+        switch self {
+        case .sharp: return PhonePicture(side: PhonePicture.full, fps: 60, kbps: 24000)
+        case .light: return PhonePicture(side: 1280, fps: 30, kbps: 3000)
+        case .auto:
+            // Ступени, чтобы кодировщик не перезапускался от каждого сдвига края; чуть меньше окна — не заметно.
+            let step = [1280, 1600, 1920, 2400].first { CGFloat($0) >= side * 0.95 } ?? PhonePicture.full
+            let known: [Int: Int] = [1280: 6000, 1600: 9000, 1920: 12000, 2400: 18000]
+            return PhonePicture(side: step, fps: 60, kbps: known[step] ?? 24000)
+        }
+    }
+}
+/// Просьба к устройству: наибольшая длинная сторона (для любой ориентации), кадры в секунду, битрейт.
+struct PhonePicture: Equatable {
+    /// Больше любого экрана: устройство отдаёт своё разрешение.
+    static let full = 7680
+    let side: Int, fps: Int, kbps: Int
+    var fields: [String: Any] { ["width": side, "height": side, "fps": fps, "kbps": kbps] }
+}
+/// Поворот экрана устройства на время показа (коды mostik/16).
+enum PhoneTurn: Int, CaseIterable {
+    case auto = 0, portrait, landscape
+    var title: String { ["Как решит устройство", "Вертикально", "Горизонтально"][rawValue] }
+}
+
 /// Окно одного устройства.
 final class PhoneWindow: NSObject, NSWindowDelegate {
     let session: Int
+    let name: String
+    /// Папка устройства на этом Mac («имя · код»).
+    let folder: String
     let video = PhoneVideo()
     let window: NSWindow
     let view: PhoneView
@@ -411,10 +525,26 @@ final class PhoneWindow: NSObject, NSWindowDelegate {
     /// Кнопка звука нажата.
     var soundPressed: () -> Void = {}
     private var soundButton: NSButton!
+    var recordPressed: () -> Void = {}
+    private var shotButton: NSButton!
+    private var recordButton: NSButton!
+    /// Качество и поворот выбраны; размер картинки на экране Mac изменился.
+    var qualityChosen: (PhoneQuality) -> Void = { _ in }
+    var turnChosen: (PhoneTurn) -> Void = { _ in }
+    var viewChanged: () -> Void = {}
+    /// Устройство умеет менять качество на ходу и поворачиваться.
+    var flexible = false { didSet { showTurn() } }
+    var turn = PhoneTurn.auto
+    var quality = PhoneQuality.auto
+    private var turnButton: NSButton!
+    private var viewButton: NSButton!
+    private var clock: Timer?
     private static let bar: CGFloat = 34
 
-    init(session: Int, name: String, closed: @escaping () -> Void) {
+    init(session: Int, name: String, folder: String, closed: @escaping () -> Void) {
         self.session = session
+        self.name = name
+        self.folder = folder
         self.closed = closed
         view = PhoneView(video)
         window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 360, height: 640 + PhoneWindow.bar),
@@ -440,7 +570,23 @@ final class PhoneWindow: NSObject, NSWindowDelegate {
         soundButton = NSButton(image: NSImage(), target: self, action: #selector(toggleSound))
         soundButton.isBordered = false
         soundButton.refusesFirstResponder = true
-        let bar = NSStackView(views: buttons + [soundButton])
+        shotButton = NSButton(image: NSImage(systemSymbolName: "camera", accessibilityDescription: "Снимок экрана")!, target: self, action: #selector(shot))
+        recordButton = NSButton(image: NSImage(), target: self, action: #selector(record))
+        for b in [shotButton!, recordButton!] {
+            b.isBordered = false
+            b.refusesFirstResponder = true
+            // Пока устройство не прислало кадров, снимать нечего.
+            b.isEnabled = false
+        }
+        shotButton.toolTip = "Снимок экрана устройства (⌘S) — в «Фото»"
+        turnButton = NSButton(image: NSImage(systemSymbolName: "rotate.right", accessibilityDescription: "Повернуть экран устройства")!, target: self, action: #selector(turnOver))
+        viewButton = NSButton(image: NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: "Картинка и поворот")!, target: self, action: #selector(options))
+        for b in [turnButton!, viewButton!] {
+            b.isBordered = false
+            b.refusesFirstResponder = true
+        }
+        viewButton.toolTip = "Качество картинки и поворот"
+        let bar = NSStackView(views: buttons + [turnButton, viewButton, shotButton, recordButton, soundButton])
         bar.distribution = .fillEqually
         let root = NSView()
         for v in [view, hint, bar] as [NSView] {
@@ -458,21 +604,47 @@ final class PhoneWindow: NSObject, NSWindowDelegate {
         window.contentView = root
         window.center()
         video.resized = { [weak self] in self?.fit($0) }
+        showRecording(false)
+        showTurn()
     }
 
-    /// Первый кадр или поворот: окно — по пропорциям кадра, не больше экрана.
+    /// Длинная сторона картинки в точках экрана Mac. До первого кадра — какой она будет, когда окно подстроится.
+    var pictureSide: CGFloat {
+        let scale = window.screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        let r = view.videoRect
+        guard r.width > 0 else { return (area.height * 0.9 - PhoneWindow.bar - 30) * scale }
+        return max(r.width, r.height) * scale
+    }
+    private var area: CGRect { (window.screen ?? NSScreen.main)?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1200, height: 800) }
+
+    /// Первый кадр или поворот: окно — по пропорциям кадра, не больше экрана. Другое качество окна не трогает.
     private func fit(_ size: CGSize) {
         hint.isHidden = true
+        shotButton.isEnabled = true
+        recordButton.isEnabled = true
         guard size.width > 0, size.height > 0 else { return }
+        let old = view.videoSize
         view.videoSize = size
-        guard !window.styleMask.contains(.fullScreen) else { return }
-        let area = (window.screen ?? NSScreen.main)?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1200, height: 800)
-        let k = min(area.width * 0.85 / size.width, (area.height * 0.9 - PhoneWindow.bar - 30) / size.height, 1)
+        showTurn()
+        // Кодировщик округляет стороны, поэтому у той же картинки пропорции чуть гуляют. На такой кадр не отвечаем:
+        // он сам — ответ на просьбу о качестве, и на границе двух ступеней просьбы шли бы без конца.
+        guard old == .zero || abs(old.width / old.height * size.height / size.width - 1) >= 0.06 else { return }
+        reshape()
+        viewChanged()
+    }
+    /// Экран повернули, пока окно во весь экран: размер — когда из этого режима выйдут.
+    private var reshapeLater = false
+    private func reshape() {
+        reshapeLater = window.styleMask.contains(.fullScreen)
+        guard !reshapeLater else { return }
+        let size = view.videoSize
+        let area = self.area
+        let k = min(area.width * 0.85 / size.width, (area.height * 0.9 - PhoneWindow.bar - 30) / size.height)
         let content = CGSize(width: max(size.width * k, 220), height: size.height * k + PhoneWindow.bar)
         var frame = window.frameRect(forContentRect: CGRect(origin: .zero, size: content))
-        let old = window.frame
-        frame.origin = CGPoint(x: min(max(old.midX - frame.width / 2, area.minX), max(area.maxX - frame.width, area.minX)),
-                               y: min(max(old.midY - frame.height / 2, area.minY), max(area.maxY - frame.height, area.minY)))
+        let was = window.frame
+        frame.origin = CGPoint(x: min(max(was.midX - frame.width / 2, area.minX), max(area.maxX - frame.width, area.minX)),
+                               y: min(max(was.midY - frame.height / 2, area.minY), max(area.maxY - frame.height, area.minY)))
         window.setFrame(frame, display: true, animate: false)
     }
 
@@ -484,6 +656,79 @@ final class PhoneWindow: NSObject, NSWindowDelegate {
         soundButton.toolTip = help
         soundButton.isEnabled = reason == nil
     }
+    /// Идёт ли запись: красная кнопка и время в заголовке.
+    func showRecording(_ on: Bool) {
+        clock?.invalidate()
+        clock = nil
+        let help = on ? "Остановить запись" : "Записать экран устройства в видео — в «Фото»"
+        recordButton.image = NSImage(systemSymbolName: on ? "stop.circle.fill" : "record.circle", accessibilityDescription: help)
+        recordButton.contentTintColor = on ? .systemRed : nil
+        recordButton.toolTip = help
+        window.title = name + " · Мостик"
+        guard on else { return }
+        let since = Date()
+        let tick = { [weak self] in
+            guard let self = self else { return }
+            let s = Int(Date().timeIntervalSince(since))
+            self.window.title = String(format: "● %d:%02d · ", s / 60, s % 60) + self.name
+        }
+        tick()
+        clock = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in tick() }
+    }
+    /// Кнопка поворота: что она сделает или почему нельзя.
+    private func showTurn() {
+        turnButton.isEnabled = flexible && view.videoSize != .zero
+        turnButton.toolTip = !flexible ? "Для поворота нужна новая версия «Мостика» на устройстве"
+            : "Повернуть экран устройства " + (across ? "вертикально" : "горизонтально")
+    }
+    private var across: Bool { view.videoSize.width > view.videoSize.height }
+    @objc private func turnOver() { turnChosen(across ? .portrait : .landscape) }
+
+    @objc private func options() {
+        let menu = optionsMenu()
+        menu.popUp(positioning: nil, at: CGPoint(x: 0, y: viewButton.bounds.maxY + 4), in: viewButton)
+    }
+    func optionsMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        func head(_ s: String) {
+            let i = NSMenuItem(title: s, action: nil, keyEquivalent: "")
+            i.isEnabled = false
+            menu.addItem(i)
+        }
+        head(flexible ? "Качество картинки" : "Качество — со следующего открытия окна")
+        for q in PhoneQuality.allCases {
+            let i = NSMenuItem(title: q.title, action: #selector(pickQuality), keyEquivalent: "")
+            i.target = self
+            i.representedObject = q.rawValue
+            i.state = q == quality ? .on : .off
+            menu.addItem(i)
+        }
+        menu.addItem(.separator())
+        head(flexible ? "Экран устройства" : "Поворот — с новой версией «Мостика» на устройстве")
+        for t in PhoneTurn.allCases {
+            let i = NSMenuItem(title: t.title, action: #selector(pickTurn), keyEquivalent: "")
+            i.target = self
+            i.tag = t.rawValue
+            i.state = t == turn ? .on : .off
+            i.isEnabled = flexible && view.videoSize != .zero
+            menu.addItem(i)
+        }
+        return menu
+    }
+    @objc private func pickQuality(_ i: NSMenuItem) {
+        if let q = (i.representedObject as? String).flatMap(PhoneQuality.init(rawValue:)) { qualityChosen(q) }
+    }
+    @objc private func pickTurn(_ i: NSMenuItem) {
+        if let t = PhoneTurn(rawValue: i.tag) { turnChosen(t) }
+    }
+    func windowDidResize(_ notification: Notification) { viewChanged() }
+    func windowDidDeminiaturize(_ notification: Notification) { viewChanged() }
+    func windowDidExitFullScreen(_ notification: Notification) { if reshapeLater { reshape() } }
+    func windowDidChangeBackingProperties(_ notification: Notification) { viewChanged() }
+
+    @objc private func shot() { view.snapshot() }
+    @objc private func record() { recordPressed() }
     @objc private func toggleSound() { soundPressed() }
     @objc private func back() { view.tap(PhoneKey.back) }
     @objc private func goHome() { view.tap(PhoneKey.home) }
@@ -510,15 +755,30 @@ final class PhoneScreens {
         set { UserDefaults.standard.set(newValue, forKey: "phoneSound") }
     }
     private var opened: Set<String> = []
+    /// Качество — последний выбор человека, общий для всех устройств.
+    private var quality: PhoneQuality {
+        get { UserDefaults.standard.string(forKey: "phoneQuality").flatMap(PhoneQuality.init(rawValue:)) ?? .auto }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "phoneQuality") }
+    }
+    /// Что сейчас попросили у устройства и отложенная проверка, подходит ли это окну.
+    private var pictures: [String: PhonePicture] = [:]
+    private var refits: [String: DispatchWorkItem] = [:]
     private var sessions = 0
     private let send: (String, String, [String: Any]) -> Void
     private let paste: (String) -> Void
     private let changed: ([String: ScreenState]) -> Void
     private let notify: (String, String) -> Void
+    private let files: (String, [String]) -> Void
+    private let saved: (String, String) -> Void
+    /// Идущие записи (под замком: звук приходит из потока чтения).
+    private var recorders: [String: (Int, PhoneRecorder)] = [:]
 
-    /// send — команда службе: имя, устройство, поля.
+    /// send — команда службе: имя, устройство, поля; files — отправить файлы; saved — снимок или запись готовы: имя устройства, путь.
     init(send: @escaping (String, String, [String: Any]) -> Void, paste: @escaping (String) -> Void,
-         changed: @escaping ([String: ScreenState]) -> Void, notify: @escaping (String, String) -> Void) {
+         changed: @escaping ([String: ScreenState]) -> Void, notify: @escaping (String, String) -> Void,
+         files: @escaping (String, [String]) -> Void, saved: @escaping (String, String) -> Void) {
+        self.files = files
+        self.saved = saved
         self.send = send
         self.paste = paste
         self.changed = changed
@@ -535,7 +795,7 @@ final class PhoneScreens {
         }
         sessions += 1
         let id = d.id
-        let w = PhoneWindow(session: sessions, name: d.name) { [weak self] in self?.closed(id) }
+        let w = PhoneWindow(session: sessions, name: d.name, folder: (d.folder as NSString).lastPathComponent) { [weak self] in self?.closed(id) }
         w.view.touch = { [weak self] phase, x, y in self?.send("screen-touch", id, ["phase": phase, "x": x, "y": y]) }
         w.view.key = { [weak self] sym, down in self?.send("screen-key", id, ["keysym": Int(sym), "down": down]) }
         w.view.paste = { [weak self, weak w] in
@@ -547,10 +807,21 @@ final class PhoneScreens {
         lock.lock()
         videos[id] = (w.session, w.video)
         lock.unlock()
+        w.view.files = { [weak self] in self?.files(id, $0) }
+        w.view.snapshot = { [weak self] in self?.snapshot(id) }
+        w.recordPressed = { [weak self] in self?.toggleRecording(id) }
         w.soundPressed = { [weak self] in self?.toggleSound(id) }
         if d.screenSound { capable.insert(id) } else { capable.remove(id) }
+        w.flexible = d.screenView
+        w.quality = quality
+        w.qualityChosen = { [weak self] in self?.choose($0, in: id) }
+        w.turnChosen = { [weak self] in self?.turn(id, $0) }
+        w.viewChanged = { [weak self] in self?.refitLater(id) }
         publish()
-        send("screen-start", id, ["session": w.session, "width": 1920, "height": 1920, "fps": 60, "kbps": 12000])
+        // Старый «Мостик» на устройстве не сменит качество вслед за окном: ему сразу хорошее среднее.
+        let picture = quality.picture(d.screenView ? w.pictureSide : 1920)
+        pictures[id] = picture
+        send("screen-start", id, picture.fields.merging(["session": w.session]) { $1 })
         if wanted && macSoundOn == id { paused.insert(id) } else if wanted { startSound(id) }
         refreshSound(id)
         NSApp.activate(ignoringOtherApps: true)
@@ -565,6 +836,110 @@ final class PhoneScreens {
     private func closed(_ id: String) {
         guard forget(id) else { return }
         send("screen-stop", id, [:])
+    }
+
+    // MARK: качество и поворот
+
+    /// Выбор общий, но запись в чужом окне он не рвёт: там качество сменится после неё.
+    private func choose(_ q: PhoneQuality, in chosen: String) {
+        quality = q
+        for (id, w) in windows {
+            w.quality = q
+            refit(id, auto: id != chosen)
+        }
+    }
+
+    /// Окно тянут за край: ждём, пока размер устоится.
+    private func refitLater(_ id: String) {
+        refits[id]?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.refit(id, auto: true) }
+        refits[id] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
+    }
+    /// auto — изменилось окно, а не выбор человека.
+    private func refit(_ id: String, auto: Bool = false) {
+        guard let w = windows[id], w.flexible else { return }
+        if auto {
+            // Новый размер кадра начал бы новый файл записи: само качество во время неё не меняется.
+            lock.lock()
+            let recording = recorders[id] != nil
+            lock.unlock()
+            guard !recording, opened.contains(id), !w.window.isMiniaturized else { return }
+        }
+        let picture = quality.picture(w.pictureSide)
+        guard pictures[id] != picture else { return }
+        pictures[id] = picture
+        send("screen-quality", id, picture.fields)
+    }
+
+    private func turn(_ id: String, _ to: PhoneTurn) {
+        guard let w = windows[id], w.flexible else { return }
+        w.turn = to
+        send("screen-turn", id, ["turn": to.rawValue])
+    }
+    /// Устройство не повернулось и вернулось к своей ориентации. Ответ на прежнюю просьбу ничего не значит.
+    func turnFailed(_ id: String, _ turn: Int, _ reason: String) {
+        guard let w = windows[id], w.turn.rawValue == turn else { return }
+        w.turn = .auto
+        notify("Экран «\(w.name)» не повёрнут", reason)
+    }
+
+    // MARK: снимок и запись
+
+    private func snapshot(_ id: String) {
+        guard let w = windows[id], opened.contains(id) else { return }
+        let name = w.name, folder = w.folder
+        w.video.picture { image in
+            let result = Result { () throws -> URL in
+                guard let i = image else { throw RecordError("Картинка ещё не пришла с устройства") }
+                let url = try screenShotURL(folder, "png")
+                try savePNG(i, url)
+                return url
+            }
+            DispatchQueue.main.async {
+                switch result {
+                case .success(let url): self.saved(name, url.path)
+                case .failure(let e): self.notify("Снимок «\(name)» не сохранён", e.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func toggleRecording(_ id: String) {
+        guard !stopRecording(id), let w = windows[id], opened.contains(id) else { return }
+        let name = w.name, folder = w.folder
+        weak var own: PhoneRecorder?
+        let r = PhoneRecorder(sound: capable.contains(id), url: { try screenShotURL(folder, "mp4", now: $0) }, saved: { [weak self] url in
+            DispatchQueue.main.async { self?.saved(name, url.path) }
+        }, failed: { [weak self] error in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.lock.lock()
+                let mine = self.recorders[id].map { $0.1 === own } ?? false
+                self.lock.unlock()
+                if mine { self.stopRecording(id) }
+                self.notify("Запись «\(name)» не удалась", error.localizedDescription)
+            }
+        })
+        own = r
+        lock.lock()
+        recorders[id] = (w.session, r)
+        lock.unlock()
+        w.video.record(r)
+        w.showRecording(true)
+    }
+
+    @discardableResult
+    private func stopRecording(_ id: String) -> Bool {
+        lock.lock()
+        let old = recorders.removeValue(forKey: id)
+        lock.unlock()
+        guard let (_, r) = old else { return false }
+        windows[id]?.video.record(nil)
+        windows[id]?.showRecording(false)
+        r.finish()
+        refitLater(id)
+        return true
     }
 
     // MARK: звук
@@ -640,24 +1015,29 @@ final class PhoneScreens {
         paused.remove(id)
         wanted = false
         refreshSound(id)
-        notify("Звук «\(w.window.title.replacingOccurrences(of: " · Мостик", with: ""))» не включён", reason)
+        notify("Звук «\(w.name)» не включён", reason)
     }
 
     /// Пакет звука (из потока чтения службы).
     func sound(_ id: String, _ session: Int, _ data: Data) {
         lock.lock()
         let s = sounds[id]
+        let r = recorders[id]
         lock.unlock()
+        if let (own, recorder) = r, own == session { recorder.sound(data) }
         if let (own, player) = s, own == session { player.push(data) }
     }
 
     private func forget(_ id: String) -> Bool {
+        stopRecording(id)
         stopSound(id, tell: false)
         paused.remove(id)
         lock.lock()
         videos[id] = nil
         lock.unlock()
         opened.remove(id)
+        pictures[id] = nil
+        refits.removeValue(forKey: id)?.cancel()
         let had = windows.removeValue(forKey: id) != nil
         if had { publish() }
         return had
@@ -669,7 +1049,7 @@ final class PhoneScreens {
         // Конец мог относиться к прежнему показу: пусть устройство точно перестанет снимать экран.
         send("screen-stop", id, [:])
         w.window.close()
-        notify("Экран «\(w.window.title.replacingOccurrences(of: " · Мостик", with: ""))»", reason)
+        notify("Экран «\(w.name)»", reason)
     }
 
     /// Кадр (из потока чтения службы).
