@@ -1378,8 +1378,18 @@ async fn slow_viewer_gets_fresh_frames_not_a_backlog() {
     assert!(tab.node.desk_rate(pc.id()) < 100);
     // Без учёта кадров за это время накопилось бы больше полутора секунд.
     assert!(worst < 1_000_000, "отставание {worst} мкс");
+    // Экран остановился посреди затора: просьба об опорном кадре не пропадает, иначе осталась бы старая картинка.
+    for _ in 0..200 {
+        if tab.node.desk_needs_key(pc.id()) {
+            break;
+        }
+        send(1, &mut worst);
+        sleep(Duration::from_millis(16)).await;
+    }
+    assert!(tab.node.desk_needs_key(pc.id()));
     video.1.store(false, std::sync::atomic::Ordering::SeqCst);
     sleep(Duration::from_millis(1200)).await;
+    assert!(tab.node.desk_needs_key(pc.id()));
     let before = video.0 .0.lock().unwrap().len();
     for n in 1..30 {
         send(n, &mut worst);

@@ -46,7 +46,6 @@ final class PatternPad: NSView {
     var isEnabled = true
 
     override var isFlipped: Bool { true }
-    override var intrinsicContentSize: NSSize { NSSize(width: 180, height: 180) }
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityLabel() -> String? { "Узор разблокировки" }
 
@@ -151,30 +150,49 @@ final class PhoneLockPanel: NSView {
         addSubview(stack)
         let width = field.widthAnchor.constraint(equalToConstant: 180)
         width.priority = .defaultHigh
+        let square = pad.heightAnchor.constraint(equalToConstant: 180)
+        square.priority = .defaultLow
         NSLayoutConstraint.activate([
+            square, pad.widthAnchor.constraint(equalTo: pad.heightAnchor), stack.heightAnchor.constraint(lessThanOrEqualTo: heightAnchor, constant: -12),
             width, stack.centerXAnchor.constraint(equalTo: centerXAnchor), stack.centerYAnchor.constraint(equalTo: centerYAnchor),
             stack.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -32), stack.widthAnchor.constraint(lessThanOrEqualToConstant: 320),
         ])
     }
     required init?(coder: NSCoder) { nil }
+    // Нажатие мимо поля не отбирает у него ввод: иначе часть кода пропала бы.
+    override var acceptsFirstResponder: Bool { field.isHidden || !field.isEnabled }
+    override func keyDown(with e: NSEvent) {
+        if (e.keyCode == 36 || e.keyCode == 76) && !button.isHidden && !e.isARepeat { submit() }
+    }
+    override func layout() {
+        // В низком окне значок и подсказка уступают место узору; причину отказа оставляем.
+        icon.isHidden = bounds.height < 320
+        note.isHidden = note.stringValue.isEmpty || (bounds.height < 260 && !pad.isHidden && !waiting && lock.reason.isEmpty)
+        super.layout()
+    }
     // Нажатия мимо кнопок не должны уходить картинке под плашкой.
     override func mouseDown(with event: NSEvent) {}
     override func rightMouseDown(with event: NSEvent) {}
     override func scrollWheel(with event: NSEvent) {}
 
+    /// Известно, чем открывается: спрашиваем код, даже если экран снова погас, — устройство проснётся само.
+    private var asks: Bool { lock.state != .open && lock.kind != .unknown }
+
     func show(_ lock: PhoneLock, name: String) {
+        // Экран погас, пока человек набирал: набранное не трогаем.
+        if waiting || lock.state == .open || lock.kind != self.lock.kind {
+            field.stringValue = ""
+            pad.clear()
+        }
         self.lock = lock
         self.name = name
         stopWaiting()
-        field.stringValue = ""
-        pad.clear()
         isHidden = lock.state == .open
         refresh()
     }
 
     private func refresh() {
-        let asks = lock.state == .locked && lock.kind != .unknown
-        title.stringValue = lock.state == .asleep ? "«\(name)»: экран погашен" : "«\(name)» заблокировано"
+        title.stringValue = lock.state == .asleep && !asks ? "«\(name)»: экран погашен" : "«\(name)» заблокировано"
         field.isHidden = !asks || lock.kind == .pattern
         pad.isHidden = !asks || lock.kind != .pattern
         button.isHidden = asks && lock.kind == .pattern
@@ -186,12 +204,14 @@ final class PhoneLockPanel: NSView {
         note.stringValue = waiting ? (asks ? "Проверяю…" : "Бужу устройство…")
             : !lock.reason.isEmpty ? lock.reason
             : asks ? (lock.kind == .pattern ? "Нарисуйте свой узор." : "Введите код устройства.") + " Он не сохраняется." : ""
-        note.isHidden = note.stringValue.isEmpty
-        if asks && !waiting && lock.kind != .pattern && !isHidden { window?.makeFirstResponder(field) }
+        spinner.isHidden = !waiting
+        needsLayout = true
+        guard !isHidden else { return }
+        // Клавиши не должны уходить картинке под плашкой; набранное в поле не сбиваем.
+        if field.isHidden || waiting { window?.makeFirstResponder(self) } else if field.currentEditor() == nil { window?.makeFirstResponder(field) }
     }
 
     @objc private func submit() {
-        let asks = lock.state == .locked && lock.kind != .unknown
         if asks && field.stringValue.isEmpty { return }
         ask(asks ? field.stringValue : "")
     }

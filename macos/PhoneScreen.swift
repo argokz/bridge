@@ -129,22 +129,52 @@ final class PhoneVideo {
         guard key || !waitKey else { return }
         waitKey = false
         layer.enqueue(sample)
-        if key { checkHidden(sample) }
+        frames += 1
+        if key { suspect(sample) }
     }
 
-    /// Опорный кадр приходит раз в две секунды: по нему и видно, не чёрная ли картинка. Обычный экран весит больше.
-    private func checkHidden(_ sample: CMSampleBuffer) {
-        let maybe = CMSampleBufferGetTotalSampleSize(sample) < 80_000
-        guard maybe || isHidden else { return }
+    /// С какого времени картинка чёрная; идёт ли проверка; сколько кадров было к прошлой.
+    private var blackSince: DispatchTime?
+    private var checking = false
+    private var frames = 0, checked = 0
+
+    /// Черноту замечаем по опорному кадру (обычный экран весит больше), а потом следим, не прошла ли она:
+    /// затемнение в видео или загрузка игры — не запрет приложения.
+    private func suspect(_ sample: CMSampleBuffer) {
+        guard !checking, CMSampleBufferGetTotalSampleSize(sample) < 80_000 else { return }
+        checking = true
+        look()
+    }
+    private func look() {
+        let group = self.group, count = frames
         shotQueue.async { [weak self] in
-            let black = maybe && lastPicture([sample]).map(isBlack) ?? false
-            self?.queue.async {
-                guard let self = self, self.isHidden != black else { return }
-                self.isHidden = black
-                DispatchQueue.main.async { self.hidden(black) }
-            }
+            let black = lastPicture(group).map(isBlack) ?? false
+            self?.queue.async { self?.looked(black, count) }
         }
     }
+    private func looked(_ black: Bool, _ count: Int) {
+        guard checking else { return }
+        checked = count
+        guard black else { return forgetBlack() }
+        let since = blackSince ?? .now()
+        blackSince = since
+        if !isHidden && DispatchTime.now() > since + 2 { setHidden(true) }
+        queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self = self, self.checking, self.blackSince == since else { return }
+            // Новых кадров нет — на экране всё та же чернота.
+            if self.frames == self.checked { self.looked(true, count) } else { self.look() }
+        }
+    }
+    private func forgetBlack() {
+        (checking, blackSince) = (false, nil)
+        if isHidden { setHidden(false) }
+    }
+    private func setHidden(_ on: Bool) {
+        isHidden = on
+        DispatchQueue.main.async { self.hidden(on) }
+    }
+    /// Устройство открыли: чернота экрана блокировки к приложению не относится.
+    func unlocked() { queue.async { self.forgetBlack() } }
 
     private func remember(_ sample: CMSampleBuffer, _ key: Bool) {
         if key { (group, groupSize) = ([], 0) } else if group.isEmpty { return }
@@ -268,6 +298,15 @@ struct PhoneScroll {
             guard hypot(x, y) > 0.03 * min(size.width, size.height) else { return [] }
             axis = x > 1.5 * y ? .x : y > 1.5 * x ? .y : .free
             if axis == .x { at.y = from.y } else if axis == .y { at.x = from.x }
+            if axis == .x && trackpad {
+                // Листают: пальцу нужен запас в сторону движения, иначе страница не перевернётся. На широком экране
+                // его обычно хватает, и палец остаётся там, где курсор: рядом может быть другая панель.
+                let room = min(0.6, 220 / size.width) + 0.04
+                let start = at.x < from.x ? max(from.x, room) : min(from.x, 1 - room), shift = start - from.x
+                from.x = start
+                at.x += shift
+                trail = trail.map { (CGPoint(x: $0.at.x + shift, y: $0.at.y), $0.time) }
+            }
             sent = true
             out.append((0, from))
         }
@@ -419,8 +458,10 @@ final class PhoneView: NSView {
         // Палец ведут дальше края картинки — жест продолжается; начать его можно только на ней.
         guard let p = fraction(convert(e.locationInWindow, from: nil), strict: !scroll.active) else { return }
         // Колесо мыши шлёт строки (медленное — сотые доли), тачпад — точки.
+        // Один щелчок колеса — всегда заметный сдвиг, какого бы размера ни было окно.
+        let line = max(24, 0.04 * min(r.width, r.height))
         func points(_ d: CGFloat) -> CGFloat {
-            e.hasPreciseScrollingDeltas || d == 0 ? d : (d < 0 ? -1 : 1) * max(abs(d), 1) * 24
+            e.hasPreciseScrollingDeltas || d == 0 ? d : (d < 0 ? -1 : 1) * max(abs(d), 1) * line
         }
         let moves = scroll.move(points(e.scrollingDeltaX), points(e.scrollingDeltaY), from: p, in: r.size, at: e.timestamp, trackpad: trackpad)
         for (phase, at) in moves { send(phase, at) }
@@ -723,8 +764,12 @@ final class PhoneWindow: NSObject, NSWindowDelegate {
     func show(_ lock: PhoneLock) {
         let was = !lockPanel.isHidden
         lockPanel.show(lock, name: name)
+        if was && lockPanel.isHidden {
+            black = false
+            video.unlocked()
+            window.makeFirstResponder(view)
+        }
         showBlack()
-        if was && lockPanel.isHidden { window.makeFirstResponder(view) }
     }
 
     /// Длинная сторона картинки в точках экрана Mac. До первого кадра — какой она будет, когда окно подстроится.

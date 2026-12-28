@@ -17,6 +17,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.telephony.TelephonyManager
 import android.util.Log
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo as Node
@@ -37,6 +38,11 @@ class ScreenLock(private val s: ScreenService) {
         private const val PIN = 1
         private const val PASSWORD = 2
         private const val PATTERN = 3
+        /// Не вид кода: на экране PIN SIM-карты.
+        private const val SIM = -1
+        private const val SIM_REASON = "SIM-карта ждёт свой PIN. Введите его на самом устройстве"
+        private val SIM_IDS = listOf("simPin", "simPuk", "pukEntry", "keyguard_sim", "sim_pin", "sim_puk")
+        private val KEY_ID = Regex("(?:key|digit|num)_?([0-9])")
         private val SYSTEM = setOf("com.android.systemui", "com.android.keyguard")
         private const val TICK_MS = 150L
         /// Сколько ждать поле ввода кода и ответа на код.
@@ -44,6 +50,8 @@ class ScreenLock(private val s: ScreenService) {
         private const val CHECK_MS = 3000L
         /// Сколько экран не гаснет после последнего действия с компьютера и как часто это продлевать.
         private const val AWAKE_MS = 10 * 60_000L
+        /// Сколько ждать, пока человек наберёт код на компьютере.
+        private const val TYPE_MS = 60_000L
         private const val EXTEND_MS = 30_000L
     }
     private val main = Handler(Looper.getMainLooper())
@@ -96,7 +104,8 @@ class ScreenLock(private val s: ScreenService) {
     fun changed() {
         if (closed) return
         val now = state()
-        if (now != OPEN) {
+        // Пока человек набирает код (extended == 0), заблокированный экран не гасим.
+        if (now == ASLEEP || (now == LOCKED && extended != 0L)) {
             extended = 0
             runCatching { if (awake.isHeld) awake.release() }
         }
@@ -131,11 +140,12 @@ class ScreenLock(private val s: ScreenService) {
         refusal()?.let { told = null; return tell(state(), it) }
         // Прежняя попытка ещё идёт: второй код поверх неё смешал бы цифры.
         if (job != null) return
+        if (simLocked()) { told = null; return tell(state(), SIM_REASON) }
         val e = EdgeInput.current.value ?: return
         look(e, true)
         // Ввод кода уже на экране (вторая попытка): открывать его заново — потерять первые цифры.
-        var seen = if (power.isInteractive && find(e) != null) 1 else 0
-        if (seen == 0) runCatching { e.startActivity(Intent(e, UnlockActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)) }
+        var seen = if (power.isInteractive) find(e)?.kind else null
+        if (seen == null) runCatching { e.startActivity(Intent(e, UnlockActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)) }
             .onFailure { Log.w(LinkService.TAG, "разблокировка", it) }
         val from = SystemClock.elapsedRealtime()
         var swiped = false
@@ -145,8 +155,9 @@ class ScreenLock(private val s: ScreenService) {
                 val field = if (power.isInteractive) find(e) else null
                 when {
                     state() == OPEN -> end("")
-                    // Поле ещё выезжает на экран: нажатия в этот момент теряются.
-                    field != null && seen++ == 0 -> later(this)
+                    field?.kind == SIM -> end(SIM_REASON)
+                    // Поле ещё выезжает на экран: нажатия в этот момент теряются. Ждём, пока вид ввода повторится.
+                    field != null && seen != field.kind -> { seen = field.kind; later(this) }
                     field != null -> {
                         kind = field.kind
                         if (secret.isEmpty()) end("") else enter(e, field, secret)
@@ -181,6 +192,10 @@ class ScreenLock(private val s: ScreenService) {
         told = null
         tell(now, if (now == OPEN) "" else reason)
         if (now == OPEN) { UnlockActivity.current?.finish(); used() }
+        else if (now == LOCKED && kind != UNKNOWN) {
+            extended = 0
+            runCatching { awake.acquire(TYPE_MS) }
+        }
     }
 
     /** Окна и имена полей службе нужны только на время ввода кода. */
@@ -194,48 +209,83 @@ class ScreenLock(private val s: ScreenService) {
         }
     }
 
-    private class Field(val kind: Int, val node: Node?, val digits: Map<Char, Node>, val enter: Node?)
+    /** digits, enter, delete — кнопки цифрового ввода; node — поле пароля или узора. */
+    private class Field(val kind: Int, val node: Node? = null, val digits: Map<Char, Node> = emptyMap(), val enter: Node? = null, val delete: Node? = null)
 
-    /** Ввод кода на экране блокировки. Только окна самого Android: в чужое окно код не попадёт. */
+    private fun own(n: Node) = n.packageName?.toString() in SYSTEM
+
+    /**
+     * Ввод кода на экране блокировки. Только части самого Android: уведомления на том же экране — чужие, и код
+     * в них не попадёт. На странице PIN SIM-карты кнопки те же, поэтому она узнаётся отдельно (kind = SIM).
+     */
     private fun find(e: EdgeInput): Field? {
         val roots = runCatching { e.windows.mapNotNull { it.root } }.getOrNull().orEmpty().ifEmpty { listOfNotNull(e.rootInActiveWindow) }
-        val digits = HashMap<Char, Node>()
+        val named = HashMap<Char, Node>()
+        val labelled = HashMap<Char, Node>()
         var enter: Node? = null
+        var delete: Node? = null
         var text: Node? = null
         var pattern: Node? = null
+        var sim = false
         var left = 1500
         fun walk(n: Node, depth: Int) {
-            if (left-- <= 0 || depth > 40) return
+            if (left-- <= 0 || depth > 40 || !own(n)) return
             val id = n.viewIdResourceName?.substringAfterLast('/').orEmpty()
             if (n.isVisibleToUser) {
-                val label = (n.contentDescription ?: n.text)?.toString()?.trim().orEmpty()
-                val digit = label.singleOrNull()?.takeIf { it in '0'..'9' }
-                    ?: Regex("(?:key|digit|num)_?([0-9])").matchEntire(id)?.groupValues?.get(1)?.single()
-                if (digit != null && !n.isPassword) press(n)?.let { digits.putIfAbsent(digit, it) }
+                if (SIM_IDS.any { id.contains(it, true) }) sim = true
+                val byName = KEY_ID.matchEntire(id)?.groupValues?.get(1)?.single()
+                val label = (n.contentDescription ?: n.text)?.toString()?.trim()?.singleOrNull()?.takeIf { it in '0'..'9' }
+                if (!n.isPassword) {
+                    if (byName != null) press(n)?.let { named.putIfAbsent(byName, it) }
+                    else if (label != null) press(n)?.let { labelled.putIfAbsent(label, it) }
+                }
                 if (id == "key_enter") enter = n
+                if (id == "delete_button" || id == "key_delete") delete = n
                 if (n.isPassword && n.isEditable) text = n
                 if (id.contains("lockPattern", true) || n.className?.contains("PatternView") == true) pattern = n
             }
             for (i in 0 until n.childCount) n.getChild(i)?.let { walk(it, depth + 1) }
         }
-        roots.filter { it.packageName?.toString() in SYSTEM }.forEach { walk(it, 0) }
+        roots.forEach { walk(it, 0) }
+        val digits: Map<Char, Node> = labelled + named
+        // Поле цифрового кода тоже называет себя паролем, но текст не принимает; пока видны не все цифры — ждём.
+        // Выключенное поле пароля — Android просит подождать после ошибок.
+        val typed = text?.takeIf {
+            digits.isEmpty() && (it.actionList.contains(Node.AccessibilityAction.ACTION_SET_TEXT) ||
+                !it.isEnabled && it.viewIdResourceName?.endsWith("/passwordEntry") == true)
+        }
         return when {
-            digits.size == 10 -> Field(PIN, null, digits, enter)
-            pattern != null -> Field(PATTERN, pattern, emptyMap(), null)
-            text != null -> Field(PASSWORD, text, emptyMap(), enter)
+            sim -> Field(SIM)
+            digits.size == 10 -> Field(PIN, digits = digits, enter = enter, delete = delete)
+            pattern != null -> Field(PATTERN, pattern)
+            typed != null -> Field(PASSWORD, typed, enter = enter)
             else -> null
         }
     }
+
+    /** SIM-карта ждёт свой PIN: три ошибки её заблокируют, поэтому код устройства туда не вводим. */
+    @Suppress("DEPRECATION")
+    private fun simLocked() = runCatching {
+        val t = s.getSystemService(TelephonyManager::class.java)
+        (0 until t.phoneCount).any { t.getSimState(it) == TelephonyManager.SIM_STATE_PIN_REQUIRED || t.getSimState(it) == TelephonyManager.SIM_STATE_PUK_REQUIRED }
+    }.getOrDefault(false)
 
     /** Цифра бывает подписью внутри кнопки: нажимать нужно саму кнопку. */
     private fun press(n: Node): Node? {
         var at: Node? = n
         repeat(3) {
             val v = at ?: return null
+            if (!own(v)) return null
             if (v.isClickable) return v
             at = v.parent
         }
         return null
+    }
+
+    /** Убрать цифры, оставшиеся от прерванной попытки: с ними верный код стал бы неверным. */
+    private fun wipe(n: Node) {
+        if (n.isLongClickable && n.performAction(Node.ACTION_LONG_CLICK)) return
+        repeat(20) { n.performAction(Node.ACTION_CLICK) }
     }
 
     private fun enter(e: EdgeInput, f: Field, secret: String) {
@@ -243,6 +293,7 @@ class ScreenLock(private val s: ScreenService) {
         when (f.kind) {
             PIN -> {
                 if (!digitsOnly('0'..'9')) return end("На устройстве код из цифр")
+                f.delete?.let(::wipe)
                 val left = ArrayDeque(secret.toList())
                 later(object : Runnable {
                     override fun run() {
@@ -256,10 +307,11 @@ class ScreenLock(private val s: ScreenService) {
                         if (key == null || !tap(e, key)) return end("Не получилось нажать цифры на устройстве")
                         later(this, 60)
                     }
-                }, 1)
+                }, 60)
             }
             PASSWORD -> {
                 val n = f.node ?: return end("Устройство не показало ввод кода")
+                if (!n.isEnabled) return end("Android просит подождать после ошибок. Попробуйте позже")
                 val typed = n.performAction(Node.ACTION_SET_TEXT, Bundle().apply { putCharSequence(Node.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, secret) })
                 if (!typed) return end("Устройство не приняло пароль с компьютера")
                 later({
